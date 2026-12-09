@@ -78,4 +78,7 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-check: fmt-check lint smoke
+smgr-test: install
+    bash scripts/smgr-smoke.sh "{{pg_config}}"
+
+check: fmt-check lint smgr-test

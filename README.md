@@ -3,11 +3,11 @@
 Experimental PostgreSQL page I/O with Rust, pgrx, and SPDK. This is not a
 production storage backend.
 
-The initial workspace follows `pg_transport`'s `crates/core` layout, Rust
-1.100.1 toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It currently
-provides only a loadable extension and the `pg_spd_version()` diagnostic SQL
-function. Storage-manager hooks, IPC, and the file/SPDK backends are not
-implemented yet.
+The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
+toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
+storage-manager adapter, opt-in tablespace routing, and shared diagnostic
+counters. All data still uses PostgreSQL's normal filesystem storage; IPC and
+the custom file/SPDK backends are not implemented yet.
 
 ## Setup
 
@@ -27,7 +27,10 @@ cargo install cargo-pgrx --version 0.20.1 --locked --jobs 2
 cargo install just --locked --jobs 2
 ```
 
-The PostgreSQL source is a submodule pinned to a PG19 commit:
+The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
+development branch's commit, based on `REL_19_STABLE`. It includes a small,
+Neon-inspired callback-registration patch. The stable branch is unchanged.
+Rebuild after changing the submodule or its headers:
 
 ```sh
 git submodule update --init
@@ -51,15 +54,63 @@ development files. Building pgrx also requires libclang.
 just check
 ```
 
-`just check` runs formatting, Clippy, and a SQL load/restart smoke test. The smoke
-test installs the extension into the repo-local PG19 prefix, starts a temporary
-cluster with the extension preloaded, executes its SQL function, restarts the
-server, and executes the function again. It uses a private Unix-socket directory
-with TCP disabled, stops its own server, and removes its temporary cluster.
-This is extension-bootstrap validation, not evidence of custom page I/O.
+`just check` runs formatting, Clippy, and `just smgr-test`. The latter installs
+the extension and uses a disposable cluster to verify opt-in table/index
+routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
+worker AIO, rollback, truncate/drop, clean restart, and WAL crash recovery. It
+also checks that late loading, runtime routing changes, and built-in tablespace
+selection are rejected. The test uses private Unix sockets with TCP disabled,
+stops its own servers, and removes its temporary cluster and tablespace.
+
+`just smoke` retains the smaller extension load/restart check. These tests prove
+md-backed dispatch, not non-FD I/O completion or custom-storage durability.
 
 When an installable release-profile package is needed, run `just build`. It uses
 a separate Cargo profile and is not required for the development checks.
+
+## Try the adapter
+
+Install with `just install`. In a disposable cluster using this project's
+patched PG19 build, configure:
+
+```conf
+shared_preload_libraries = 'pg_spd'
+pg_spd.tablespace_oid = 0
+```
+
+After startup, create the extension and a dedicated tablespace. Its location
+must be an existing empty directory owned by the PostgreSQL server user.
+
+```sql
+CREATE EXTENSION pg_spd;
+CREATE TABLESPACE spd_target LOCATION '/absolute/path/to/empty/directory';
+SELECT oid AS target_oid FROM pg_tablespace WHERE spcname = 'spd_target' \gset
+ALTER SYSTEM SET pg_spd.tablespace_oid = :'target_oid';
+```
+
+Restart that server, then create objects explicitly in the tablespace:
+
+```sql
+CREATE TABLE routed(id integer, payload text) TABLESPACE spd_target;
+CREATE INDEX routed_idx ON routed(id) TABLESPACE spd_target;
+INSERT INTO routed SELECT g, repeat('x', 256) FROM generate_series(1, 4096) g;
+CHECKPOINT;
+SELECT * FROM pg_spd_smgr_stats() WHERE calls > 0;
+```
+
+`pg_spd.tablespace_oid` is a restart-only integer setting: 0 disables routing;
+positive OIDs through `2147483647` select one non-built-in tablespace. Use its
+actual OID, not its name. Temporary relations always bypass the adapter.
+The ownership predicate uses no catalog lookup, so it also works during WAL
+replay and in auxiliary processes. It does not validate tablespace existence
+during startup.
+
+Counters aggregate attempted callbacks across processes and reset on server
+restart. `blocks` counts requested blocks for extend, zeroextend, readv,
+startreadv, writev, and writeback, not successfully completed or durable I/O.
+`checkpointer_calls` and `startup_calls` identify those processes' contributions.
+Snapshots are not transactionally consistent. The atomic counters add overhead;
+this is an integration diagnostic, not a performance benchmark.
 
 ## Design
 

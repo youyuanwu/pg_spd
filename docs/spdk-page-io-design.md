@@ -3,11 +3,13 @@
 ## Status and objective
 
 This is an experimental project, not a production-safe backend. The Rust/pgrx
-bootstrap is implemented; the page-I/O architecture below remains proposed.
-The source baseline is PostgreSQL 19, with the `postgres` submodule pinned at
-`5fb01666854eca0af6b689b2149e9a03b0c437e6` on `REL_19_STABLE`. The branch in
-`youyuanwu/postgres` was created from `postgres/postgres` at that commit.
-Recheck the interfaces when changing that revision.
+bootstrap and md-backed smgr adapter are implemented; custom storage and IPC
+remain proposed.
+The `postgres` submodule is pinned to
+`ce659fa0e7ef89e9fe7af7c8b2d1280c54cb8374` on `pg-spd-smgr-pg19`, based on
+PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
+The development branch contains the experimental smgr interface;
+`REL_19_STABLE` remains unchanged. Recheck interfaces when changing the pin.
 
 The superproject's gitlink pins the exact commit; the branch setting in
 `.gitmodules` only selects the branch for explicit remote updates. Normal
@@ -20,12 +22,12 @@ SPDK while retaining PostgreSQL's buffer manager, heap/index formats, MVCC, and
 WAL. Keep most implementation code in an extension and isolate unavoidable
 PostgreSQL changes.
 
-**A transparent page-I/O replacement is not possible with a stock extension API
-at this baseline.** The storage-manager dispatch table is private and static,
-and `smgropen()` always selects `md.c`. Calling buffer APIs from an extension
-does not replace the storage underneath those buffers.
+**A transparent page-I/O replacement is not possible with stock PostgreSQL's
+extension API.** The unpatched PG19 dispatch table is private and static.
+Our development branch exposes it for registration and ownership selection;
+calling buffer APIs alone would not replace storage underneath those buffers.
 
-### Implemented bootstrap
+### Implemented bootstrap and md adapter
 
 - Cargo workspace with the `pg_spd` extension in `crates/core`, following
   `pg_transport`'s workspace layout, Rust 1.100.1, and exact pgrx 0.20.1 pin.
@@ -33,11 +35,27 @@ does not replace the storage underneath those buffers.
   isolated from `pg_transport` and other PostgreSQL installations.
 - The `pg_spd_version()` SQL diagnostic and formatting, Clippy, and isolated
   extension load/restart smoke checks.
+- Public `f_smgr`, preload-only `smgrregister()`, and `smgrget()` in PG19, adapting
+  Neon's callback-table and reverse-ownership-selection pattern. The copied
+  tables keep md as the default. No Neon WAL changes or persistence arguments
+  were imported, and this is not a compatible Neon ABI.
+- A narrow C shim wraps md callbacks without changing their arguments, return
+  values, error handling, or file-descriptor-based AIO completion. pgrx owns
+  preload setup, the restart-only `pg_spd.tablespace_oid` GUC, and the
+  `pg_spd_smgr_stats()` SQL diagnostic.
+- Opt-in ownership by physical tablespace OID, excluding backend-local/temp
+  relations. Built-in tablespaces are rejected. Shared atomic counters include
+  checkpointer and startup-process contributions, count attempts/requested
+  blocks, and reset on restart.
+- The isolated `just smgr-test` verifies routing and bypass, heap/index I/O,
+  checkpoint writes, cold sync/worker reads, clean restart, crash recovery,
+  rollback, truncate/drop, and preload/configuration errors.
 
 See the [development workflow](../README.md) for verified setup and validation
-commands. No smgr patch, custom page I/O, IPC service, or file/SPDK backend is
-implemented yet. The next integration milestone is an md-backed smgr adapter
-with routing counters, before replacing storage.
+commands and the [core interface notes](../postgres/src/backend/storage/smgr/README)
+for the patch contract. No custom page I/O, IPC service, or file/SPDK backend is
+implemented yet. The non-FD completion bridge remains a prerequisite for the
+custom file backend; successfully wrapping md does not establish that bridge.
 
 ## Decisions from the design review
 
@@ -45,9 +63,10 @@ with routing counters, before replacing storage.
   storage. Build a custom POSIX-file backend before the SPDK backend, behind the
   same service interface. File-backed SPDK bdev testing alone does not provide
   this separation.
-- Keep the initial PostgreSQL adapter fixed and synchronous. A general extension
-  registration framework and asynchronous PostgreSQL completion can wait; a
-  correct non-FD synchronous completion bridge cannot.
+- Use a small preload-only callback-table API modeled on Neon, not its full fork
+  or a general storage-plugin framework. Keep the future custom backend
+  synchronous initially; a correct non-FD completion bridge remains necessary.
+  The current md wrapper preserves md's sync and worker AIO paths.
 - Share lifecycle, logical-length, and recovery logic between backends rather
   than independently implementing two storage managers.
 - Distinguish feasibility from durability. Routing and successful SQL prove
@@ -134,12 +153,15 @@ or page reconstruction from WAL during ordinary reads.
 - The standalone service owns the common engine and physical backends.
   `rust-spdk-io` and its SPDK linkage belong only to the SPDK implementation;
   building the extension and file-backend test path must not require SPDK.
-- PostgreSQL is pinned to `REL_19_STABLE`; the workspace pins pgrx 0.20.1 and
-  enables its PG19 feature. Compilation and extension load/restart have been
-  validated against this source. Pin compatible SPDK, `rust-spdk-io`, and IPC
-  revisions when adding those components. Future smgr patches still need
-  matching bindings or a narrow C ABI shim; major-version alignment alone does
-  not validate a changed interface. Do not mask problems with version bypasses.
+- PostgreSQL is pinned to the patched PG19 development branch; the workspace pins
+  pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
+  checks have been validated against this source. The C shim compiles against
+  the selected server headers and requires `PG_SPD_SMGR_API_VERSION == 1`;
+  it avoids hand-written Rust layouts for the new callback table.
+  PostgreSQL errors crossing into Rust use pgrx's FFI error guard.
+  Pin compatible SPDK, `rust-spdk-io`, and IPC revisions when adding them.
+  Major-version alignment alone does not validate changed interfaces, and
+  compatibility bypasses must not mask problems.
 - The checked `rust-spdk-io` API exposes bdev/NVMe I/O and `DmaBuf`, but not a
   high-level `Blobstore`/`Blob` API. Blobstore remains the proposed layout, with
   binding availability and minimal safe wrappers as explicit prerequisites.
@@ -284,6 +306,12 @@ the initial experiment.
 
 ### Routing and scope
 
+The remainder of this section describes the future custom backend. The current
+md-only wrapper adds no storage restrictions beyond its preload/routing
+configuration and temporary-relation bypass; it retains normal md semantics,
+including for unlogged relations. Admission fences below are required before
+switching to external storage, not claimed as implemented today.
+
 Persist the selected tablespace identity in restart-stable configuration. Route
 by physical relation identity, not SQL name or a backend-local lookup. The same
 decision must work without catalog access during recovery and in auxiliary
@@ -312,12 +340,14 @@ changing configuration. Start with new objects in a disposable cluster.
 The patch is more than exporting read/write function pointers. Its exact size
 must be established by the first implementation spike.
 
-1. **Storage-manager installation and selection.** Start with a fixed,
-   preload-installed adapter contract for the pinned PostgreSQL revision and
-   extension-private per-relation state; keep `md.c` as the default. Installation
-   must work before recovery and be consistent across processes. Generalize
-   registration and compatibility negotiation only when another implementation
-   or PostgreSQL revision requires it.
+1. **Storage-manager installation and selection.** The preload-only callback
+   registration and physical-locator ownership interface is implemented, with md
+   as the default and no changes to `SMgrRelationData`'s layout. Registration
+   copies tables into postmaster-lifetime memory; the most recently registered
+   claimant wins and the selected ID is cached for each SMgrRelation's lifetime.
+   The wrapper copies md callbacks, omits duplicate md initialization/shutdown,
+   and delegates directly. Custom per-relation state remains future work.
+   Ownership cannot change per session or depend on catalogs.
 2. **Complete lifecycle coverage.** Implement open/close, create/exists/unlink,
    read/write, extend/zero-extend, block count, truncate, prefetch, writeback,
    synchronization, and vector/combine boundaries. Preserve the existing
@@ -438,8 +468,8 @@ claims. A file-backed bdev smoke test cannot establish the last one.
 
 ### 0. Stack and transport feasibility
 
-The pinned PG19/pgrx bootstrap now builds and passes extension load/restart
-checks. Keep those checks as the first gate when adding core integration.
+The pinned PG19/pgrx adapter now builds and passes routing and recovery checks.
+Keep those checks as the first gate when adding custom storage.
 Identify the required Blobstore and flush wrappers in `rust-spdk-io`; do not
 assume the documented future API exists.
 
@@ -455,11 +485,12 @@ the final performance design or silently downgrading transport.
 
 ### 1. PostgreSQL adapter feasibility
 
-Build the extension harness and minimal core adapter against the pinned source.
-First wrap the existing `md.c` behavior to validate installation and routing.
-Exercise the synchronous buffer-read path, not just a SQL function calling a
-custom read routine. This validates adapter installation, not custom-storage
-correctness or SPDK I/O.
+The md-backed adapter milestone is implemented and covered by `just smgr-test`.
+Real heap/index operations traverse the callback table, with checkpointer and
+startup-process evidence. Existing md AIO handles completion; the next spike
+must replace that with a correct non-FD synchronous completion path before the
+custom file backend. Current tests validate adapter installation and unchanged
+md behavior, not custom-storage correctness or SPDK I/O.
 
 ### 2. Custom file backend and common contract tests
 
@@ -569,6 +600,9 @@ correctness gates.
   [communicator](https://github.com/neondatabase/neon/blob/main/pgxn/neon/communicator.c)
   pipelines prefetch requests. This establishes a persistent-connection pattern,
   not proof that its overhead is suitable for local SPDK.
+  The reviewed [PG18 smgr interface](https://github.com/neondatabase/postgres/blob/a616eefea763784218a67f81395ba95bc2cf7c4d/src/include/storage/smgr.h)
+  supplies the registration/ownership pattern used in our PG19 patch; no PG19
+  Neon stable branch was available in the branch listing at implementation time.
 - [Accelerate_fileIO / ZVFS](https://github.com/llllllhyLiang/Accelerate_fileIO)
   demonstrates PostgreSQL-facing POSIX interception, IPC, and SPDK Blobstore.
   Its README documents compatibility limitations around `pgbench -i` and file
