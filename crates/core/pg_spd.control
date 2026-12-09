@@ -1,0 +1,6 @@
+comment = 'pg_spd: experimental PostgreSQL page I/O with SPDK'
+default_version = '@CARGO_VERSION@'
+module_pathname = '$libdir/pg_spd'
+relocatable = false
+superuser = true
+trusted = false

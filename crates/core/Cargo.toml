@@ -1,0 +1,20 @@
+[package]
+name = "pg_spd"
+description = "Experimental PostgreSQL page I/O with SPDK."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg19"]
+pg19 = ["pgrx/pg19"]
+pg_test = []
+
+[dependencies]
+pgrx.workspace = true
