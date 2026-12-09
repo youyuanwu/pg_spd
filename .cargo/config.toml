@@ -1,0 +1,8 @@
+[build]
+jobs = 2
+
+[env]
+PGRX_HOME = { value = ".pgrx", relative = true }
+
+[target.'cfg(target_os="macos")']
+rustflags = ["-Clink-arg=-Wl,-undefined,dynamic_lookup"]
