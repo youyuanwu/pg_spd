@@ -47,9 +47,14 @@ calling buffer APIs alone would not replace storage underneath those buffers.
   relations. Built-in tablespaces are rejected. Shared atomic counters include
   checkpointer and startup-process contributions, count attempts/requested
   blocks, and reset on restart.
-- The isolated `just smgr-test` verifies routing and bypass, heap/index I/O,
-  checkpoint writes, cold sync/worker reads, clean restart, crash recovery,
-  rollback, truncate/drop, and preload/configuration errors.
+- The Rust lifecycle harness in `crates/e2e`, run with `just smgr-test`, verifies
+  routing and bypass, heap/index I/O, checkpoint writes, cold sync/worker reads,
+  clean restart, crash recovery, rollback, truncate/drop, and preload/startup
+  errors. A scoped cluster owner stops its server on normal completion or panic
+  unwinding, retaining its data if shutdown fails.
+- `just test` runs pgrx `#[pg_test]` tests for in-server behavior, currently the
+  restart-only routing setting. Keep lifecycle orchestration out of those
+  transaction-wrapped tests; restarting PostgreSQL would kill their backend.
 
 See the [development workflow](../README.md) for verified setup and validation
 commands and the [core interface notes](../postgres/src/backend/storage/smgr/README)

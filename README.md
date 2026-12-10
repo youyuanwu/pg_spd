@@ -54,13 +54,35 @@ development files. Building pgrx also requires libclang.
 just check
 ```
 
-`just check` runs formatting, Clippy, and `just smgr-test`. The latter installs
-the extension and uses a disposable cluster to verify opt-in table/index
-routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
-worker AIO, rollback, truncate/drop, clean restart, and WAL crash recovery. It
-also checks that late loading, runtime routing changes, and built-in tablespace
-selection are rejected. The test uses private Unix sockets with TCP disabled,
-stops its own servers, and removes its temporary cluster and tablespace.
+`just check` runs formatting, Clippy, `just test`, and `just smgr-test`:
+
+- `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
+  extension preloaded. It checks that changing routing within a session is
+  rejected. These tests run inside rolled-back transactions.
+- `just smgr-test` installs the extension and runs the Rust integration harness
+  in `crates/e2e`. It owns a disposable cluster and verifies opt-in table/index
+  routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
+  worker AIO, rollback, truncate/drop, clean restart, and WAL crash recovery.
+  It also checks that late loading and built-in tablespace selection are
+  rejected. These lifecycle scenarios cannot run inside a `#[pg_test]` backend.
+
+The lifecycle harness uses private Unix sockets with TCP disabled, stops only
+its own server, and removes its temporary cluster and tablespace. Cleanup runs
+on normal completion and Rust panic unwinding; it cannot run after SIGKILL or
+process abort. If shutdown fails, the harness reports the error and retains the
+directory instead of deleting a live cluster. Test failures include PostgreSQL
+logs for diagnosis.
+
+To run the lifecycle test directly after `just install`:
+
+```sh
+PG_SPD_TEST_PG_CONFIG="$PWD/.pgrx/pg19/bin/pg_config" \
+    cargo test --package pg_spd_e2e --test smgr --locked
+```
+
+`PG_SPD_TEST_PG_CONFIG` selects the patched server installation; otherwise the
+harness uses `$PGRX_HOME/pg19/bin/pg_config`. Cargo's repo-local `PGRX_HOME`
+default applies to the direct test command as well.
 
 `just smoke` retains the smaller extension load/restart check. These tests prove
 md-backed dispatch, not non-FD I/O completion or custom-storage durability.

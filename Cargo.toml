@@ -12,6 +12,10 @@ authors = ["pg_spd contributors"]
 
 [workspace.dependencies]
 pgrx = { version = "=0.20.1" }
+pgrx-tests = { version = "=0.20.1" }
+anyhow = "1"
+postgres = "0.19"
+tempfile = "3"
 
 [profile.dev]
 panic = "unwind"

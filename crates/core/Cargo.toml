@@ -13,11 +13,14 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["pg19"]
-pg19 = ["pgrx/pg19"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
 pgrx.workspace = true
+
+[dev-dependencies]
+pgrx-tests.workspace = true
 
 [build-dependencies]
 cc = "1"

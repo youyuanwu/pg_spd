@@ -78,7 +78,10 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-smgr-test: install
-    bash scripts/smgr-smoke.sh "{{pg_config}}"
+test:
+    cargo pgrx test pg19 --package pg_spd --cargo=--locked
 
-check: fmt-check lint smgr-test
+smgr-test: install
+    PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
+
+check: fmt-check lint test smgr-test

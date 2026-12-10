@@ -84,3 +84,30 @@ fn pg_spd_smgr_stats() -> TableIterator<
     }
     TableIterator::new(rows)
 }
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    #[pg_test(
+        error = "parameter \"pg_spd.tablespace_oid\" cannot be changed without restarting the server"
+    )]
+    fn routing_cannot_change_within_a_session() {
+        Spi::run("SET pg_spd.tablespace_oid = 1").expect("SET failed");
+    }
+}
+
+#[cfg(test)]
+pub mod pg_test {
+    pub fn setup(_options: Vec<&str>) {}
+
+    pub fn postgresql_conf_options() -> Vec<&'static str> {
+        vec![
+            "shared_preload_libraries = 'pg_spd'",
+            "pg_spd.tablespace_oid = 0",
+            "shared_buffers = '16MB'",
+            "max_connections = 12",
+        ]
+    }
+}
