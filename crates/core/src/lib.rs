@@ -6,6 +6,7 @@ use pgrx::prelude::*;
 pgrx::pg_module_magic!(name, version);
 
 static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);
+static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 #[repr(C)]
 #[derive(Default)]
@@ -17,7 +18,7 @@ struct CounterSnapshot {
 }
 
 unsafe extern "C-unwind" {
-    fn pg_spd_smgr_install(tablespace_oid: *mut c_int);
+    fn pg_spd_smgr_install(tablespace_oid: *mut c_int, sync_reads: *mut bool);
     fn pg_spd_smgr_stats_count() -> c_int;
     fn pg_spd_smgr_stats_read(operation: c_int, snapshot: *mut CounterSnapshot) -> *const c_char;
 }
@@ -38,9 +39,19 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Postmaster,
         GucFlags::default(),
     );
+    GucRegistry::define_bool_guc(
+        c"pg_spd.sync_reads",
+        c"Complete routed md reads through the experimental non-FD synchronous bridge.",
+        c"Requires io_method=sync; disabled by default.",
+        &SYNC_READS,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
     // The GUC has static lifetime and is fixed before any relation is opened.
     unsafe {
-        pg_sys::ffi::pg_guard_ffi_boundary(|| pg_spd_smgr_install(TABLESPACE_OID.as_ptr()));
+        pg_sys::ffi::pg_guard_ffi_boundary(|| {
+            pg_spd_smgr_install(TABLESPACE_OID.as_ptr(), SYNC_READS.as_ptr())
+        });
     }
 }
 
@@ -95,6 +106,13 @@ mod tests {
     )]
     fn routing_cannot_change_within_a_session() {
         Spi::run("SET pg_spd.tablespace_oid = 1").expect("SET failed");
+    }
+
+    #[pg_test(
+        error = "parameter \"pg_spd.sync_reads\" cannot be changed without restarting the server"
+    )]
+    fn completion_mode_cannot_change_within_a_session() {
+        Spi::run("SET pg_spd.sync_reads = on").expect("SET failed");
     }
 }
 

@@ -6,7 +6,8 @@ production storage backend.
 The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
 toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
 storage-manager adapter, opt-in tablespace routing, and shared diagnostic
-counters. All data still uses PostgreSQL's normal filesystem storage; IPC and
+counters. An opt-in synchronous mode exercises a completion bridge that passes
+no file descriptor to AIO. All data still uses normal md storage; IPC and
 the custom file/SPDK backends are not implemented yet.
 
 ## Setup
@@ -29,7 +30,8 @@ cargo install just --locked --jobs 2
 
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,
-Neon-inspired callback-registration patch. The stable branch is unchanged.
+Neon-inspired callback-registration patch and a synchronous AIO completion
+helper. The stable branch is unchanged.
 Rebuild after changing the submodule or its headers:
 
 ```sh
@@ -43,10 +45,14 @@ installs it under `.pgrx/pg19`, and registers its `pg_config` with pgrx. Unlike
 `PGRX_HOME` so its custom PG19 build does not replace another project's server.
 An explicit `PGRX_HOME` overrides that location. Build concurrency defaults to
 two jobs; set `CARGO_BUILD_JOBS=1` for a smaller machine.
+Automatic C-header dependency tracking is enabled; older build directories
+without it are cleaned once before rebuilding to avoid stale objects.
 
 The initial PostgreSQL build disables ICU and readline to keep prerequisites
 small. It still requires a C toolchain, make, bison, flex, Perl, and zlib
 development files. Building pgrx also requires libclang.
+The development build enables PostgreSQL injection points and installs its
+`injection_points` test module for deterministic read-failure/waiter tests.
 
 ## Build and validate
 
@@ -57,14 +63,17 @@ just check
 `just check` runs formatting, Clippy, `just test`, and `just smgr-test`:
 
 - `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
-  extension preloaded. It checks that changing routing within a session is
-  rejected. These tests run inside rolled-back transactions.
+  extension preloaded. It checks that changing routing or completion mode within
+  a session is rejected. These tests run inside rolled-back transactions.
 - `just smgr-test` installs the extension and runs the Rust integration harness
   in `crates/e2e`. It owns a disposable cluster and verifies opt-in table/index
   routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
   worker AIO, rollback, truncate/drop, clean restart, and WAL crash recovery.
-  It also checks that late loading and built-in tablespace selection are
-  rejected. These lifecycle scenarios cannot run inside a `#[pg_test]` backend.
+  In non-FD mode it checks cold heap/index reads, a real short read, injected
+  read errors with another backend waiting on BufferIo, checksum rejection,
+  recovery after repairing the fixture, and AIO-handle cleanup. It also checks
+  rejection of late loading, built-in tablespaces, and worker AIO in non-FD mode.
+  These lifecycle scenarios cannot run inside a `#[pg_test]` backend.
 
 The lifecycle harness uses private Unix sockets with TCP disabled, stops only
 its own server, and removes its temporary cluster and tablespace. Cleanup runs
@@ -85,7 +94,8 @@ harness uses `$PGRX_HOME/pg19/bin/pg_config`. Cargo's repo-local `PGRX_HOME`
 default applies to the direct test command as well.
 
 `just smoke` retains the smaller extension load/restart check. These tests prove
-md-backed dispatch, not non-FD I/O completion or custom-storage durability.
+md-backed dispatch and the opt-in completion bridge, not custom-storage
+durability. Fault tests modify only files in their disposable tablespace.
 
 When an installable release-profile package is needed, run `just build`. It uses
 a separate Cargo profile and is not required for the development checks.
@@ -127,9 +137,34 @@ The ownership predicate uses no catalog lookup, so it also works during WAL
 replay and in auxiliary processes. It does not validate tablespace existence
 during startup.
 
+### Non-FD synchronous read mode
+
+The default `pg_spd.sync_reads = off` retains md's normal sync/worker AIO.
+To exercise the bridge for the selected tablespace, set and restart:
+
+```conf
+pg_spd.sync_reads = on
+io_method = sync
+```
+
+`pg_spd.sync_reads` is restart-only. Startup fails if it is enabled with another
+I/O method. Selected buffer reads call `mdreadv()` synchronously, then complete
+the existing AIO handle through `pgaio_io_complete_readv_sync()`. That helper
+uses the normal staging, page validation, pin release, and waiter notification
+callbacks without a file descriptor or an I/O-worker submission. If reading
+raises an error before staging, existing resource-owner cleanup aborts buffer
+I/O and releases the handed-out handle.
+
+The `sync_readv` counter identifies this path; the existing `fd` callback counter
+must remain zero for these reads. This is completion plumbing, not kernel-bypass
+I/O: md still opens and reads normal files underneath, and writes remain
+unchanged. The spike also retains md's byte-result/error-reporting callback,
+which needs reevaluation before using non-filesystem storage.
+
 Counters aggregate attempted callbacks across processes and reset on server
 restart. `blocks` counts requested blocks for extend, zeroextend, readv,
-startreadv, writev, and writeback, not successfully completed or durable I/O.
+startreadv, sync_readv, writev, and writeback, not successfully completed or
+durable I/O.
 `checkpointer_calls` and `startup_calls` identify those processes' contributions.
 Snapshots are not transactionally consistent. The atomic counters add overhead;
 this is an integration diagnostic, not a performance benchmark.

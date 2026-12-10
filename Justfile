@@ -19,11 +19,17 @@ init:
         exit 1
     fi
     mkdir -p "$build_dir"
+    if [[ -f "$build_dir/src/Makefile.global" ]] && \
+        ! grep -Eq '^autodepend[[:space:]]*=[[:space:]]*yes$' "$build_dir/src/Makefile.global"; then
+        make -C "$build_dir" clean
+    fi
     cd "$build_dir"
     "$source_dir/configure" --prefix="$prefix" \
-        --enable-cassert --enable-debug --without-icu --without-readline
+        --enable-cassert --enable-debug --enable-depend --enable-injection-points \
+        --without-icu --without-readline
     make -j "$CARGO_BUILD_JOBS"
     make install
+    make -C src/test/modules/injection_points -j "$CARGO_BUILD_JOBS" install
     git -C "$source_dir" rev-parse HEAD > "$prefix/source-revision"
     cargo pgrx init --pg19 "$prefix/bin/pg_config"
 

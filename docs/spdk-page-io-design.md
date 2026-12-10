@@ -3,10 +3,10 @@
 ## Status and objective
 
 This is an experimental project, not a production-safe backend. The Rust/pgrx
-bootstrap and md-backed smgr adapter are implemented; custom storage and IPC
-remain proposed.
+bootstrap, md-backed smgr adapter, and opt-in non-FD synchronous read completion
+bridge are implemented; custom storage and IPC remain proposed.
 The `postgres` submodule is pinned to
-`ce659fa0e7ef89e9fe7af7c8b2d1280c54cb8374` on `pg-spd-smgr-pg19`, based on
+`0abf08969d0ee709c612e5db44ccea4da36ce1ac` on `pg-spd-smgr-pg19`, based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;
 `REL_19_STABLE` remains unchanged. Recheck interfaces when changing the pin.
@@ -39,10 +39,15 @@ calling buffer APIs alone would not replace storage underneath those buffers.
   Neon's callback-table and reverse-ownership-selection pattern. The copied
   tables keep md as the default. No Neon WAL changes or persistence arguments
   were imported, and this is not a compatible Neon ABI.
-- A narrow C shim wraps md callbacks without changing their arguments, return
-  values, error handling, or file-descriptor-based AIO completion. pgrx owns
-  preload setup, the restart-only `pg_spd.tablespace_oid` GUC, and the
-  `pg_spd_smgr_stats()` SQL diagnostic.
+- A narrow C shim wraps md callbacks with unchanged default behavior. pgrx owns
+  preload setup, restart-only `pg_spd.tablespace_oid`/`pg_spd.sync_reads` GUCs,
+  and the `pg_spd_smgr_stats()` SQL diagnostic.
+- With `pg_spd.sync_reads=on` and `io_method=sync`, the wrapper performs md reads
+  directly and completes via `pgaio_io_complete_readv_sync()`, without supplying
+  an FD to AIO. Core stages and completes the result through ordinary callbacks
+  for page validation, pins, and waiter notification. Before completion, buffer
+  I/O remains tracked by the resource owner, so read exceptions use its normal
+  abort cleanup. Other I/O methods are rejected at startup in this mode.
 - Opt-in ownership by physical tablespace OID, excluding backend-local/temp
   relations. Built-in tablespaces are rejected. Shared atomic counters include
   checkpointer and startup-process contributions, count attempts/requested
@@ -52,15 +57,21 @@ calling buffer APIs alone would not replace storage underneath those buffers.
   clean restart, crash recovery, rollback, truncate/drop, and preload/startup
   errors. A scoped cluster owner stops its server on normal completion or panic
   unwinding, retaining its data if shutdown fails.
+- Native PostgreSQL injection points make read failure with a waiting backend
+  deterministic. Additional cases truncate the disposable relation during a
+  paused read and corrupt an offline data byte to verify short-read errors,
+  checksum validation, repair/retry, and AIO resource cleanup.
 - `just test` runs pgrx `#[pg_test]` tests for in-server behavior, currently the
-  restart-only routing setting. Keep lifecycle orchestration out of those
-  transaction-wrapped tests; restarting PostgreSQL would kill their backend.
+  restart-only routing and completion settings. Keep lifecycle orchestration
+  out of those transaction-wrapped tests; restarting PostgreSQL would kill their
+  backend.
 
 See the [development workflow](../README.md) for verified setup and validation
-commands and the [core interface notes](../postgres/src/backend/storage/smgr/README)
-for the patch contract. No custom page I/O, IPC service, or file/SPDK backend is
-implemented yet. The non-FD completion bridge remains a prerequisite for the
-custom file backend; successfully wrapping md does not establish that bridge.
+commands and the [core interface notes](postgresql-smgr-api.md)
+for the patch contract. No custom storage, IPC service, or file/SPDK backend is
+implemented yet. The completion spike still uses md's synchronous reader and
+byte-result/error reporter; it is not evidence of a complete non-filesystem
+backend or its durability.
 
 ## Decisions from the design review
 
@@ -70,8 +81,8 @@ custom file backend; successfully wrapping md does not establish that bridge.
   this separation.
 - Use a small preload-only callback-table API modeled on Neon, not its full fork
   or a general storage-plugin framework. Keep the future custom backend
-  synchronous initially; a correct non-FD completion bridge remains necessary.
-  The current md wrapper preserves md's sync and worker AIO paths.
+  synchronous initially, using the new non-FD completion bridge. The default md
+  wrapper still preserves md's sync and worker AIO paths.
 - Share lifecycle, logical-length, and recovery logic between backends rather
   than independently implementing two storage managers.
 - Distinguish feasibility from durability. Routing and successful SQL prove
@@ -161,7 +172,7 @@ or page reconstruction from WAL during ordinary reads.
 - PostgreSQL is pinned to the patched PG19 development branch; the workspace pins
   pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
   checks have been validated against this source. The C shim compiles against
-  the selected server headers and requires `PG_SPD_SMGR_API_VERSION == 1`;
+  the selected server headers and requires `PG_SPD_SMGR_API_VERSION == 2`;
   it avoids hand-written Rust layouts for the new callback table.
   PostgreSQL errors crossing into Rust use pgrx's FFI error guard.
   Pin compatible SPDK, `rust-spdk-io`, and IPC revisions when adding them.
@@ -361,12 +372,14 @@ must be established by the first implementation spike.
 3. **AIO compatibility.** This baseline routes buffer reads through
    `smgrstartreadv()` even with `io_method=sync`. Its normal implementation uses
    file-descriptor-based AIO and completion callbacks. Therefore setting that
-   GUC alone does not make an SPDK adapter work. The initial spike must establish
-   a synchronous, non-FD completion path preserving buffer validation, I/O
-   completion, error handling, and waiters. An explicit core-supported non-FD
-   synchronous completion bridge is an initial deliverable, not an optional
-   performance improvement. Initially require `io_method=sync`; reject
-   unsupported methods rather than inventing a file descriptor for a blob.
+   GUC alone does not make an SPDK adapter work. The explicit synchronous bridge
+   is now implemented and exercised by the md-backed spike: a distinct
+   `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
+   Synchronous reading precedes AIO staging; the resource owner still owns buffer
+   I/O until the completion helper transfers pins and calls ordinary callbacks.
+   Keep `io_method=sync` mandatory for this path. Custom backend result/error
+   reporting and IPC interruption/lifetime rules still need implementation;
+   never invent a file descriptor for a blob.
 4. **Sync and checkpoint integration.** Do not enqueue Blobstore objects into
    `md.c`'s filesystem-specific fsync machinery. The initial design makes every
    acknowledged data mutation durable and implements sync requests as real
@@ -492,10 +505,11 @@ the final performance design or silently downgrading transport.
 
 The md-backed adapter milestone is implemented and covered by `just smgr-test`.
 Real heap/index operations traverse the callback table, with checkpointer and
-startup-process evidence. Existing md AIO handles completion; the next spike
-must replace that with a correct non-FD synchronous completion path before the
-custom file backend. Current tests validate adapter installation and unchanged
-md behavior, not custom-storage correctness or SPDK I/O.
+startup-process evidence. Both default md AIO and the opt-in non-FD synchronous
+completion path are covered. Fault tests verify error cleanup, waiting-backend
+progress, and PostgreSQL page validation. The next milestone is the custom file
+backend and its contract, not another executor abstraction. Current tests do
+not establish custom-storage correctness or SPDK I/O.
 
 ### 2. Custom file backend and common contract tests
 

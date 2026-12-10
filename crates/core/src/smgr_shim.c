@@ -3,10 +3,12 @@
 #include "catalog/pg_tablespace_d.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
+#include "storage/aio.h"
 #include "storage/shmem.h"
 #include "storage/smgr.h"
+#include "utils/injection_point.h"
 
-#if !defined(PG_SPD_SMGR_API_VERSION) || PG_SPD_SMGR_API_VERSION != 1
+#if !defined(PG_SPD_SMGR_API_VERSION) || PG_SPD_SMGR_API_VERSION != 2
 #error "pg_spd requires its patched PG19 smgr API; rebuild PostgreSQL with just init"
 #endif
 
@@ -30,6 +32,7 @@ typedef enum SpdOperation
 	SPD_IMMEDSYNC,
 	SPD_REGISTERSYNC,
 	SPD_FD,
+	SPD_SYNC_READV,
 	SPD_OPERATION_COUNT
 } SpdOperation;
 
@@ -53,7 +56,7 @@ typedef struct SpdCounterSnapshot
 static const char *const operation_names[] = {
 	"open", "close", "create", "exists", "unlink", "extend", "zeroextend",
 	"prefetch", "maxcombine", "readv", "startreadv", "writev", "writeback",
-	"nblocks", "truncate", "immedsync", "registersync", "fd"
+	"nblocks", "truncate", "immedsync", "registersync", "fd", "sync_readv"
 };
 StaticAssertDecl(lengthof(operation_names) == SPD_OPERATION_COUNT,
 				 "operation names and counters must match");
@@ -61,8 +64,9 @@ StaticAssertDecl(lengthof(operation_names) == SPD_OPERATION_COUNT,
 static SpdCounter *counters;
 static f_smgr md;
 static int *tablespace_oid;
+static bool *sync_reads;
 
-void pg_spd_smgr_install(int *target);
+void pg_spd_smgr_install(int *target, bool *enable_sync_reads);
 int pg_spd_smgr_stats_count(void);
 const char *pg_spd_smgr_stats_read(int operation, SpdCounterSnapshot *snapshot);
 
@@ -159,10 +163,6 @@ SPD_VOID(readv, SPD_READV, nblocks,
 		 (SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		  void **buffers, BlockNumber nblocks),
 		 (reln, forknum, blocknum, buffers, nblocks))
-SPD_VOID(startreadv, SPD_STARTREADV, nblocks,
-		 (PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
-		  BlockNumber blocknum, void **buffers, BlockNumber nblocks),
-		 (ioh, reln, forknum, blocknum, buffers, nblocks))
 SPD_VOID(writev, SPD_WRITEV, nblocks,
 		 (SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		  const void **buffers, BlockNumber nblocks, bool skipFsync),
@@ -185,8 +185,29 @@ SPD_RETURN(int, fd, SPD_FD,
 		   (SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum, uint32 *off),
 		   (reln, forknum, blocknum, off))
 
+static void
+spd_startreadv(PgAioHandle *ioh, SMgrRelation reln, ForkNumber forknum,
+			  BlockNumber blocknum, void **buffers, BlockNumber nblocks)
+{
+	spd_count(SPD_STARTREADV, nblocks);
+	if (!*sync_reads)
+	{
+		md.smgr_startreadv(ioh, reln, forknum, blocknum, buffers, nblocks);
+		return;
+	}
+
+	pgaio_io_set_target_smgr(ioh, reln, forknum, blocknum, nblocks, false);
+	/* This spike retains md's byte-result conversion and error reporter. */
+	pgaio_io_register_callbacks(ioh, PGAIO_HCB_MD_READV, 0);
+	spd_count(SPD_SYNC_READV, nblocks);
+	INJECTION_POINT("pg-spd-sync-read-before", NULL);
+	INJECTION_POINT("pg-spd-sync-read-error", NULL);
+	md.smgr_readv(reln, forknum, blocknum, buffers, nblocks);
+	pgaio_io_complete_readv_sync(ioh, nblocks * BLCKSZ);
+}
+
 void
-pg_spd_smgr_install(int *target)
+pg_spd_smgr_install(int *target, bool *enable_sync_reads)
 {
 	f_smgr		wrapper;
 
@@ -195,6 +216,10 @@ pg_spd_smgr_install(int *target)
 				(errmsg("pg_spd cannot route a built-in tablespace"),
 				 errhint("Use the OID of a dedicated experimental tablespace.")));
 	tablespace_oid = target;
+	sync_reads = enable_sync_reads;
+	if (*sync_reads && io_method != IOMETHOD_SYNC)
+		ereport(ERROR,
+				(errmsg("pg_spd.sync_reads requires io_method=sync")));
 	md = *smgrget(SMGR_MD);
 	wrapper = md;
 	wrapper.smgr_name = "pg_spd_md";
