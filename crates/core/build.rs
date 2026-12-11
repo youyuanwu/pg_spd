@@ -1,10 +1,16 @@
 use pgrx_pg_config::{PgConfig, Pgrx};
 
+fn defines(source: &str, name: &str, value: &str) -> bool {
+    source
+        .lines()
+        .any(|line| line.split_whitespace().take(3).eq(["#define", name, value]))
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=PGRX_HOME");
     println!("cargo:rerun-if-env-changed=PGRX_PG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=PGRX_PG_CONFIG_AS_ENV");
-    println!("cargo:rerun-if-changed=src/smgr_shim.c");
+    println!("cargo:rustc-check-cfg=cfg(pg_spd_injection_points)");
 
     let config = if PgConfig::is_in_environment() {
         PgConfig::from_env().expect("invalid pgrx PostgreSQL environment")
@@ -17,15 +23,23 @@ fn main() {
     let headers = config
         .includedir_server()
         .expect("could not locate PostgreSQL server headers");
-    println!(
-        "cargo:rerun-if-changed={}",
-        headers.join("storage/smgr.h").display()
+    let smgr = headers.join("storage/smgr.h");
+    let pg_config = headers.join("pg_config.h");
+    println!("cargo:rerun-if-changed={}", smgr.display());
+    println!("cargo:rerun-if-changed={}", pg_config.display());
+    assert!(
+        defines(
+            &std::fs::read_to_string(smgr).expect("could not read smgr.h"),
+            "PG_SPD_SMGR_API_VERSION",
+            "3"
+        ),
+        "pg_spd requires its patched PG19 smgr API; rebuild PostgreSQL with just init",
     );
-
-    cc::Build::new()
-        .file("src/smgr_shim.c")
-        .include(headers)
-        .warnings(true)
-        .warnings_into_errors(true)
-        .compile("pg_spd_smgr");
+    if defines(
+        &std::fs::read_to_string(pg_config).expect("could not read pg_config.h"),
+        "USE_INJECTION_POINTS",
+        "1",
+    ) {
+        println!("cargo:rustc-cfg=pg_spd_injection_points");
+    }
 }

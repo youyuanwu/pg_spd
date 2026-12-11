@@ -189,6 +189,57 @@ fn completion_deadlines_are_bounded_and_do_not_cancel_accepted_work() -> io::Res
 }
 
 #[test]
+fn host_preparation_failure_never_submits_or_replays_a_mutation() -> io::Result<()> {
+    struct PrepareWait(Arc<AtomicBool>);
+
+    impl shm::Wait for PrepareWait {
+        fn prepare(&mut self, _notifications: shm::Notifications<'_>) -> io::Result<()> {
+            if self.0.load(Ordering::Relaxed) {
+                return Err(io::Error::other("host wait preparation failed"));
+            }
+            Ok(())
+        }
+
+        fn wait(
+            &mut self,
+            notifications: shm::Notifications<'_>,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            notifications.wait(timeout)
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let (attempted, attempt) = mpsc::sync_channel(1);
+    with_peer(
+        move |server| {
+            hello(server)?;
+            attempt.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            assert!(
+                server.receive()?.is_none(),
+                "unprepared mutation was submitted"
+            );
+            Ok(())
+        },
+        |root| {
+            let mut client =
+                Client::connect_with_wait(root, IDENTITY, 6, TIMEOUT, PrepareWait(armed.clone()))?;
+            armed.store(true, Ordering::Relaxed);
+            assert!(
+                client
+                    .create(RELATION, OperationMode::Normal)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("preparation failed")
+            );
+            assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+            attempted.send(()).map_err(io::Error::other)?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn host_wait_errors_and_unwinding_release_loans_without_replay() -> io::Result<()> {
     struct HostWait {
         armed: Arc<AtomicBool>,

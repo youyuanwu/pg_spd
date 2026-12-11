@@ -31,6 +31,10 @@ impl Client<shm::EventWait> {
 }
 
 impl<W: shm::Wait> Client<W> {
+    pub fn server_incarnation(&self) -> u128 {
+        self.transport.server_incarnation()
+    }
+
     /// Setup still performs synchronous IPC metadata/filesystem operations.
     /// Interrupt hooks run before and after setup and throughout each exchange.
     pub fn connect_with_wait(

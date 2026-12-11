@@ -157,6 +157,11 @@ pub trait Wait {
         Ok(())
     }
 
+    /// Prepare host resources before submission; repeated exchanges may reuse them.
+    fn prepare(&mut self, _notifications: Notifications<'_>) -> io::Result<()> {
+        Ok(())
+    }
+
     fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()>;
 }
 
@@ -326,6 +331,10 @@ pub struct Client {
 }
 
 impl Client {
+    pub fn server_incarnation(&self) -> u128 {
+        self.server_id.value()
+    }
+
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
         let endpoint = Endpoint::new(root.as_ref())?;
         let name = service_name("pg_spd/requests")?;
@@ -453,6 +462,7 @@ impl Client {
     ) -> io::Result<Frame> {
         wait.check_interrupts()?;
         remaining(deadline)?;
+        wait.prepare(Notifications(&self.wake))?;
         let mut encoded = [0; MAX_HEADER_BYTES];
         let encoded = header.encode(&mut encoded)?;
         if payload.len() != header.payload_len as usize

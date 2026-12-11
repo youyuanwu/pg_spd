@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use pg_spd_io::{Server, ServerOptions, file_options, file_runtime, store_config};
-use pg_spd_protocol::{StoreIdentity, client::Client as StorageClient};
+use pg_spd_protocol::{Fork, RelationId, StoreIdentity, client::Client as StorageClient};
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use postgres::{Client, error::SqlState};
 
@@ -21,6 +21,7 @@ mod support;
 
 const CHILD_ROOT: &str = "PG_SPD_WAIT_TEST_SERVICE";
 const CHILD_CLUSTER: &str = "PG_SPD_WAIT_TEST_CLUSTER";
+const CHILD_REOPEN: &str = "PG_SPD_WAIT_TEST_REOPEN";
 
 #[test]
 fn service_child() -> Result<()> {
@@ -31,7 +32,11 @@ fn service_child() -> Result<()> {
     let identity: u64 = std::env::var(CHILD_CLUSTER)?.parse()?;
     file_runtime()?.block_on(async {
         let backend = FileBackend::open(root.join("store"), file_options())?;
-        let store = PageStore::initialize(backend, store_config(identity)).await?;
+        let store = if std::env::var_os(CHILD_REOPEN).is_some() {
+            PageStore::open(backend, store_config(identity)).await?
+        } else {
+            PageStore::initialize(backend, store_config(identity)).await?
+        };
         Server::bind(store, root.join("ipc"), ServerOptions::default())?
             .run_async(Arc::new(AtomicBool::new(false)))
             .await
@@ -42,6 +47,7 @@ fn service_child() -> Result<()> {
 struct Service {
     child: Option<Child>,
     directory: support::TestDirectory,
+    cluster_id: u64,
 }
 
 impl Service {
@@ -50,33 +56,42 @@ impl Service {
         support::private_dir(directory.path(), "store")?;
         let log = File::create(directory.path().join("service.log"))?;
         let mut service = Self {
-            child: Some(
-                Command::new(std::env::current_exe()?)
-                    .args(["--exact", "ipc_wait::service_child", "--nocapture"])
-                    .env(CHILD_ROOT, directory.path())
-                    .env(CHILD_CLUSTER, cluster_id.to_string())
-                    .stdout(Stdio::from(log.try_clone()?))
-                    .stderr(Stdio::from(log))
-                    .spawn()?,
-            ),
+            child: None,
             directory,
+            cluster_id,
         };
+        service.start(log, false)?;
+        Ok(service)
+    }
+
+    fn start(&mut self, log: File, reopen: bool) -> Result<()> {
+        ensure!(self.child.is_none(), "service already running");
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args(["--exact", "ipc_wait::service_child", "--nocapture"])
+            .env(CHILD_ROOT, self.directory.path())
+            .env(CHILD_CLUSTER, self.cluster_id.to_string())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        if reopen {
+            command.env(CHILD_REOPEN, "1");
+        }
+        self.child = Some(command.spawn()?);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             ensure!(
-                service
-                    .child
+                self.child
                     .as_mut()
                     .expect("service child")
                     .try_wait()?
                     .is_none(),
                 "storage service exited: {}",
-                fs::read_to_string(service.directory.path().join("service.log"))?
+                fs::read_to_string(self.directory.path().join("service.log"))?
             );
             match StorageClient::connect(
-                service.directory.ipc(),
+                self.directory.ipc(),
                 StoreIdentity {
-                    cluster_id,
+                    cluster_id: self.cluster_id,
                     page_size: 8192,
                 },
                 u64::MAX,
@@ -84,8 +99,9 @@ impl Service {
             ) {
                 Ok(mut client) => {
                     client.ping()?;
-                    return Ok(service);
+                    return Ok(());
                 }
+
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -99,6 +115,14 @@ impl Service {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn restart(&mut self) -> Result<()> {
+        self.kill()?;
+        self.start(
+            File::create(self.directory.path().join("service.log"))?,
+            true,
+        )
     }
 
     fn directory(&self) -> Result<&str> {
@@ -291,6 +315,16 @@ fn postgres_waits_handle_notifications_interrupts_and_process_death() -> Result<
 
     service.pause()?;
     // Exceed the client-port limit to detect leaked loans/ports after PG ERROR unwinding.
+    let epoll_descriptors = || -> Result<usize> {
+        let mut count = 0;
+        for entry in fs::read_dir(format!("/proc/{pid}/fd"))? {
+            if fs::read_link(entry?.path())?.to_str() == Some("anon_inode:[eventpoll]") {
+                count += 1;
+            }
+        }
+        Ok(count)
+    };
+    let before = epoll_descriptors()?;
     for _ in 0..10 {
         thread::scope(|scope| -> Result<()> {
             let task = scope
@@ -311,6 +345,10 @@ fn postgres_waits_handle_notifications_interrupts_and_process_death() -> Result<
         })?;
         target.simple_query("SELECT 1")?;
     }
+    ensure!(
+        epoll_descriptors()? == before,
+        "cancelled waits leaked epoll descriptors"
+    );
 
     let started = Instant::now();
     let error = target
@@ -394,5 +432,685 @@ fn postgres_waits_handle_notifications_interrupts_and_process_death() -> Result<
     drop(service);
     drop(postmaster);
     cluster.start("sync", true)?;
+    cluster.finish()
+}
+
+fn relation_id(client: &mut Client, name: &str) -> Result<RelationId> {
+    let row = client.query_one(
+        "SELECT reltablespace::bigint, (SELECT oid::bigint FROM pg_database WHERE datname = current_database()), pg_relation_filenode(oid)::bigint FROM pg_class WHERE oid = $1::text::regclass",
+        &[&name],
+    )?;
+    Ok(RelationId {
+        tablespace: u32::try_from(row.get::<_, i64>(0))?,
+        database: u32::try_from(row.get::<_, i64>(1))?,
+        relfilenumber: u32::try_from(row.get::<_, i64>(2))?,
+        fork: Fork::Main,
+    })
+}
+
+fn enable_service(cluster: &Cluster, client: &mut Client, service: &Service) -> Result<()> {
+    let location = cluster.path().join("tablespace");
+    let quoted: String = client
+        .query_one(
+            "SELECT quote_literal($1::text)",
+            &[&location.to_str().context("tablespace path")?],
+        )?
+        .get(0);
+    client.batch_execute(&format!("CREATE TABLESPACE spd_target LOCATION {quoted}"))?;
+    let oid: String = client
+        .query_one(
+            "SELECT oid::text FROM pg_tablespace WHERE spcname = 'spd_target'",
+            &[],
+        )?
+        .get(0);
+    let directory: String = client
+        .query_one("SELECT quote_literal($1::text)", &[&service.directory()?])?
+        .get(0);
+    for sql in [
+        format!("ALTER SYSTEM SET pg_spd.tablespace_oid = '{oid}'"),
+        format!("ALTER SYSTEM SET pg_spd.ipc_directory = {directory}"),
+        "ALTER SYSTEM SET pg_spd.service = on".into(),
+        "ALTER SYSTEM SET max_wal_senders = 0".into(),
+        "ALTER SYSTEM SET pg_spd.service_timeout_ms = 3000".into(),
+    ] {
+        client.batch_execute(&sql)?;
+    }
+    Ok(())
+}
+
+struct StopPgOnDrop<'a>(&'a Cluster);
+
+impl Drop for StopPgOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.stop("immediate") {
+            eprintln!("physical-truncation test cleanup: {error:#}");
+        }
+    }
+}
+
+fn service_cluster() -> Result<(Cluster, Service, u64)> {
+    let cluster = Cluster::new()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    client.batch_execute("CREATE EXTENSION pg_spd; CREATE EXTENSION injection_points")?;
+    let cluster_id: String = client
+        .query_one(
+            "SELECT system_identifier::text FROM pg_control_system()",
+            &[],
+        )?
+        .get(0);
+    let cluster_id = cluster_id.parse()?;
+    let service = Service::new(cluster_id)?;
+    enable_service(&cluster, &mut client, &service)?;
+    drop(client);
+    cluster.restart("sync", true)?;
+    Ok((cluster, service, cluster_id))
+}
+
+fn storage_client(service: &Service, cluster_id: u64) -> Result<StorageClient> {
+    Ok(StorageClient::connect(
+        service.directory()?,
+        StoreIdentity {
+            cluster_id,
+            page_size: 8192,
+        },
+        u64::MAX,
+        Duration::from_secs(3),
+    )?)
+}
+
+#[test]
+fn physical_vacuum_truncations_survive_restart_and_default_prefetch_recovery() -> Result<()> {
+    let (cluster, mut service, cluster_id) = service_cluster()?;
+    let stop = StopPgOnDrop(&cluster);
+    let mut client = cluster.connect()?;
+    client.batch_execute(
+        "CREATE TABLE physical_truncate(id integer, payload text) TABLESPACE spd_target",
+    )?;
+    client.batch_execute(
+        "INSERT INTO physical_truncate SELECT g, repeat('x', 1000) FROM generate_series(1, 160) g",
+    )?;
+    client.batch_execute(
+        "CREATE TABLE prefetch_probe(id integer, payload text) TABLESPACE spd_target",
+    )?;
+    client.batch_execute(
+        "INSERT INTO prefetch_probe SELECT g, repeat('x', 1000) FROM generate_series(1, 160) g",
+    )?;
+    let relation = relation_id(&mut client, "physical_truncate")?;
+    let before = storage_client(&service, cluster_id)?.nblocks(relation)?;
+    client.batch_execute("CHECKPOINT")?;
+    // Keep this fork physically long so recovery can prefetch cold WAL references.
+    client.batch_execute("DELETE FROM prefetch_probe WHERE id > 1")?;
+    let mut previous = before;
+    for remaining in [80, 8] {
+        client.execute("DELETE FROM physical_truncate WHERE id > $1", &[&remaining])?;
+        client.batch_execute(
+            "VACUUM (TRUNCATE ON, INDEX_CLEANUP OFF, DISABLE_PAGE_SKIPPING ON) physical_truncate",
+        ).with_context(|| format!("physical VACUUM failed:\n{}", fs::read_to_string(&cluster.log).unwrap_or_else(|error| error.to_string())))?;
+        let blocks = storage_client(&service, cluster_id)?.nblocks(relation)?;
+        ensure!(
+            blocks > 0 && blocks < previous,
+            "VACUUM did not physically shrink EOF: {previous} -> {blocks}"
+        );
+        previous = blocks;
+    }
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 8 AND sum(id) = 36 FROM physical_truncate",
+    )?;
+    drop(client);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 8 AND sum(id) = 36 FROM physical_truncate",
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1 AND min(id) = 1 FROM prefetch_probe",
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT current_setting('recovery_prefetch') IN ('on', 'try')",
+    )?;
+    ensure!(
+        storage_client(&service, cluster_id)?.nblocks(relation)? == previous,
+        "redo regrew the durable EOF"
+    );
+    super::assert_sql(
+        &mut client,
+        "SELECT startup_calls > 0 FROM pg_spd_smgr_stats() WHERE operation = 'truncate'",
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT startup_calls > 0 FROM pg_spd_smgr_stats() WHERE operation = 'prefetch'",
+    )?;
+    client.batch_execute("CHECKPOINT")?;
+    drop(client);
+    cluster.stop("fast")?;
+    drop(stop);
+    service.kill()?;
+    cluster.finish()
+}
+
+const TRUNCATE_POINT: &str = "pg-spd-service-truncate-before";
+
+struct TruncatePause {
+    control: Client,
+    attached: bool,
+}
+
+impl TruncatePause {
+    fn new(cluster: &Cluster) -> Result<Self> {
+        let mut control = cluster.connect()?;
+        control.query_one(
+            "SELECT injection_points_attach($1, 'wait')",
+            &[&TRUNCATE_POINT],
+        )?;
+        Ok(Self {
+            control,
+            attached: true,
+        })
+    }
+
+    fn wait_for(&mut self, pid: i32) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if self.control.query_one(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1 AND wait_event = $2)",
+                &[&pid, &TRUNCATE_POINT],
+            )?.get::<_, bool>(0) {
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "backend did not reach truncate injection point"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wake(&mut self) -> Result<()> {
+        self.control
+            .query_one("SELECT injection_points_wakeup($1)", &[&TRUNCATE_POINT])?;
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if self.attached {
+            self.control
+                .query_one("SELECT injection_points_detach($1)", &[&TRUNCATE_POINT])?;
+            self.attached = false;
+        }
+        self.wake()
+    }
+}
+
+impl Drop for TruncatePause {
+    fn drop(&mut self) {
+        if self.attached
+            && let Err(error) = self.release()
+        {
+            eprintln!("could not release truncate injection point: {error:#}");
+        }
+    }
+}
+
+#[test]
+fn critical_truncate_service_loss_panics_cleanly_and_recovers() -> Result<()> {
+    let (cluster, mut service, cluster_id) = service_cluster()?;
+    let stop = StopPgOnDrop(&cluster);
+    let mut client = cluster.connect()?;
+    client.batch_execute(
+        "CREATE TABLE critical_truncate(id integer, payload text) TABLESPACE spd_target",
+    )?;
+    client.batch_execute(
+        "INSERT INTO critical_truncate SELECT g, repeat('x', 1000) FROM generate_series(1, 160) g",
+    )?;
+    let relation = relation_id(&mut client, "critical_truncate")?;
+    let before = storage_client(&service, cluster_id)?.nblocks(relation)?;
+    client.batch_execute("CHECKPOINT")?;
+    client.batch_execute("DELETE FROM critical_truncate WHERE id > 1")?;
+    let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    thread::scope(|scope| -> Result<()> {
+        let mut pause = TruncatePause::new(&cluster)?;
+        // Warm the injection callback's own resources outside the critical section.
+        let warm = scope.spawn(move || {
+            let result = client.query_one("SELECT injection_points_run($1)", &[&TRUNCATE_POINT]);
+            (client, result)
+        });
+        pause.wait_for(pid)?;
+        pause.wake()?;
+        let (mut client, result) = warm.join().expect("warmup thread");
+        result?;
+        let vacuum = scope.spawn(move || {
+            client.batch_execute(
+            "VACUUM (TRUNCATE ON, INDEX_CLEANUP OFF, DISABLE_PAGE_SKIPPING ON) critical_truncate",
+        )
+        });
+        pause.wait_for(pid)?;
+        service.restart()?;
+        pause.release()?;
+        ensure!(
+            vacuum.join().expect("VACUUM thread").is_err(),
+            "critical I/O adopted a replacement service"
+        );
+        Ok(())
+    })?;
+    cluster.stop("immediate")?;
+    let log = fs::read_to_string(&cluster.log)?;
+    ensure!(
+        log.contains("PANIC:") && log.contains("storage owner"),
+        "critical failure was not reported clearly:\n{log}"
+    );
+    ensure!(
+        !log.contains("TRAP:") && !log.contains("failed Assert"),
+        "critical error reporting allocated in a forbidden context:\n{log}"
+    );
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1 AND min(id) = 1 FROM critical_truncate",
+    )?;
+    ensure!(
+        storage_client(&service, cluster_id)?.nblocks(relation)? < before,
+        "redo did not finish failed truncation"
+    );
+    client.batch_execute("CHECKPOINT")?;
+    drop(client);
+    cluster.stop("fast")?;
+    drop(stop);
+    service.kill()?;
+    cluster.finish()
+}
+
+#[test]
+fn service_backed_relations_preserve_lifecycle_and_wal_recovery() -> Result<()> {
+    let cluster = Cluster::new()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    client.batch_execute("CREATE EXTENSION pg_spd; CREATE EXTENSION injection_points; CREATE TABLE ordinary(id integer); INSERT INTO ordinary VALUES (7)")?;
+    let cluster_id: String = client
+        .query_one(
+            "SELECT system_identifier::text FROM pg_control_system()",
+            &[],
+        )?
+        .get(0);
+    let mut service = Service::new(cluster_id.parse()?)?;
+    enable_service(&cluster, &mut client, &service)?;
+    drop(client);
+    cluster.stop("fast")?;
+    for (index, setting) in [
+        "io_method=worker",
+        "max_wal_senders=1",
+        "fsync=off",
+        "full_page_writes=off",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let log = cluster.path().join(format!("invalid-service-{index}.log"));
+        let output = cluster.start_output(
+            &format!("-c shared_preload_libraries=pg_spd -c {setting}"),
+            &log,
+        )?;
+        ensure!(
+            !output.status.success(),
+            "unsafe setting {setting} was accepted"
+        );
+        ensure!(
+            fs::read_to_string(log)?.contains("pg_spd service mode requires"),
+            "unexpected startup failure"
+        );
+    }
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::execute(
+        &mut client,
+        &[
+            "CREATE TABLE svc(id integer NOT NULL, payload text) TABLESPACE spd_target",
+            "CREATE UNIQUE INDEX svc_idx ON svc(id) TABLESPACE spd_target",
+            "INSERT INTO svc SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 1024) g",
+            "UPDATE svc SET payload = 'updated' WHERE id <= 32",
+            "BEGIN",
+            "UPDATE svc SET payload = 'rollback' WHERE id <= 32",
+            "ROLLBACK",
+            "CREATE TABLE svc_toast(payload text) TABLESPACE spd_target",
+            "INSERT INTO svc_toast SELECT string_agg(md5(g::text), '') FROM generate_series(1, 200) g",
+            "VACUUM (FREEZE, ANALYZE) svc",
+            "CHECKPOINT",
+        ],
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1024 AND sum(id) = 524800 AND count(*) FILTER (WHERE payload = 'updated') = 32 FROM svc",
+    )?;
+    super::assert_sql(&mut client, "SELECT length(payload) = 6400 FROM svc_toast")?;
+    client.batch_execute("CREATE TEMP TABLE service_temp(id integer) TABLESPACE spd_target; INSERT INTO service_temp VALUES (9)")?;
+    let temp_path: String = client
+        .query_one("SELECT pg_relation_filepath('service_temp')", &[])?
+        .get(0);
+    ensure!(
+        cluster.data.join(temp_path).exists(),
+        "temporary data did not bypass the service"
+    );
+    super::assert_sql(&mut client, "SELECT sum(id) = 9 FROM service_temp")?;
+    client.batch_execute("DROP TABLE service_temp")?;
+    super::assert_sql(
+        &mut client,
+        "SELECT checkpointer_calls > 0 FROM pg_spd_smgr_stats() WHERE operation = 'writev'",
+    )?;
+    let relation = relation_id(&mut client, "svc")?;
+    let path: String = client
+        .query_one("SELECT pg_relation_filepath('svc')", &[])?
+        .get(0);
+    ensure!(
+        !cluster.data.join(path).exists(),
+        "routed data was written through md"
+    );
+    {
+        let mut storage = StorageClient::connect(
+            service.directory()?,
+            StoreIdentity {
+                cluster_id: cluster_id.parse()?,
+                page_size: 8192,
+            },
+            u64::MAX,
+            Duration::from_secs(3),
+        )?;
+        ensure!(storage.nblocks(relation)? > 0, "external relation is empty");
+        let mut page = vec![0; 8192];
+        storage.read_pages(relation, 0, &mut page)?;
+        ensure!(
+            page.iter().any(|byte| *byte != 0),
+            "external data is all zero"
+        );
+        for fork in [Fork::FreeSpaceMap, Fork::VisibilityMap] {
+            ensure!(
+                storage.exists(RelationId { fork, ..relation })?,
+                "fork {fork:?} was not stored externally"
+            );
+        }
+        client.batch_execute("BEGIN; CREATE TABLE aborted(id integer) TABLESPACE spd_target")?;
+        let aborted = relation_id(&mut client, "aborted")?;
+        client.batch_execute("INSERT INTO aborted VALUES (1); ROLLBACK")?;
+        ensure!(!storage.exists(aborted)?, "aborted relation is still live");
+    }
+
+    for sql in [
+        "CREATE UNLOGGED TABLE forbidden(id integer) TABLESPACE spd_target",
+        "CREATE UNLOGGED TABLE forbidden AS SELECT 1 AS id",
+        "ALTER TABLE svc SET UNLOGGED",
+        "ALTER TABLE svc SET TABLESPACE pg_default",
+        "REINDEX (TABLESPACE pg_default) TABLE svc",
+        "CREATE DATABASE forbidden",
+        "DROP DATABASE postgres",
+        "ALTER DATABASE postgres SET TABLESPACE spd_target",
+        "DROP TABLESPACE spd_target",
+        "SELECT pg_backup_start('forbidden', true)",
+        "SELECT pg_relation_size('svc')",
+    ] {
+        let error = client
+            .batch_execute(sql)
+            .expect_err("unsupported operation admitted");
+        ensure!(
+            error.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED),
+            "{sql}: {error}"
+        );
+    }
+    let backup = Command::new(cluster.bin.join("pg_basebackup"))
+        .arg("-D")
+        .arg(cluster.path().join("unsupported-backup"))
+        .arg("-h")
+        .arg(cluster.path())
+        .args([
+            "-p",
+            &super::PORT.to_string(),
+            "-U",
+            "spd_test",
+            "--no-password",
+        ])
+        .output()?;
+    ensure!(
+        !backup.status.success(),
+        "physical replication backup was admitted"
+    );
+    ensure!(
+        String::from_utf8_lossy(&backup.stderr).contains("max_wal_senders"),
+        "unexpected backup failure"
+    );
+
+    drop(client);
+    cluster.stop("fast")?;
+    {
+        let mut storage = StorageClient::connect(
+            service.directory()?,
+            StoreIdentity {
+                cluster_id: cluster_id.parse()?,
+                page_size: 8192,
+            },
+            u64::MAX,
+            Duration::from_secs(3),
+        )?;
+        let mut original = vec![0; 8192];
+        storage.read_pages(relation, 0, &mut original)?;
+        let mut corrupt = original.clone();
+        corrupt[200] ^= 1;
+        storage.write_pages(relation, 0, &corrupt)?;
+        cluster.start("sync", true)?;
+        let mut reader = cluster.connect()?;
+        reader.batch_execute("SET enable_indexscan = off; SET enable_indexonlyscan = off; SET enable_bitmapscan = off")?;
+        let error = reader
+            .query_one("SELECT sum(length(payload)) FROM svc", &[])
+            .expect_err("corrupt service page was accepted");
+        ensure!(error.code() == Some(&SqlState::DATA_CORRUPTED), "{error}");
+        storage.write_pages(relation, 0, &original)?;
+        super::assert_sql(&mut reader, "SELECT count(*) = 1024 FROM svc")?;
+        drop(reader);
+    }
+    cluster.stop("fast")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1024 AND count(*) FILTER (WHERE payload = 'updated') = 32 FROM svc",
+    )?;
+    super::assert_sql(&mut client, "SELECT length(payload) = 6400 FROM svc_toast")?;
+    client.batch_execute("SET enable_seqscan = off")?;
+    super::assert_sql(&mut client, "SELECT id = 512 FROM svc WHERE id = 512")?;
+    client.batch_execute("SET enable_seqscan = on")?;
+    super::assert_sql(
+        &mut client,
+        "SELECT calls > 0 FROM pg_spd_smgr_stats() WHERE operation = 'sync_readv'",
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT calls = 0 FROM pg_spd_smgr_stats() WHERE operation = 'fd'",
+    )?;
+
+    service.pause()?;
+    let mut control = cluster.connect()?;
+    let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    thread::scope(|scope| -> Result<()> {
+        let task = scope.spawn(|| client.query_one("SELECT count(*) FROM svc", &[]));
+        wait_for_ipc(&mut control, pid)?;
+        control.query_one("SELECT pg_cancel_backend($1)", &[&pid])?;
+        thread::sleep(Duration::from_millis(150));
+        ensure!(
+            !task.is_finished(),
+            "smgr cancelled before draining the request"
+        );
+        service.resume()?;
+        let error = task
+            .join()
+            .expect("query thread")
+            .expect_err("query cancelled");
+        ensure!(error.code() == Some(&SqlState::QUERY_CANCELED), "{error}");
+        Ok(())
+    })?;
+    super::assert_sql(&mut client, "SELECT count(*) = 1024 FROM svc")?;
+    drop(control);
+
+    super::execute(
+        &mut client,
+        &[
+            "BEGIN",
+            "TRUNCATE svc",
+            "ROLLBACK",
+            "CHECKPOINT",
+            "INSERT INTO svc VALUES (5000, 'WAL recovery')",
+            "CREATE TABLE replay_drop(id integer) TABLESPACE spd_target",
+            "INSERT INTO replay_drop VALUES (1)",
+            "DROP TABLE replay_drop",
+            "CREATE TABLE truncate_recover(id integer) TABLESPACE spd_target",
+            "INSERT INTO truncate_recover VALUES (1)",
+            "TRUNCATE truncate_recover",
+            "INSERT INTO truncate_recover VALUES (2)",
+        ],
+    )?;
+    drop(client);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1025 AND count(*) FILTER (WHERE id = 5000 AND payload = 'WAL recovery') = 1 FROM svc",
+    )?;
+    super::assert_sql(&mut client, "SELECT to_regclass('replay_drop') IS NULL")?;
+    super::assert_sql(
+        &mut client,
+        "SELECT count(*) = 1 AND min(id) = 2 FROM truncate_recover",
+    )?;
+    super::assert_sql(
+        &mut client,
+        "SELECT sum(startup_calls) > 0 FROM pg_spd_smgr_stats()",
+    )?;
+    client.batch_execute("CHECKPOINT")?;
+
+    service.restart()?;
+    let error = client
+        .query_one("SELECT count(*) FROM svc", &[])
+        .expect_err("replacement service was accepted");
+    ensure!(
+        error
+            .as_db_error()
+            .context("SQL error")?
+            .message()
+            .contains("incarnation changed"),
+        "{error}"
+    );
+    let mut other = cluster.connect()?;
+    let error = other
+        .query_one("SELECT count(*) FROM svc", &[])
+        .expect_err("shared fence was bypassed");
+    ensure!(
+        error
+            .as_db_error()
+            .context("SQL error")?
+            .message()
+            .contains("fenced"),
+        "{error}"
+    );
+    super::assert_sql(&mut other, "SELECT sum(id) = 7 FROM ordinary")?;
+    drop(other);
+    drop(client);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(&mut client, "SELECT count(*) = 1025 FROM svc")?;
+    client.batch_execute("CREATE TABLE failure_drop(id integer) TABLESPACE spd_target")?;
+    let failure_drop = relation_id(&mut client, "failure_drop")?;
+    client.batch_execute("INSERT INTO failure_drop VALUES (1)")?;
+    client.batch_execute("CHECKPOINT")?;
+    service.pause()?;
+    // Post-commit unlink failure must warn and fence, not turn COMMIT into ERROR.
+    client.batch_execute("DROP TABLE failure_drop")?;
+    super::assert_sql(&mut client, "SELECT to_regclass('failure_drop') IS NULL")?;
+    let error = client
+        .query_one("SELECT count(*) FROM svc", &[])
+        .expect_err("unlink failure did not fence storage");
+    ensure!(
+        error
+            .as_db_error()
+            .context("SQL error")?
+            .message()
+            .contains("fenced"),
+        "{error}"
+    );
+    service.resume()?;
+    drop(client);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(&mut client, "SELECT count(*) = 1025 FROM svc")?;
+    super::assert_sql(&mut client, "SELECT to_regclass('failure_drop') IS NULL")?;
+    {
+        let mut storage = StorageClient::connect(
+            service.directory()?,
+            StoreIdentity {
+                cluster_id: cluster_id.parse()?,
+                page_size: 8192,
+            },
+            u64::MAX,
+            Duration::from_secs(3),
+        )?;
+        ensure!(
+            !storage.exists(failure_drop)?,
+            "WAL did not finish failed post-commit deletion"
+        );
+    }
+    client.batch_execute("CREATE TABLE error_drop(id integer) TABLESPACE spd_target")?;
+    let error_drop = relation_id(&mut client, "error_drop")?;
+    client.batch_execute("CHECKPOINT")?;
+    client
+        .batch_execute("SELECT injection_points_attach('pg-spd-service-unlink-before', 'error')")?;
+    // A native PG ERROR must unwind resources before PgTryBuilder downgrades cleanup.
+    client.batch_execute("DROP TABLE error_drop")?;
+    client.batch_execute("SELECT injection_points_detach('pg-spd-service-unlink-before')")?;
+    super::assert_sql(&mut client, "SELECT to_regclass('error_drop') IS NULL")?;
+    let error = client
+        .query_one("SELECT count(*) FROM svc", &[])
+        .expect_err("native unlink error did not fence storage");
+    ensure!(
+        error
+            .as_db_error()
+            .context("SQL error")?
+            .message()
+            .contains("fenced"),
+        "{error}"
+    );
+    drop(client);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::assert_sql(&mut client, "SELECT count(*) = 1025 FROM svc")?;
+    {
+        let mut storage = StorageClient::connect(
+            service.directory()?,
+            StoreIdentity {
+                cluster_id: cluster_id.parse()?,
+                page_size: 8192,
+            },
+            u64::MAX,
+            Duration::from_secs(3),
+        )?;
+        ensure!(
+            !storage.exists(error_drop)?,
+            "WAL did not finish deletion after native PG ERROR"
+        );
+    }
+    client.batch_execute("DROP TABLE svc, svc_toast, truncate_recover; CHECKPOINT")?;
+    drop(client);
+    cluster.stop("fast")?;
+    service.kill()?;
     cluster.finish()
 }

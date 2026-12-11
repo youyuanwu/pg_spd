@@ -10,7 +10,7 @@ The PostgreSQL development branch exposes `f_smgr` in
 [storage/smgr.h](../postgres/src/include/storage/smgr.h) and adds
 `smgrregister()` and `smgrget()`. It follows Neon's extensible-smgr pattern, but
 is a separate, PG19-specific experimental interface, not a compatible Neon or
-upstream ABI. The current `PG_SPD_SMGR_API_VERSION` is 2.
+upstream ABI. The current `PG_SPD_SMGR_API_VERSION` is 3; rebuild with `just init`.
 
 An extension loaded through `shared_preload_libraries` can copy the table
 returned by `smgrget(SMGR_MD)`, replace callbacks, and register it with a unique
@@ -30,6 +30,57 @@ temporary-backend identifier.
 All callbacks except init and shutdown are required. The API preserves the
 existing md-oriented AIO and sync interfaces.
 
+Version 3 changes `DropRelationsAllBuffers()` to choose its optimized path from
+cached sizes only. When any fork size is unknown it scans the buffer pool
+instead of issuing a storage existence lookup. Deletion can run after a
+transaction has committed, where a failed remote lookup must not raise ERROR
+before the warning-only unlink callback is reached.
+
+## Rust adapter and error boundaries
+
+The extension uses pgrx's generated `pg_sys::f_smgr` and callback signatures
+directly. `crates/core/src/smgr.rs` owns registration, md delegation, routing,
+and shared counters/failure fencing. PostgreSQL atomics protect counters and
+the fence; pgrx's `PgSpinLock` protects the shared service incarnation.
+`admission.rs` owns the utility/function hooks, and `service.rs` calls the
+typed IPC client directly. There is no private ASCII-operation dispatcher or
+hand-written C/Rust request structure.
+
+Rust callbacks use `#[pg_guard]`; calls through saved PostgreSQL function
+pointers additionally use `pg_guard_ffi_boundary`, just like generated
+`pg_sys` calls. A failure guard fences storage when a service operation unwinds,
+after its owned client/loans have been released.
+
+There is no extension-side C shim. The wait set has a Rust RAII owner and no
+transaction resource owner. The client's wait preparation hook creates it
+outside critical sections and before submitting a request; transaction/startup
+client caching keeps it available for physical truncation after the size
+lookup. Completion/abort and process exit release cached resources; relation
+close must not discard a process-owned client needed by another cached redo
+size. Post-transaction cleanup does not retain a newly opened client.
+Unlink uses `PgTryBuilder` to
+handle native PostgreSQL ERRORs and Rust panics after destructors run.
+`PgTryBuilder` clears handled PostgreSQL error state; the callback then restores
+the saved memory context/interrupt holdoffs and reports WARNING. Default md
+errors are rethrown unchanged. Do not substitute plain `catch_unwind`, which
+does not perform PostgreSQL error-state cleanup.
+
+smgr's interrupt protection is either an interrupt holdoff or a critical
+section. In particular, `RelationTruncate()`/redo enter a critical section
+without necessarily adding a holdoff. Service failures there unwind into a
+`PgTryBuilder` handler that reports PANIC with `ErrorContext` selected, so
+pgrx diagnostic allocation is allowed without permitting normal allocations
+in the critical path. Cold/unprepared critical I/O is rejected explicitly.
+Redo truncation uses the supplied current size to ignore older targets beyond
+an already-shorter EOF, rather than asking the store to grow it.
+
+The Rust build script verifies the installed smgr API header and derives the
+injection-point cfg from `pg_config.h`. Injection calls use a guarded Rust FFI
+declaration (pgrx omits that header) and compile to a no-op when PostgreSQL was
+built without injection support, matching its C macro semantics.
+Tests check descriptor cleanup across repeated cancellation and injected
+unlink-error handling followed by WAL cleanup.
+
 ## Synchronous completion without a file descriptor
 
 The development branch additionally exposes `pgaio_io_complete_readv_sync()` in
@@ -38,16 +89,19 @@ already-read result with `io_method=sync`, without storing an FD or using an I/O
 executor.
 
 The caller sets the target and registers appropriate result callbacks, performs
-the synchronous read, and passes its byte count (or negative errno) to the
-completion helper. Stage and completion callbacks then transfer/release AIO
+the synchronous read, and passes the result in the units expected by those
+callbacks to the completion helper. The md spike registers md's byte-to-block
+callback and supplies bytes; the external service supplies successful blocks
+directly without an md callback. Service read failures raise a storage ERROR
+before staging. Stage and completion callbacks then transfer/release AIO
 pins, validate pages, and wake waiters normally. During the read, the handle
 remains handed out and buffer I/O remains owned by the caller's resource owner;
 an ERROR unwinds through its existing abort cleanup. No asynchronous completion
 or custom checkpoint durability is provided.
 
-The pg_spd proof uses `mdreadv()` and md's byte-result callback/error reporter.
-A non-filesystem backend must define its own error semantics rather than assume
-md's file-path messages are appropriate.
+The default md proof still uses `mdreadv()` and md's error reporter.
+Service reads use only the ordinary buffer completion/verification callbacks;
+they never report an RPC failure as an md file-path error or supply an FD.
 
 ## Service-wait integration probe
 
@@ -60,9 +114,13 @@ on query cancellation; detecting postmaster death releases them before exiting
 the orphan backend. See the [service wait probe](storage-service.md#postgresql-wait-probe)
 for setup and tests.
 
-This is not yet a safe drop-in for smgr callbacks. Each callback needs explicit
-interrupt/lock/critical-section and accepted-write draining rules; abandoning a
-response does not cancel service-side I/O. Relation pages still use md, and
+The opt-in [restricted service mode](storage-service.md#restricted-postgresql-storage-mode)
+uses this wait machinery under smgr's existing interrupt protection. It drains
+accepted work before allowing cancellation at the caller's safe boundary, and
+fences external I/O across processes on failure or service-incarnation change.
+Unlike the SQL probe, it does not interrupt an outstanding callback just to
+cancel a query. Its wait set is explicitly freed and not attached to the
+releasing transaction resource owner, allowing post-transaction cleanup.
 IPC setup/teardown still performs synchronous library/filesystem operations.
 
 See the [page-I/O design](spdk-page-io-design.md) for scope and architecture, and

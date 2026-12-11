@@ -1,29 +1,20 @@
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::CString;
 
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
+mod admission;
 mod ipc;
+mod service;
+mod smgr;
 
 pgrx::pg_module_magic!(name, version);
 
 static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
-
-#[repr(C)]
-#[derive(Default)]
-struct CounterSnapshot {
-    calls: u64,
-    blocks: u64,
-    checkpointer_calls: u64,
-    startup_calls: u64,
-}
-
-unsafe extern "C-unwind" {
-    fn pg_spd_smgr_install(tablespace_oid: *mut c_int, sync_reads: *mut bool);
-    fn pg_spd_smgr_stats_count() -> c_int;
-    fn pg_spd_smgr_stats_read(operation: c_int, snapshot: *mut CounterSnapshot) -> *const c_char;
-}
+static SERVICE: GucSetting<bool> = GucSetting::<bool>::new(false);
+static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -33,7 +24,7 @@ pub extern "C-unwind" fn _PG_init() {
 
     GucRegistry::define_int_guc(
         c"pg_spd.tablespace_oid",
-        c"Tablespace routed through the md-backed pg_spd adapter (0 disables routing).",
+        c"Tablespace routed through pg_spd (0 disables routing).",
         c"Experimental routing; set before startup and restart after changes.",
         &TABLESPACE_OID,
         0,
@@ -49,12 +40,43 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Postmaster,
         GucFlags::default(),
     );
-    // The GUC has static lifetime and is fixed before any relation is opened.
-    unsafe {
-        pg_sys::ffi::pg_guard_ffi_boundary(|| {
-            pg_spd_smgr_install(TABLESPACE_OID.as_ptr(), SYNC_READS.as_ptr())
-        });
+    GucRegistry::define_bool_guc(
+        c"pg_spd.service",
+        c"Use the external file-storage service for the selected tablespace.",
+        c"Restricted disposable-cluster mode; requires io_method=sync and max_wal_senders=0.",
+        &SERVICE,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"pg_spd.ipc_directory",
+        c"Private absolute directory of the external storage service.",
+        c"Create the service with this cluster's system identifier before using routed relations.",
+        &IPC_DIRECTORY,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"pg_spd.service_timeout_ms",
+        c"Maximum time for each external storage exchange.",
+        c"A failure fences external storage until controlled restart; no replay.",
+        &SERVICE_TIMEOUT_MS,
+        1,
+        i32::MAX,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    if SERVICE.get()
+        && IPC_DIRECTORY.get().is_none_or(|directory| {
+            directory
+                .to_str()
+                .ok()
+                .is_none_or(|path| !std::path::Path::new(path).is_absolute())
+        })
+    {
+        error!("pg_spd service mode requires an absolute pg_spd.ipc_directory");
     }
+    smgr::install();
 }
 
 #[pg_extern(immutable, parallel_safe)]
@@ -74,21 +96,11 @@ fn pg_spd_smgr_stats() -> TableIterator<
     ),
 > {
     let mut rows = Vec::new();
-    for operation in 0..unsafe { pg_spd_smgr_stats_count() } {
-        let mut snapshot = CounterSnapshot::default();
-        // The shim fills the snapshot and returns a static operation name.
-        let name = unsafe {
-            let name = pg_sys::ffi::pg_guard_ffi_boundary(|| {
-                pg_spd_smgr_stats_read(operation, &mut snapshot)
-            });
-            CStr::from_ptr(name)
-                .to_str()
-                .expect("invalid operation name in pg_spd C shim")
-                .to_owned()
-        };
+    for (operation, name) in smgr::OPERATION_NAMES.iter().enumerate() {
+        let snapshot = smgr::snapshot(operation);
         let count = |value| i64::try_from(value).expect("pg_spd statistics exceeded SQL bigint");
         rows.push((
-            name,
+            (*name).to_owned(),
             count(snapshot.calls),
             count(snapshot.blocks),
             count(snapshot.checkpointer_calls),

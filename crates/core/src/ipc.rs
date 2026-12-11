@@ -1,4 +1,7 @@
+//! Main-thread PostgreSQL waits shared by the SQL probe and smgr adapter.
+
 use std::{
+    ffi::{c_int, c_long},
     fmt,
     io::{self, ErrorKind},
     os::fd::AsRawFd,
@@ -12,8 +15,78 @@ use pg_spd_protocol::{
 };
 use pgrx::prelude::*;
 
-unsafe extern "C-unwind" {
-    fn pg_spd_ipc_wait(fd: std::ffi::c_int, timeout_ms: std::ffi::c_long) -> bool;
+// The wait event is registered lazily in each PostgreSQL process, after fork.
+static mut WAIT_EVENT: u32 = 0;
+
+struct WaitSet {
+    set: *mut pg_sys::WaitEventSet,
+    fd: c_int,
+    wait_event: u32,
+}
+
+impl Drop for WaitSet {
+    fn drop(&mut self) {
+        unsafe { pg_sys::FreeWaitEventSet(self.set) };
+    }
+}
+
+impl WaitSet {
+    fn prepare(fd: c_int) -> io::Result<Self> {
+        pg_sys::submodules::thread_check::check_active_thread();
+        if unsafe { pg_sys::CritSectionCount } > 0 {
+            return Err(io::Error::other(
+                "storage wait was not prepared before the critical section",
+            ));
+        }
+        let wait_event = unsafe {
+            if WAIT_EVENT == 0 {
+                WAIT_EVENT = pg_sys::WaitEventExtensionNew(c"PgSpdIpc".as_ptr());
+            }
+            WAIT_EVENT
+        };
+        // Commit/abort cleanup cannot attach resources to a releasing owner.
+        let set = Self {
+            set: unsafe { pg_sys::CreateWaitEventSet(std::ptr::null_mut(), 3) },
+            fd,
+            wait_event,
+        };
+        unsafe {
+            pg_sys::AddWaitEventToSet(
+                set.set,
+                pg_sys::WL_LATCH_SET,
+                pg_sys::PGINVALID_SOCKET,
+                pg_sys::MyLatch,
+                std::ptr::null_mut(),
+            );
+            if pg_sys::IsUnderPostmaster {
+                pg_sys::AddWaitEventToSet(
+                    set.set,
+                    pg_sys::WL_POSTMASTER_DEATH,
+                    pg_sys::PGINVALID_SOCKET,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+            pg_sys::AddWaitEventToSet(
+                set.set,
+                pg_sys::WL_SOCKET_READABLE,
+                fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        Ok(set)
+    }
+
+    fn wait(&self, timeout_ms: c_long) -> bool {
+        unsafe { pg_sys::ResetLatch(pg_sys::MyLatch) };
+        pgrx::check_for_interrupts();
+        let mut event = pg_sys::WaitEvent::default();
+        let count = unsafe {
+            pg_sys::WaitEventSetWait(self.set, timeout_ms, &mut event, 1, self.wait_event)
+        };
+        count == 0 || event.events & pg_sys::WL_POSTMASTER_DEATH == 0
+    }
 }
 
 #[derive(Debug)]
@@ -27,19 +100,41 @@ impl fmt::Display for PostmasterDied {
 
 impl std::error::Error for PostmasterDied {}
 
-struct PgWait;
+#[derive(Default)]
+pub(crate) struct PgWait {
+    set: Option<WaitSet>,
+}
 
 impl Wait for PgWait {
     fn check_interrupts(&mut self) -> io::Result<()> {
+        // Holdoffs and critical sections defer cancellation until the callback drains.
         pgrx::check_for_interrupts();
         Ok(())
     }
 
-    fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()> {
-        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as std::ffi::c_long;
+    fn prepare(&mut self, notifications: Notifications<'_>) -> io::Result<()> {
         let fd = notifications.descriptor().as_raw_fd();
-        let alive =
-            unsafe { pg_sys::ffi::pg_guard_ffi_boundary(|| pg_spd_ipc_wait(fd, timeout_ms)) };
+        if let Some(set) = &self.set {
+            if set.fd != fd {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "storage notification descriptor changed",
+                ));
+            }
+        } else {
+            self.set = Some(WaitSet::prepare(fd)?);
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()> {
+        let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as c_long;
+        self.prepare(notifications)?;
+        let alive = self
+            .set
+            .as_ref()
+            .expect("prepared storage wait")
+            .wait(timeout_ms);
         if !alive {
             return Err(io::Error::new(ErrorKind::ConnectionAborted, PostmasterDied));
         }
@@ -58,7 +153,7 @@ fn ping(directory: &str, timeout: Duration) -> io::Result<()> {
         identity,
         std::process::id().into(),
         timeout,
-        PgWait,
+        PgWait::default(),
     )?;
     client.ping()
 }
@@ -72,14 +167,19 @@ fn pg_spd_service_ping(ipc_directory: &str, timeout_ms: default!(i32, 5000)) -> 
         error!("pg_spd service timeout must be positive");
     }
     if let Err(error) = ping(ipc_directory, Duration::from_millis(timeout_ms as u64)) {
-        if error
-            .get_ref()
-            .is_some_and(|source| source.is::<PostmasterDied>())
-        {
-            // The pending loan and client are gone before PostgreSQL exits.
-            unsafe { pg_sys::proc_exit(1) };
-        }
+        exit_if_postmaster_died(&error);
         error!("pg_spd service request failed: {error}");
     }
+
     true
+}
+
+pub(crate) fn exit_if_postmaster_died(error: &io::Error) {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<PostmasterDied>())
+    {
+        // The pending loan and client are gone before PostgreSQL exits.
+        unsafe { pg_sys::proc_exit(1) };
+    }
 }

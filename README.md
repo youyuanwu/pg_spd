@@ -7,14 +7,15 @@ The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
 toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
 storage-manager adapter, opt-in tablespace routing, and shared diagnostic
 counters. An opt-in synchronous mode exercises a completion bridge that passes
-no file descriptor to AIO. All PostgreSQL data still uses normal md storage.
+no file descriptor to AIO. md remains the default; a separate, restricted
+`pg_spd.service=on` mode routes new permanent relations in the selected
+tablespace to the file-backed storage service.
 A standalone shared page-store engine, byte-object contract, and POSIX-file
 backend live in `crates/storage`. The `pg_spd_io` service exposes that engine
 through bounded iceoryx2 shared-memory request/response with a synchronous client in
 `crates/protocol`. IPC headers use vercode; page payloads remain raw, and the
 storage journal has its own unchanged format. A superuser-only
-`pg_spd_service_ping()` diagnostic exercises PostgreSQL-aware IPC waits, but
-relation storage is not connected to the service yet.
+`pg_spd_service_ping()` diagnostic exercises PostgreSQL-aware IPC waits.
 The SPDK backend remains future work; the previous storage
 socket transport has been removed.
 The service uses a single-threaded Tokio coordinator and at most two blocking
@@ -42,7 +43,9 @@ cargo install just --locked --jobs 2
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,
 Neon-inspired callback-registration patch and a synchronous AIO completion
-helper. The stable branch is unchanged.
+helper. API version 3 also avoids storage existence probes during post-commit
+buffer invalidation, so service loss can be reported safely by unlink.
+The stable branch is unchanged.
 Rebuild after changing the submodule or its headers:
 
 ```sh
@@ -85,7 +88,8 @@ just check
   [service/transport](docs/storage-service.md) for boundaries and limitations.
 - `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
   extension preloaded. It checks that changing routing or completion mode within
-  a session is rejected. These tests run inside rolled-back transactions.
+  a session is rejected, and that redo truncation of an already-shorter fork
+  performs no storage I/O. These tests run inside rolled-back transactions.
 - `just smgr-test` installs the extension and runs the Rust integration harness
   in `crates/e2e`. It owns a disposable cluster and verifies opt-in table/index
   routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
@@ -97,6 +101,16 @@ just check
   A separate disposable cluster/service scenario verifies IPC notifications,
   repeated query cancellation and loan cleanup, statement/completion deadlines,
   service death, and backend exit after postmaster death.
+  The restricted service-backed scenario verifies heap/index/TOAST and
+  main/FSM/VM storage with no md data file, clean restart and WAL replay,
+  aborted create/truncate, callback cancellation draining, admission/startup
+  fences, service-incarnation changes, and failed post-commit deletion recovery.
+  An injected native unlink ERROR also verifies Rust resource unwinding,
+  `PgTryBuilder` warning conversion, and subsequent WAL cleanup. Repeated
+  cancellation also checks that Rust-owned wait sets leak no epoll descriptors.
+  Physical-VACUUM cases verify decreasing external EOF, repeated-truncation WAL
+  replay with recovery prefetch enabled, prepared waits inside critical
+  sections, and clear PANIC/recovery after service loss during truncation.
   These lifecycle scenarios cannot run inside a `#[pg_test]` backend.
 
 The lifecycle harness uses private Unix sockets with TCP disabled, stops only
@@ -117,9 +131,10 @@ PG_SPD_TEST_PG_CONFIG="$PWD/.pgrx/pg19/bin/pg_config" \
 harness uses `$PGRX_HOME/pg19/bin/pg_config`. Cargo's repo-local `PGRX_HOME`
 default applies to the direct test command as well.
 
-`just smoke` retains the smaller extension load/restart check. These tests prove
-md-backed dispatch and the opt-in completion bridge, not custom-storage
-durability. Fault tests modify only files in their disposable tablespace.
+`just smoke` retains the smaller md-backed extension load/restart check.
+The lifecycle harness additionally checks the restricted file-service path;
+neither establishes SPDK or general production recovery correctness.
+Fault tests modify only their disposable storage.
 
 When an installable release-profile package is needed, run `just build`. It uses
 a separate Cargo profile and is not required for the development checks.
@@ -130,7 +145,8 @@ For the independent file-backed service, see the
 [disposable service workflow](docs/storage-service.md). The PostgreSQL adapter
 below still uses md; starting the service does not change that routing.
 The service documentation also describes the
-[PostgreSQL wait probe](docs/storage-service.md#postgresql-wait-probe).
+[PostgreSQL wait probe](docs/storage-service.md#postgresql-wait-probe) and the
+[restricted external-storage mode](docs/storage-service.md#restricted-postgresql-storage-mode).
 
 Install with `just install`. In a disposable cluster using this project's
 patched PG19 build, configure:

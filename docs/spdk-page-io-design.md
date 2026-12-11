@@ -6,11 +6,10 @@ This is an experimental project, not a production-safe backend. The Rust/pgrx
 bootstrap, md-backed smgr adapter, opt-in non-FD synchronous read completion
 bridge, standalone physical file backend, shared relation-storage engine,
 and a bounded iceoryx2 shared-memory service/client are implemented.
-A PostgreSQL diagnostic now exercises latch/interrupt/postmaster-death-aware
-service waits. External-storage routing and SPDK remain proposed;
-PostgreSQL still uses md.
-The `postgres` submodule is pinned to
-`0abf08969d0ee709c612e5db44ccea4da36ce1ac` on `pg-spd-smgr-pg19`, based on
+A restricted opt-in PostgreSQL mode routes real relation storage to the file
+service with interrupt draining, shared failure/incarnation fences, and tested
+WAL crash replay. md remains the default; SPDK remains proposed.
+The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;
 `REL_19_STABLE` remains unchanged. Recheck interfaces when changing the pin.
@@ -43,7 +42,7 @@ calling buffer APIs alone would not replace storage underneath those buffers.
   Neon's callback-table and reverse-ownership-selection pattern. The copied
   tables keep md as the default. No Neon WAL changes or persistence arguments
   were imported, and this is not a compatible Neon ABI.
-- A narrow C shim wraps md callbacks with unchanged default behavior. pgrx owns
+- Rust callbacks wrap md using pgrx's generated `f_smgr` bindings with unchanged default behavior. pgrx owns
   preload setup, restart-only `pg_spd.tablespace_oid`/`pg_spd.sync_reads` GUCs,
   and the `pg_spd_smgr_stats()` SQL diagnostic.
 - With `pg_spd.sync_reads=on` and `io_method=sync`, the wrapper performs md reads
@@ -74,11 +73,11 @@ See the [development workflow](../README.md) for verified setup and validation
 commands and the [core interface notes](postgresql-smgr-api.md)
 for the patch contract. The standalone
 [physical storage contract and file backend](storage-backend.md) and
-[shared page-store engine](page-store.md) have direct tests but no PostgreSQL
-connection. The [shared-memory service/client](storage-service.md) now has real
-multi-process storage tests. No SPDK backend is implemented yet. The PostgreSQL
-completion spike still uses md's synchronous reader and byte-result/error
-reporter; it is not evidence of a complete non-filesystem backend or its durability.
+[shared page-store engine](page-store.md) have direct tests and a
+[restricted PostgreSQL connection](storage-service.md#restricted-postgresql-storage-mode).
+Multi-process SQL tests cover real service data, clean restart, WAL replay, and
+failure fencing. Service reads complete blocks without an md callback or FD.
+No SPDK backend is implemented; file tests do not establish device durability.
 
 ## Decisions from the design review
 
@@ -178,9 +177,11 @@ or page reconstruction from WAL during ordinary reads.
   building the extension and file-backend test path must not require SPDK.
 - PostgreSQL is pinned to the patched PG19 development branch; the workspace pins
   pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
-  checks have been validated against this source. The C shim compiles against
-  the selected server headers and requires `PG_SPD_SMGR_API_VERSION == 2`;
-  it avoids hand-written Rust layouts for the new callback table.
+  checks have been validated against this source. Rust uses the generated
+  callback-table layout and signatures. Rust assertions and the build script
+  require `PG_SPD_SMGR_API_VERSION == 3`; there is no extension-side C shim.
+  Wait sets use RAII, unlink uses `PgTryBuilder`, and injection-point calls are
+  gated on the installed PostgreSQL build configuration.
   PostgreSQL errors crossing into Rust use pgrx's FFI error guard.
   Pin compatible SPDK, `rust-spdk-io`, and IPC revisions when adding them.
   Major-version alignment alone does not validate changed interfaces, and
@@ -241,7 +242,7 @@ selected physical backend.
 
 | Transport | Role | Conditions |
 | --- | --- | --- |
-| iceoryx2 request/response | Implemented storage IPC and PostgreSQL wait probe | Bounded static loans, non-lossy backpressure, targeted event notifications; smgr callback interrupt/drain rules remain unimplemented |
+| iceoryx2 request/response | Implemented storage IPC and restricted PostgreSQL storage | Bounded static loans, non-lossy backpressure, targeted event notifications, interrupt draining, and shared failure/incarnation fencing |
 | PostgreSQL DSM + `shm_mq` | Not selected | Would require a PostgreSQL-managed worker with suitable startup/shutdown lifetime; not directly an external-daemon transport |
 
 Use iceoryx2's supported shared-memory-compatible headers and byte-slice payloads,
@@ -335,11 +336,10 @@ the initial experiment.
 
 ### Routing and scope
 
-The remainder of this section describes the future custom backend. The current
-md-only wrapper adds no storage restrictions beyond its preload/routing
-configuration and temporary-relation bypass; it retains normal md semantics,
-including for unlogged relations. Admission fences below are required before
-switching to external storage, not claimed as implemented today.
+The default md wrapper retains normal semantics, including unlogged relations.
+The opt-in `pg_spd.service` mode now implements the restricted file-backed
+path. Its conservative cluster-wide admission fences are documented in the
+[service workflow](storage-service.md#restricted-postgresql-storage-mode).
 
 Persist the selected tablespace identity in restart-stable configuration. Route
 by physical relation identity, not SQL name or a backend-local lookup. The same
@@ -353,12 +353,12 @@ Support the main, free-space-map, and visibility-map forks. Temporary relations,
 temporary query files, and system catalogs stay on `md.c`.
 
 Unlogged relations and their initialization forks are initially unsupported.
-The current `smgropen()` interface does not carry relation persistence. First
-evaluate rejecting unlogged relations at admission points where persistence is
-known, covering creation, alteration, and moves into the experimental tablespace.
-Only propagate persistence through smgr if those restrictions cannot be enforced
-reliably. Recovery routing must still work without catalog access; temporary-
-backend identity alone does not distinguish permanent from unlogged relations.
+The `smgropen()` interface does not carry relation persistence. The restricted
+mode rejects unlogged creation, persistence changes, and tablespace moves at
+utility admission; init-fork creation is also rejected at smgr. Broader
+unlogged support would need a separate design. Recovery routing works without
+catalog access; temporary-backend identity alone does not distinguish permanent
+from unlogged relations.
 
 Reject unsupported operations explicitly rather than silently putting an
 already-routed relation on local storage. Do not migrate existing relations by
@@ -377,11 +377,12 @@ must be established by the first implementation spike.
    The wrapper copies md callbacks, omits duplicate md initialization/shutdown,
    and delegates directly. Custom per-relation state remains future work.
    Ownership cannot change per session or depend on catalogs.
-2. **Complete lifecycle coverage.** Implement open/close, create/exists/unlink,
+2. **Complete lifecycle coverage.** The restricted service implements open/close, create/exists/unlink,
    read/write, extend/zero-extend, block count, truncate, prefetch, writeback,
-   synchronization, and vector/combine boundaries. Preserve the existing
-   semantics and error severity of each callback, including post-transaction
-   cleanup. A read/write-only callback pair is insufficient.
+   synchronization, and bounded vector/combine operations. Unlink failures warn
+   and fence rather than raise an unsafe post-commit ERROR. Core API 3 removes
+   existence probes from the buffer-drop optimization. A read/write-only
+   callback pair is insufficient.
 3. **AIO compatibility.** This baseline routes buffer reads through
    `smgrstartreadv()` even with `io_method=sync`. Its normal implementation uses
    file-descriptor-based AIO and completion callbacks. Therefore setting that
@@ -390,9 +391,13 @@ must be established by the first implementation spike.
    `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
    Synchronous reading precedes AIO staging; the resource owner still owns buffer
    I/O until the completion helper transfers pins and calls ordinary callbacks.
-   Keep `io_method=sync` mandatory for this path. Custom backend result/error
-   reporting and IPC interruption/lifetime rules still need implementation;
-   never invent a file descriptor for a blob.
+   `io_method=sync` is mandatory. Service failures raise ERROR before staging;
+   successful block counts go directly to buffer callbacks, without md's
+   byte/error callback. smgr interrupt holdoffs/critical sections drain requests
+   before query cancellation. Transaction/startup clients prepare notification
+   wait resources outside critical sections, including before VACUUM truncation.
+   Critical failures report PANIC from ErrorContext; redo never regrows a fork
+   for an older truncation target. Never invent a file descriptor for a blob.
 4. **Sync and checkpoint integration.** Do not enqueue Blobstore objects into
    `md.c`'s filesystem-specific fsync machinery. The initial design makes every
    acknowledged data mutation durable and implements sync requests as real
@@ -510,8 +515,8 @@ reclamation, and retained request loans after requester death. A client binds
 to one server incarnation and never automatically replays mutations.
 The `pg_spd_service_ping()` diagnostic validates PostgreSQL-compatible waits,
 query cancellation, deadlines, service death, and postmaster-death exit using
-the actual file service. Callback-specific safe interrupt/drain boundaries
-remain a gate before real smgr I/O. No storage-success response may be
+the actual file service. The restricted smgr path additionally drains callbacks
+under PostgreSQL's interrupt protection and fences errors. No storage-success response may be
 faked in the PostgreSQL path; an isolated IPC echo is not a storage correctness
 test. The earlier socket transport is no longer maintained.
 
@@ -521,11 +526,10 @@ The md-backed adapter milestone is implemented and covered by `just smgr-test`.
 Real heap/index operations traverse the callback table, with checkpointer and
 startup-process evidence. Both default md AIO and the opt-in non-FD synchronous
 completion path are covered. Fault tests verify error cleanup, waiting-backend
-progress, and PostgreSQL page validation. Standalone file-backend and shared
-engine tests now provide the next storage foundation. The next integration
-step is full lifecycle routing with callback-specific interrupt/drain rules,
-building on the PostgreSQL-aware wait diagnostic, not another executor abstraction.
-Current PostgreSQL tests do not establish custom-storage correctness or SPDK I/O.
+progress, and PostgreSQL page validation. The file-service path now covers real
+heap/index/TOAST storage, all supported forks, lifecycle, clean restart, WAL
+replay, and failure fencing. These tests cover the restricted file scenarios,
+not exhaustive PostgreSQL correctness or SPDK I/O.
 
 ### 2. Custom file backend and common contract tests
 
@@ -541,15 +545,14 @@ Torn metadata fails closed rather than being repaired. The
 initialization/opening, Tokio file-job scheduling, dirty-object durability
 tracking, and process-level restart/disconnect tests. Deterministic tests check
 independent-fork overlap, same-fork ordering, lifecycle barriers, and failure
-draining. The PostgreSQL wait diagnostic covers host wait integration separately.
-Callback interrupt/drain rules, routing/admission fences, and end-to-end
-WAL recovery remain to be built.
+draining. The PostgreSQL connection adds interrupt draining, routing/admission
+fences, service incarnation binding, and end-to-end WAL recovery cases.
 
-Connect the complete smgr lifecycle to the Rust service without requiring SPDK
-dependencies, after validating PostgreSQL wait/signal compatibility. Run ordinary PostgreSQL
-buffer reads through the non-FD IPC/completion path even though the service owns
-real files. Do not hand its file descriptors to PostgreSQL and accidentally skip
-the path the SPDK backend must use.
+The restricted mode connects the complete smgr lifecycle to the Rust service
+without requiring SPDK dependencies. PostgreSQL buffer reads use the non-FD
+IPC/completion path even though the service owns real files. Do not hand its
+file descriptors to PostgreSQL and accidentally skip the path the SPDK backend
+must use. Broader lifecycle support remains gated on separate designs/tests.
 
 Test the storage contract directly as well as through PostgreSQL. Cover exact
 reads/writes, excess capacity, logical EOF, zero-extension, truncate/regrow,

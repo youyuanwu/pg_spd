@@ -1,0 +1,710 @@
+//! Typed service callbacks with prepared waits and PostgreSQL interrupt protection.
+
+use std::{
+    cell::{Cell, RefCell},
+    ffi::{CStr, c_int, c_void},
+    io::{self, ErrorKind},
+    panic::AssertUnwindSafe,
+    time::Duration,
+};
+
+use pg_spd_protocol::{
+    Fork, MAX_PAYLOAD_BYTES, OperationMode, RelationId, StoreIdentity, client::Client,
+};
+use pgrx::{
+    pg_sys::panic::{CaughtError, ErrorReport},
+    prelude::*,
+};
+
+use crate::{
+    IPC_DIRECTORY, SERVICE_TIMEOUT_MS,
+    ipc::{PgWait, exit_if_postmaster_died},
+    smgr,
+};
+use pg_sys::{
+    BlockNumber, ForkNumber, PgAioHandle, RelFileLocator, RelFileLocatorBackend, SMgrRelation,
+};
+
+const MAX_PAGES: u32 = MAX_PAYLOAD_BYTES as u32 / pg_sys::BLCKSZ;
+const RECOVERY_HINT: &str =
+    "Requests are not replayed. Stop PostgreSQL and the service for controlled recovery.";
+
+thread_local! {
+    static CLIENT: RefCell<Option<Client<PgWait>>> = const { RefCell::new(None) };
+    static EXIT_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn release_client() {
+    let client = CLIENT.with(|slot| slot.borrow_mut().take());
+    drop(client);
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn end_transaction(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
+    use pg_sys::XactEvent;
+    if matches!(
+        event,
+        XactEvent::XACT_EVENT_COMMIT
+            | XactEvent::XACT_EVENT_PARALLEL_COMMIT
+            | XactEvent::XACT_EVENT_ABORT
+            | XactEvent::XACT_EVENT_PARALLEL_ABORT
+            | XactEvent::XACT_EVENT_PREPARE
+    ) {
+        release_client();
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn end_session(_code: c_int, _arg: pg_sys::Datum) {
+    release_client();
+}
+
+pub(super) fn install() {
+    unsafe { pg_sys::RegisterXactCallback(Some(end_transaction), std::ptr::null_mut()) };
+}
+
+// Generated pg_sys calls unwind through Rust; fence even on unexpected PG errors.
+struct FenceOnFailure(bool);
+
+impl Drop for FenceOnFailure {
+    fn drop(&mut self) {
+        if self.0 {
+            smgr::fence();
+        }
+    }
+}
+
+pub(super) fn check_config(level: PgLogLevel) -> bool {
+    let valid = unsafe {
+        pg_sys::io_method == pg_sys::IoMethod::IOMETHOD_SYNC as c_int
+            && pg_sys::enableFsync
+            && pg_sys::fullPageWrites
+            && pg_sys::wal_level >= pg_sys::WalLevel::WAL_LEVEL_REPLICA as i32
+            && pg_sys::max_wal_senders == 0
+    };
+    if !valid {
+        smgr::fence_if_initialized();
+        ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            "pg_spd service mode requires io_method=sync, fsync=on, full_page_writes=on, wal_level>=replica, and max_wal_senders=0",
+            "pg_spd",
+        ).report(level);
+    }
+    valid
+}
+
+fn call<T>(
+    operation: &str,
+    locator: RelFileLocator,
+    forknum: ForkNumber::Type,
+    level: PgLogLevel,
+    action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
+) -> Option<T> {
+    if unsafe { pg_sys::CritSectionCount } > 0 {
+        // An error here always ends the process; no mutated Rust state is resumed.
+        PgTryBuilder::new(AssertUnwindSafe(|| {
+            call_inner(operation, locator, forknum, PgLogLevel::ERROR, action)
+        }))
+        .catch_others(|cause| critical_failure(cause))
+        .execute()
+    } else {
+        call_inner(operation, locator, forknum, level, action)
+    }
+}
+
+fn critical_failure(cause: CaughtError) -> ! {
+    smgr::fence();
+    let report = match cause {
+        CaughtError::PostgresError(report) | CaughtError::ErrorReport(report) => report,
+        CaughtError::RustPanic { ereport, .. } => ereport,
+    };
+    let error = ErrorReport::new(
+        report.sql_error_code(),
+        report.message().to_owned(),
+        "pg_spd",
+    )
+    .set_hint(RECOVERY_HINT);
+    // pgrx formats diagnostics with palloc; only ErrorContext permits that here.
+    unsafe { pg_sys::MemoryContextSwitchTo(pg_sys::ErrorContext) };
+    error.report(PgLogLevel::PANIC);
+    unreachable!("PANIC returned")
+}
+
+fn call_inner<T>(
+    operation: &str,
+    locator: RelFileLocator,
+    forknum: ForkNumber::Type,
+    level: PgLogLevel,
+    action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
+) -> Option<T> {
+    assert!(
+        unsafe { pg_sys::InterruptHoldoffCount > 0 || pg_sys::CritSectionCount > 0 },
+        "smgr must suppress interrupts"
+    );
+    if smgr::is_fenced() {
+        ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_IO_ERROR,
+            "pg_spd external storage is fenced",
+            "pg_spd",
+        )
+        .set_hint(
+            "Stop PostgreSQL and the service, then reopen the same store for controlled recovery.",
+        )
+        .report(level);
+        return None;
+    }
+    let mut guard = FenceOnFailure(true);
+    if !check_config(level) {
+        return None;
+    }
+    // execute releases failed clients and loans before reporting an error.
+    let result = execute(locator, forknum, action);
+    let message = match result {
+        Ok(value) if !smgr::is_fenced() => {
+            guard.0 = false;
+            return Some(value);
+        }
+        Ok(_) => "another process fenced storage".to_owned(),
+        Err(error) => {
+            exit_if_postmaster_died(&error);
+            error.to_string()
+        }
+    };
+    smgr::fence();
+    guard.0 = false;
+    ErrorReport::new(
+        PgSqlErrorCode::ERRCODE_IO_ERROR,
+        format!(
+            "pg_spd external storage request {operation} for {}/{}/{} fork {forknum} failed: {message}",
+            locator.spcOid, locator.dbOid, locator.relNumber,
+        ),
+        "pg_spd",
+    ).set_hint(RECOVERY_HINT).report(level);
+    None
+}
+
+fn execute<T>(
+    locator: RelFileLocator,
+    forknum: ForkNumber::Type,
+    action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
+) -> io::Result<T> {
+    let cached = CLIENT.with(|slot| slot.borrow_mut().take());
+    let mut client = match cached {
+        Some(client) => client,
+        None => {
+            if unsafe { pg_sys::CritSectionCount } > 0 {
+                return Err(io::Error::other(
+                    "storage client was not prepared before the critical section",
+                ));
+            }
+            if !EXIT_REGISTERED.with(Cell::get) {
+                unsafe { pg_sys::before_shmem_exit(Some(end_session), 0.into()) };
+                EXIT_REGISTERED.with(|registered| registered.set(true));
+            }
+            let directory = IPC_DIRECTORY
+                .get()
+                .ok_or_else(|| io::Error::other("pg_spd.ipc_directory is unset"))?;
+            let directory = directory
+                .to_str()
+                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+            Client::connect_with_wait(
+                directory,
+                StoreIdentity {
+                    cluster_id: unsafe { pg_sys::GetSystemIdentifier() },
+                    page_size: pg_sys::BLCKSZ,
+                },
+                std::process::id().into(),
+                Duration::from_millis(SERVICE_TIMEOUT_MS.get() as u64),
+                PgWait::default(),
+            )?
+        }
+    };
+    // A new connection cannot adopt a replacement storage owner.
+    if !smgr::bind_service(client.server_incarnation()) {
+        return Err(io::Error::new(
+            ErrorKind::NotConnected,
+            "storage service incarnation changed; controlled PostgreSQL restart is required",
+        ));
+    }
+    let relation = RelationId {
+        tablespace: locator.spcOid.to_u32(),
+        database: locator.dbOid.to_u32(),
+        relfilenumber: locator.relNumber.to_u32(),
+        fork: match forknum {
+            ForkNumber::MAIN_FORKNUM => Fork::Main,
+            ForkNumber::FSM_FORKNUM => Fork::FreeSpaceMap,
+            ForkNumber::VISIBILITYMAP_FORKNUM => Fork::VisibilityMap,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unsupported relation fork",
+                ));
+            }
+        },
+    };
+    let result = action(&mut client, relation);
+    if result.is_ok()
+        && unsafe {
+            pg_sys::IsTransactionState() || pg_sys::MyBackendType == pg_sys::BackendType::B_STARTUP
+        }
+    {
+        CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
+    }
+    result
+}
+
+fn mode(redo: bool) -> OperationMode {
+    if redo {
+        OperationMode::Redo
+    } else {
+        OperationMode::Normal
+    }
+}
+
+unsafe fn locator(reln: SMgrRelation) -> RelFileLocator {
+    unsafe { (*reln).smgr_rlocator.locator }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn open(reln: SMgrRelation) {
+    let locator = unsafe { (*reln).smgr_rlocator };
+    for forknum in ForkNumber::MAIN_FORKNUM..=ForkNumber::INIT_FORKNUM {
+        let path = unsafe {
+            pg_sys::GetRelationPath(
+                locator.locator.dbOid,
+                locator.locator.spcOid,
+                locator.locator.relNumber,
+                locator.backend,
+                forknum,
+            )
+        };
+        if unsafe { libc::access(path.str_.as_ptr(), libc::F_OK) } == 0 {
+            error!(
+                "pg_spd cannot migrate existing md relation \"{}\"",
+                unsafe { CStr::from_ptr(path.str_.as_ptr()) }.to_string_lossy()
+            );
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOENT) {
+            let code = PgSqlErrorCode::from(unsafe { pg_sys::errcode_for_file_access() });
+            ErrorReport::new(
+                code,
+                format!(
+                    "could not inspect \"{}\": {error}",
+                    unsafe { CStr::from_ptr(path.str_.as_ptr()) }.to_string_lossy()
+                ),
+                "pg_spd",
+            )
+            .report(PgLogLevel::ERROR);
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn close(_reln: SMgrRelation, _forknum: ForkNumber::Type) {
+    // The client is process/transaction-owned, not owned by an individual relation.
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn create(reln: SMgrRelation, forknum: ForkNumber::Type, redo: bool) {
+    if forknum == ForkNumber::INIT_FORKNUM {
+        error!("pg_spd service mode does not support unlogged relations");
+    }
+    call(
+        "create",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| client.create(relation, mode(redo)),
+    )
+    .expect("ERROR-level create returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn exists(reln: SMgrRelation, forknum: ForkNumber::Type) -> bool {
+    if forknum == ForkNumber::INIT_FORKNUM {
+        return false;
+    }
+    call(
+        "exists",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| client.exists(relation),
+    )
+    .expect("ERROR-level exists returned")
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn unlink(
+    locator: RelFileLocatorBackend,
+    forknum: ForkNumber::Type,
+    redo: bool,
+) {
+    let forks = if forknum == ForkNumber::InvalidForkNumber {
+        ForkNumber::MAIN_FORKNUM..=ForkNumber::VISIBILITYMAP_FORKNUM
+    } else {
+        forknum..=forknum
+    };
+    for fork in forks {
+        if fork == ForkNumber::INIT_FORKNUM {
+            continue;
+        }
+        call(
+            "drop",
+            locator.locator,
+            fork,
+            PgLogLevel::WARNING,
+            |client, relation| {
+                smgr::injection_point(c"pg-spd-service-unlink-before");
+                // Unlink tolerates absent forks; redo still records their tombstones.
+                if redo || client.exists(relation)? {
+                    client.drop_relation(relation, mode(redo))?;
+                }
+                Ok(())
+            },
+        );
+    }
+}
+
+fn validate_range(block: BlockNumber, count: u32) -> io::Result<()> {
+    if count == 0 || block.checked_add(count).is_none() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid smgr page range",
+        ));
+    }
+    Ok(())
+}
+
+fn fill_gap(
+    client: &mut Client<PgWait>,
+    relation: RelationId,
+    block: BlockNumber,
+) -> io::Result<()> {
+    let mut eof = client.nblocks(relation)?;
+    // Match md's zero-filled gaps without exceeding the growth-work bound.
+    while eof < block {
+        let count = (block - eof).min(MAX_PAGES);
+        client.zero_extend(relation, eof, count)?;
+        eof += count;
+    }
+    Ok(())
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn extend(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffer: *const c_void,
+    _skip_fsync: bool,
+) {
+    call(
+        "extend",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| {
+            validate_range(block, 1)?;
+            fill_gap(client, relation, block)?;
+            // Service acknowledgements are durable even when skipFsync is true.
+            let page =
+                unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), pg_sys::BLCKSZ as usize) };
+            client.extend(relation, block, page)
+        },
+    )
+    .expect("ERROR-level extend returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn zeroextend(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    count: c_int,
+    _skip_fsync: bool,
+) {
+    call(
+        "zeroextend",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| {
+            let count = u32::try_from(count)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+            validate_range(block, count)?;
+            fill_gap(client, relation, block)?;
+            let mut offset = 0;
+            while offset < count {
+                let pages = (count - offset).min(MAX_PAGES);
+                client.zero_extend(relation, block + offset, pages)?;
+                offset += pages;
+            }
+            Ok(())
+        },
+    )
+    .expect("ERROR-level zeroextend returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn prefetch(
+    _reln: SMgrRelation,
+    _forknum: ForkNumber::Type,
+    _block: BlockNumber,
+    _count: c_int,
+) -> bool {
+    // Like md without USE_PREFETCH, accept this advisory hint as a no-op.
+    true
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn maxcombine(
+    _reln: SMgrRelation,
+    _forknum: ForkNumber::Type,
+    block: BlockNumber,
+) -> u32 {
+    MAX_PAGES.min(pg_sys::InvalidBlockNumber - block)
+}
+
+unsafe fn read_pages(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffers: *mut *mut c_void,
+    count: BlockNumber,
+) {
+    call(
+        "read",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| {
+            validate_range(block, count)?;
+            let buffers = unsafe { std::slice::from_raw_parts(buffers, count as usize) };
+            // PostgreSQL pages can be discontiguous; IPC needs owned, bounded payloads.
+            for (index, pages) in buffers.chunks(MAX_PAGES as usize).enumerate() {
+                let mut bytes = vec![0; pages.len() * pg_sys::BLCKSZ as usize];
+                client.read_pages(relation, block + index as u32 * MAX_PAGES, &mut bytes)?;
+                for (&page, bytes) in pages
+                    .iter()
+                    .zip(bytes.as_chunks::<{ pg_sys::BLCKSZ as usize }>().0)
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.cast(), bytes.len())
+                    };
+                }
+            }
+            Ok(())
+        },
+    )
+    .expect("ERROR-level read returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn readv(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffers: *mut *mut c_void,
+    count: BlockNumber,
+) {
+    unsafe { read_pages(reln, forknum, block, buffers, count) }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn startreadv(
+    ioh: *mut PgAioHandle,
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffers: *mut *mut c_void,
+    count: BlockNumber,
+) {
+    unsafe { pg_sys::pgaio_io_set_target_smgr(ioh, reln, forknum, block, count as c_int, false) };
+    smgr::injection_point(c"pg-spd-service-read-before");
+    unsafe {
+        read_pages(reln, forknum, block, buffers, count);
+        // Buffer callbacks consume successful blocks directly, without md's callback.
+        pg_sys::pgaio_io_complete_readv_sync(ioh, count as c_int);
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn writev(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffers: *mut *const c_void,
+    count: BlockNumber,
+    _skip_fsync: bool,
+) {
+    call(
+        "write",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| {
+            validate_range(block, count)?;
+            let buffers = unsafe { std::slice::from_raw_parts(buffers, count as usize) };
+            for (index, pages) in buffers.chunks(MAX_PAGES as usize).enumerate() {
+                let mut bytes = vec![0; pages.len() * pg_sys::BLCKSZ as usize];
+                for (&page, bytes) in pages
+                    .iter()
+                    .zip(bytes.as_chunks_mut::<{ pg_sys::BLCKSZ as usize }>().0)
+                {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            page.cast::<u8>(),
+                            bytes.as_mut_ptr(),
+                            bytes.len(),
+                        )
+                    };
+                }
+                client.write_pages(relation, block + index as u32 * MAX_PAGES, &bytes)?;
+            }
+            Ok(())
+        },
+    )
+    .expect("ERROR-level write returned");
+}
+
+unsafe fn sync_relation(reln: SMgrRelation, forknum: ForkNumber::Type) {
+    let level = PgLogLevel::from(unsafe { pg_sys::data_sync_elevel(pg_sys::ERROR as c_int) });
+    // Replace deferred md fsync registration with a real service-wide barrier.
+    call(
+        "sync",
+        unsafe { locator(reln) },
+        forknum,
+        level,
+        |client, _| client.sync(),
+    )
+    .expect("ERROR-level sync returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn sync(reln: SMgrRelation, forknum: ForkNumber::Type) {
+    unsafe { sync_relation(reln, forknum) };
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn writeback(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    _block: BlockNumber,
+    _count: BlockNumber,
+) {
+    unsafe { sync_relation(reln, forknum) }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn nblocks(reln: SMgrRelation, forknum: ForkNumber::Type) -> BlockNumber {
+    let blocks = call(
+        "nblocks",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| client.nblocks(relation),
+    )
+    .expect("ERROR-level nblocks returned");
+    if unsafe { pg_sys::CritSectionCount } == 0 {
+        smgr::load_injection_point(c"pg-spd-service-truncate-before");
+    }
+    blocks
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn truncate(
+    reln: SMgrRelation,
+    forknum: ForkNumber::Type,
+    old_blocks: BlockNumber,
+    blocks: BlockNumber,
+) {
+    if blocks == old_blocks || (blocks > old_blocks && unsafe { pg_sys::InRecovery }) {
+        return;
+    }
+    call(
+        "truncate",
+        unsafe { locator(reln) },
+        forknum,
+        PgLogLevel::ERROR,
+        |client, relation| {
+            smgr::cached_injection_point(c"pg-spd-service-truncate-before");
+            client.truncate(relation, blocks)
+        },
+    )
+    .expect("ERROR-level truncate returned");
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn fd(
+    _reln: SMgrRelation,
+    _forknum: ForkNumber::Type,
+    _block: BlockNumber,
+    _offset: *mut u32,
+) -> c_int {
+    error!("pg_spd service relations have no PostgreSQL file descriptor")
+}
+
+pub(super) fn manager() -> pg_sys::f_smgr {
+    pg_sys::f_smgr {
+        smgr_name: c"pg_spd_service".as_ptr(),
+        smgr_open: Some(open),
+        smgr_close: Some(close),
+        smgr_create: Some(create),
+        smgr_exists: Some(exists),
+        smgr_unlink: Some(unlink),
+        smgr_extend: Some(extend),
+        smgr_zeroextend: Some(zeroextend),
+        smgr_prefetch: Some(prefetch),
+        smgr_maxcombine: Some(maxcombine),
+        smgr_readv: Some(readv),
+        smgr_startreadv: Some(startreadv),
+        smgr_writev: Some(writev),
+        smgr_writeback: Some(writeback),
+        smgr_nblocks: Some(nblocks),
+        smgr_truncate: Some(truncate),
+        smgr_immedsync: Some(sync),
+        smgr_registersync: Some(sync),
+        smgr_fd: Some(fd),
+        ..Default::default()
+    }
+}
+
+#[cfg(any(test, feature = "pg_test"))]
+mod truncate_tests {
+    use pgrx::prelude::*;
+
+    struct RestoreRecovery(bool);
+
+    impl Drop for RestoreRecovery {
+        fn drop(&mut self) {
+            unsafe { pg_sys::InRecovery = self.0 };
+        }
+    }
+
+    #[pg_test(schema = "tests")]
+    fn redo_truncate_of_an_already_shorter_fork_never_issues_io() {
+        let mut relation = pg_sys::SMgrRelationData {
+            smgr_rlocator: pg_sys::RelFileLocatorBackend {
+                locator: pg_sys::RelFileLocator {
+                    spcOid: pg_sys::Oid::from(8000),
+                    dbOid: pg_sys::Oid::from(100),
+                    relNumber: pg_sys::Oid::from(200),
+                },
+                backend: pg_sys::INVALID_PROC_NUMBER,
+            },
+            ..Default::default()
+        };
+        for (recovery, old, target) in [(true, 8, 16), (false, 8, 8)] {
+            let restore = RestoreRecovery(unsafe { pg_sys::InRecovery });
+            unsafe {
+                pg_sys::InRecovery = recovery;
+                pg_sys::ffi::pg_guard_ffi_boundary(|| {
+                    super::truncate(&mut relation, pg_sys::ForkNumber::MAIN_FORKNUM, old, target)
+                });
+            }
+            drop(restore);
+        }
+    }
+}

@@ -14,10 +14,10 @@ standalone backend/engine build does not require the IPC implementation.
 Neither crate calls PostgreSQL APIs. Only IPC headers use vercode; page payloads
 remain raw and the independently versioned storage journal is unchanged.
 
-PostgreSQL still routes all pages to md. The extension's diagnostic client now
-waits using PostgreSQL latches, interrupts, and postmaster-death detection.
-The full smgr connection, its interrupt/lock boundaries, and recovery remain
-separate gates; do not call the default blocking client from a PostgreSQL
+PostgreSQL uses md by default. An opt-in restricted mode connects its selected
+tablespace's full smgr lifecycle to this file service, with PostgreSQL-aware
+waits, interrupt draining, and shared failure/incarnation fencing. The
+standalone default blocking client must not be used directly in a PostgreSQL
 callback. SPDK is not implemented.
 
 ## Run a disposable service
@@ -89,7 +89,7 @@ entire two-exchange call or synchronous setup filesystem operations. No live
 node or port is created in the postmaster or inherited by another process.
 
 The protocol client's `Wait` hook runs host interrupt checks outside iceoryx2
-library frames. The PostgreSQL implementation uses `WaitLatchOrSocket` with
+library frames. The PostgreSQL implementation uses `WaitEventSetWait` with
 the notification descriptor, backend latch, timeout, and postmaster-death event.
 Its visible wait event is `Extension / PgSpdIpc`. Latch reset precedes the
 interrupt check to avoid losing a cancellation wakeup. PostgreSQL ERRORs cross
@@ -104,12 +104,142 @@ the IPC client-port limit, statement timeout, application deadline, service
 SIGKILL, and postmaster SIGKILL while a backend is waiting. Protocol tests also
 exercise host-error and unwind cleanup after acceptance of a mutation.
 
-This is a wait-boundary diagnostic, not service-backed relation storage or
-evidence of WAL recovery. The diagnostic runs at an ordinary SQL interrupt
-boundary. Before using it in smgr, define the cancellation/draining rules for
-each callback's locks, critical sections, interrupt holdoffs, and potentially
-accepted writes. IPC setup/teardown still performs synchronous library and
+The diagnostic itself does not change relation routing or prove WAL recovery.
+It runs at an ordinary SQL interrupt boundary, unlike the interrupt-held
+callbacks below. IPC setup/teardown still performs synchronous library and
 filesystem operations; only request waiting uses PostgreSQL's wait machinery.
+
+## Restricted PostgreSQL storage mode
+
+Use a fresh disposable cluster and a fresh dedicated tablespace. Do not enable
+this over an existing md dataset, move data by changing configuration, or
+disable the mode while its relations remain. An existing md fork is rejected
+on open rather than migrated or used as a fallback.
+
+While the extension is preloaded with service mode still off:
+
+```sql
+CREATE EXTENSION pg_spd;
+CREATE TABLESPACE spd_target LOCATION '/absolute/empty/tablespace/directory';
+SELECT oid AS target_oid FROM pg_tablespace WHERE spcname = 'spd_target' \gset
+SELECT system_identifier FROM pg_control_system();
+```
+
+Initialize/start the service with that actual system identifier as described
+above. Configure the same cluster, then restart PostgreSQL:
+
+```sql
+ALTER SYSTEM SET pg_spd.tablespace_oid = :'target_oid';
+ALTER SYSTEM SET pg_spd.ipc_directory = '/absolute/private/ipc/directory';
+ALTER SYSTEM SET pg_spd.service = on;
+ALTER SYSTEM SET pg_spd.service_timeout_ms = 5000;
+ALTER SYSTEM SET io_method = 'sync';
+ALTER SYSTEM SET max_wal_senders = 0;
+```
+
+The four `pg_spd` settings are restart-only. Startup requires a non-built-in,
+positive tablespace OID, absolute IPC directory, `io_method=sync`, `fsync=on`,
+`full_page_writes=on`, `wal_level>=replica`, and `max_wal_senders=0`. Do not
+change the durability settings while running; callbacks also reject unsafe
+settings if observed. `pg_spd.sync_reads` controls only the old md spike;
+service reads always use the non-FD path. Start/reopen the service before
+PostgreSQL starts recovery of external relations.
+
+Create new permanent relations explicitly in `spd_target`, including indexes
+when those should be external. PostgreSQL places TOAST storage with its table.
+Main, FSM, and VM forks use the service; ordinary and temporary relations still
+use md. The service validates the actual cluster ID and `BLCKSZ`. Local
+relation path strings can still describe a locator, but are not data files.
+
+All lifecycle callbacks are implemented. Open checks for forbidden md data;
+close has no relation-local handles to release. Reads/writes gather/scatter separate page
+pointers in at most 256 KiB chunks. Gap filling and large zero-extension are
+split into bounded requests. `maxcombine` advertises that limit. Reads finish
+before AIO staging and supply successful blocks directly to buffer validation,
+pin-release, and waiter callbacks, with no md result callback or FD. Prefetch
+accepts advisory hints as a no-op, matching md without prefetch support.
+Returning false would instead tell recovery that a known existing block cannot
+be prefetched. Hint acceptance is not evidence of a data read or durability.
+Writeback, immediate-sync, and
+register-sync perform real service-wide barriers. Writes ignore `skipFsync`
+only by providing stronger durability, never by omitting persistence.
+
+Clients are created only after fork. Each backend retains at most one client
+during an active transaction; startup retains one during WAL replay.
+The first noncritical exchange prepares its notification wait set before
+submission. PostgreSQL's pre-truncation size lookup therefore prepares the
+client/wait resources that the critical truncate callback reuses. An unprepared
+critical callback fails explicitly rather than allocating PostgreSQL resources.
+Transaction completion/abort and session exit release the cache. Closing one
+relation does not discard resources needed by other forks with cached redo sizes.
+Post-transaction cleanup and other nontransactional background calls
+use short-lived clients instead of retaining a new idle connection.
+The first client binds shared PostgreSQL state to the service incarnation;
+later connections/processes must match it, and failed clients are never cached.
+The eight-client bound includes retained transaction/recovery clients,
+concurrent background calls, and diagnostics. Long-running transactions consume
+client slots even while not issuing I/O; this remains a bounded experimental path,
+not a performance claim.
+Rust callbacks use the generated PostgreSQL bindings and typed client methods
+directly; the former private C/Rust request dispatcher has been removed.
+
+PostgreSQL protects smgr callbacks with interrupt holdoffs or critical sections.
+Physical VACUUM truncation uses the latter without necessarily incrementing the
+holdoff counter. The adapter honors either protection and drains the current request instead of throwing a query
+cancel while pages/locks are in an unsafe state. The caller handles pending
+cancellation after reaching its normal safe boundary. Postmaster death still
+terminates the backend. The wait set uses no transaction resource owner and is
+freed by its Rust owner, so commit/abort cleanup can wait safely.
+Deadlines apply to each exchange, not an entire multi-request callback; setup
+and filesystem calls are not made cancellable by these waits.
+
+Any dispatched service error, deadline, or incarnation change fences external
+I/O across PostgreSQL processes. There is no reconnect/replay after failure,
+no md fallback, and no SQL operation to clear the fence. Unlink reports failures
+as WARNING after commit/abort while retaining the fence; ordinary requests use
+ERROR and sync failures honor PostgreSQL's data-sync severity. The API-3 core
+patch avoids remote existence probes in post-commit buffer invalidation, so
+that unlink is reached without an unsafe post-commit ERROR.
+If an unexpected PostgreSQL ERROR escapes unlink, guarded Rust unwinds first;
+`PgTryBuilder` clears the handled error state before the Rust callback restores
+its saved context/interrupt holdoffs and reports WARNING. Wait sets use Rust
+RAII cleanup, including on query-cancellation unwinding.
+Critical-section failures are caught after Rust resources unwind, then reported
+as PANIC using PostgreSQL's allocation-permitted `ErrorContext`. The normal
+critical path does not create wait sets or register wait events there.
+During redo, a truncate target beyond the supplied current size is a no-op,
+as in md; it must not regrow an already-durably-shorter fork.
+
+For controlled recovery, stop PostgreSQL (a fenced shutdown checkpoint may
+require immediate shutdown), stop/drain the service and verify it has exited,
+reopen the **same** store, then start PostgreSQL for WAL replay. Never initialize
+over an uncertain store or delete its journal/IPC resources while users live.
+The test harness covers replay finishing a committed deletion that timed out
+before external unlink could be acknowledged.
+
+This mode installs conservative **cluster-wide** admission fences, including
+for ordinary tablespaces: unlogged table/CTAS creation; relation persistence,
+access-method, and tablespace changes; `REINDEX` with a tablespace target;
+database create/drop/ALTER DATABASE properties; tablespace create/drop; and
+standard physical backup functions are rejected. Replication-protocol physical
+backups are disabled by requiring zero WAL senders. Filesystem-based relation,
+index, table, database, and tablespace size functions are rejected instead of
+returning a misleading zero. Logical SQL exports are unaffected. This is not a
+security sandbox: copying PostgreSQL files manually/offline or using
+third-party filesystem-oriented extensions is unsupported, not made safe.
+
+`just smgr-test` verifies actual service-side bytes and absence of an md main
+file, heap/btree/TOAST and all supported forks, checkpoint/cold reads, clean
+service/PostgreSQL reopen, rollback, truncate/regrow, WAL crash replay,
+cancellation draining, admission/configuration/physical-backup rejection,
+cross-process incarnation fencing, and failed post-commit deletion recovery.
+Dedicated cases verify actual decreasing EOF across two VACUUM tail shrinks,
+default recovery-prefetch callbacks, restart from their WAL records, redo's
+already-shorter-fork no-op contract, and service loss while critical truncation
+is paused. The latter must log PANIC, not a forbidden-allocation assertion,
+and subsequent WAL replay must finish the truncation.
+This covers the tested file-backend scenarios, not exhaustive recovery or
+power-loss correctness, SPDK, space reclamation, migration, or backups.
 
 ## Bounds, notifications, and ownership
 
@@ -212,8 +342,8 @@ request disconnection as failure.
 The caller supplies a nonzero completion deadline. Notifications and repeated
 peer checks do not reset it. Setup/cleanup and kernel filesystem operations are
 not cancellable PostgreSQL waits; the wait probe does not make these operations
-interruptible. smgr integration still requires callback-specific interrupt and
-drain boundaries. A timed-out mutation may have completed. A fenced engine rejects
+interruptible. The smgr adapter instead retains the caller's interrupt holdoffs
+and drains its exchanges. A timed-out mutation may have completed. A fenced engine rejects
 even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
 Create clients only after fork; never inherit a live node/port from postmaster.
 
