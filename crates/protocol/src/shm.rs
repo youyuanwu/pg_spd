@@ -136,6 +136,38 @@ struct Wake {
     notifier: Notifier<ipc::Service>,
 }
 
+/// Notifications borrowed only while no iceoryx2 library call is active.
+pub struct Notifications<'a>(&'a Wake);
+
+impl Notifications<'_> {
+    pub fn descriptor(&self) -> BorrowedFd<'_> {
+        let descriptor = unsafe { self.0.listener.file_descriptor().native_handle() };
+        unsafe { BorrowedFd::borrow_raw(descriptor) }
+    }
+
+    pub fn wait(self, timeout: Duration) -> io::Result<()> {
+        self.0.wait(timeout)
+    }
+}
+
+/// Host interrupt and wait boundaries. Errors or unwinding abandon the pending
+/// response, not storage work already accepted by the server.
+pub trait Wait {
+    fn check_interrupts(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()>;
+}
+
+pub struct EventWait;
+
+impl Wait for EventWait {
+    fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()> {
+        notifications.wait(timeout)
+    }
+}
+
 impl Wake {
     fn notify(&self, listener_name: &str) -> io::Result<()> {
         let name =
@@ -170,6 +202,13 @@ impl Wake {
                 }
                 error => ipc_error("wait for IPC event", error),
             })
+    }
+
+    fn drain(&self) -> io::Result<()> {
+        self.listener
+            .try_wait(|_| {})
+            .map(|_| ())
+            .map_err(|error| ipc_error("drain IPC notifications", error))
     }
 }
 
@@ -265,11 +304,7 @@ impl Server {
     }
 
     pub fn drain_notifications(&self) -> io::Result<()> {
-        self.wake
-            .listener
-            .try_wait(|_| {})
-            .map(|_| ())
-            .map_err(|error| ipc_error("drain IPC notifications", error))
+        self.wake.drain()
     }
 
     pub fn cleanup_dead_nodes(&self) -> io::Result<()> {
@@ -406,6 +441,17 @@ impl Client {
     }
 
     pub fn exchange(&self, header: Header, payload: &[u8], deadline: Instant) -> io::Result<Frame> {
+        self.exchange_with_wait(header, payload, deadline, &mut EventWait)
+    }
+
+    pub fn exchange_with_wait(
+        &self,
+        header: Header,
+        payload: &[u8],
+        deadline: Instant,
+        wait: &mut impl Wait,
+    ) -> io::Result<Frame> {
+        wait.check_interrupts()?;
         remaining(deadline)?;
         let mut encoded = [0; MAX_HEADER_BYTES];
         let encoded = header.encode(&mut encoded)?;
@@ -424,6 +470,7 @@ impl Client {
             .map_err(|error| ipc_error("loan IPC request", error))?;
         encode_message(header, payload, request.payload_mut())?;
         request.user_header_mut().server = self.server_id.value();
+        wait.check_interrupts()?;
         remaining(deadline)?;
         let pending = request
             .send()
@@ -436,7 +483,10 @@ impl Client {
         }
         self.wake.notify("storage-owner")?;
         loop {
+            wait.check_interrupts()?;
             remaining(deadline)?;
+            // External reactors observe readiness but do not consume event data.
+            self.wake.drain()?;
             if let Some(response) = self.receive_response(&pending)? {
                 return Ok(response);
             }
@@ -451,7 +501,10 @@ impl Client {
                     "storage owner dropped the request; outcome may be uncertain",
                 )));
             }
-            self.wake.wait(remaining(deadline)?.min(WAKE_INTERVAL))?;
+            wait.wait(
+                Notifications(&self.wake),
+                remaining(deadline)?.min(WAKE_INTERVAL),
+            )?;
         }
     }
 

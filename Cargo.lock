@@ -982,6 +982,7 @@ name = "pg_spd"
 version = "0.0.1"
 dependencies = [
  "cc",
+ "pg_spd_protocol",
  "pgrx",
  "pgrx-pg-config",
  "pgrx-tests",
@@ -992,6 +993,11 @@ name = "pg_spd_e2e"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "iceoryx2",
+ "libc",
+ "pg_spd_io",
+ "pg_spd_protocol",
+ "pg_spd_storage",
  "postgres",
  "tempfile",
 ]

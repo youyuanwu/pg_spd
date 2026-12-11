@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -186,6 +186,84 @@ fn completion_deadlines_are_bounded_and_do_not_cancel_accepted_work() -> io::Res
             Ok(())
         },
     )
+}
+
+#[test]
+fn host_wait_errors_and_unwinding_release_loans_without_replay() -> io::Result<()> {
+    struct HostWait {
+        armed: Arc<AtomicBool>,
+        accepted: mpsc::Receiver<()>,
+        unwind: bool,
+    }
+
+    impl shm::Wait for HostWait {
+        fn wait(
+            &mut self,
+            notifications: shm::Notifications<'_>,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            if !self.armed.load(Ordering::Relaxed) {
+                return notifications.wait(timeout);
+            }
+            self.accepted
+                .recv_timeout(TIMEOUT)
+                .map_err(io::Error::other)?;
+            assert!(!self.unwind, "host interrupt unwinding");
+            Err(io::Error::new(ErrorKind::Interrupted, "host cancelled"))
+        }
+    }
+
+    for unwind in [false, true] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (accepted, acceptance) = mpsc::sync_channel(1);
+        let (abandoned, abandonment) = mpsc::sync_channel(1);
+        with_peer(
+            move |server| {
+                hello(server)?;
+                let request = receive(server)?;
+                assert_eq!(
+                    decode_message(request.payload())?.header.operation,
+                    Operation::Create
+                );
+                accepted.send(()).map_err(io::Error::other)?;
+                abandonment
+                    .recv_timeout(TIMEOUT)
+                    .map_err(io::Error::other)?;
+                assert!(!request.is_connected(), "pending loan leaked");
+                assert!(server.receive()?.is_none(), "mutation replayed");
+                Ok(())
+            },
+            |root| {
+                let mut client = Client::connect_with_wait(
+                    root,
+                    IDENTITY,
+                    5,
+                    TIMEOUT,
+                    HostWait {
+                        armed: armed.clone(),
+                        accepted: acceptance,
+                        unwind,
+                    },
+                )?;
+                armed.store(true, Ordering::Relaxed);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    client.create(RELATION, OperationMode::Normal)
+                }));
+                if unwind {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(
+                        result.expect("host error, not panic").unwrap_err().kind(),
+                        ErrorKind::Interrupted
+                    );
+                }
+                assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+                abandoned.send(()).map_err(io::Error::other)?;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

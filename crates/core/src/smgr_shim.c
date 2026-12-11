@@ -4,9 +4,11 @@
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/aio.h"
+#include "storage/latch.h"
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "utils/injection_point.h"
+#include "utils/wait_event.h"
 
 #if !defined(PG_SPD_SMGR_API_VERSION) || PG_SPD_SMGR_API_VERSION != 2
 #error "pg_spd requires its patched PG19 smgr API; rebuild PostgreSQL with just init"
@@ -69,6 +71,24 @@ static bool *sync_reads;
 void pg_spd_smgr_install(int *target, bool *enable_sync_reads);
 int pg_spd_smgr_stats_count(void);
 const char *pg_spd_smgr_stats_read(int operation, SpdCounterSnapshot *snapshot);
+bool pg_spd_ipc_wait(int fd, long timeout_ms);
+
+bool
+pg_spd_ipc_wait(int fd, long timeout_ms)
+{
+	static uint32 wait_event;
+	int			events;
+
+	if (wait_event == 0)
+		wait_event = WaitEventExtensionNew("PgSpdIpc");
+	ResetLatch(MyLatch);
+	CHECK_FOR_INTERRUPTS();
+	events = WaitLatchOrSocket(MyLatch,
+							   WL_LATCH_SET | WL_SOCKET_READABLE |
+							   WL_TIMEOUT | WL_POSTMASTER_DEATH,
+							   fd, timeout_ms, wait_event);
+	return (events & WL_POSTMASTER_DEATH) == 0;
+}
 
 static void
 spd_shmem_request(void *arg)

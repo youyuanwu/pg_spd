@@ -12,3 +12,8 @@ authors.workspace = true
 anyhow.workspace = true
 postgres.workspace = true
 tempfile.workspace = true
+iceoryx2.workspace = true
+libc = "0.2"
+pg_spd_io = { path = "../io" }
+pg_spd_protocol = { path = "../protocol" }
+pg_spd_storage = { path = "../storage" }

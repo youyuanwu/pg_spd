@@ -49,5 +49,21 @@ The pg_spd proof uses `mdreadv()` and md's byte-result callback/error reporter.
 A non-filesystem backend must define its own error semantics rather than assume
 md's file-path messages are appropriate.
 
+## Service-wait integration probe
+
+The extension's superuser-only `pg_spd_service_ping()` diagnostic validates a
+separate PostgreSQL-aware IPC wait adapter without changing smgr routing.
+It waits on the iceoryx2 notification descriptor, backend latch, and
+postmaster-death event, and runs guarded PostgreSQL interrupt checks outside
+iceoryx2 calls. Pending response loans and the process-local client are dropped
+on query cancellation; detecting postmaster death releases them before exiting
+the orphan backend. See the [service wait probe](storage-service.md#postgresql-wait-probe)
+for setup and tests.
+
+This is not yet a safe drop-in for smgr callbacks. Each callback needs explicit
+interrupt/lock/critical-section and accepted-write draining rules; abandoning a
+response does not cancel service-side I/O. Relation pages still use md, and
+IPC setup/teardown still performs synchronous library/filesystem operations.
+
 See the [page-I/O design](spdk-page-io-design.md) for scope and architecture, and
 the [development workflow](../README.md) for setup, configuration, and tests.

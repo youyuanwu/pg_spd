@@ -9,22 +9,38 @@ use crate::{
     StoreIdentity, malformed, shm,
 };
 
-pub struct Client {
+pub struct Client<W = shm::EventWait> {
     transport: shm::Client,
     identity: StoreIdentity,
     client_id: u64,
     next_request: u64,
     timeout: Duration,
     broken: bool,
+    wait: W,
 }
 
-impl Client {
+impl Client<shm::EventWait> {
     pub fn connect(
         path: impl AsRef<Path>,
         identity: StoreIdentity,
         client_id: u64,
         timeout: Duration,
     ) -> io::Result<Self> {
+        Self::connect_with_wait(path, identity, client_id, timeout, shm::EventWait)
+    }
+}
+
+impl<W: shm::Wait> Client<W> {
+    /// Setup still performs synchronous IPC metadata/filesystem operations.
+    /// Interrupt hooks run before and after setup and throughout each exchange.
+    pub fn connect_with_wait(
+        path: impl AsRef<Path>,
+        identity: StoreIdentity,
+        client_id: u64,
+        timeout: Duration,
+        mut wait: W,
+    ) -> io::Result<Self> {
+        wait.check_interrupts()?;
         identity.validate()?;
         if client_id == 0 || timeout.is_zero() {
             return Err(io::Error::new(
@@ -42,7 +58,9 @@ impl Client {
             next_request: 1,
             timeout,
             broken: false,
+            wait,
         };
+        client.wait.check_interrupts()?;
         let header = client.header(Operation::Hello, None);
         client.exchange_until(header, &[], deadline)?;
         Ok(client)
@@ -82,7 +100,9 @@ impl Client {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("request ID exhausted"))?;
         self.broken = true;
-        let response = self.transport.exchange(header, payload, deadline)?;
+        let response =
+            self.transport
+                .exchange_with_wait(header, payload, deadline, &mut self.wait)?;
         let result = response.header;
         if result.kind != Kind::Response
             || result.operation != header.operation

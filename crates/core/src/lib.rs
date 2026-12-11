@@ -3,6 +3,8 @@ use std::ffi::{CStr, c_char, c_int};
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
+mod ipc;
+
 pgrx::pg_module_magic!(name, version);
 
 static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);

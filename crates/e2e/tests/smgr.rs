@@ -12,6 +12,9 @@ use tempfile::TempDir;
 
 const PORT: u16 = 54339;
 
+#[path = "support/ipc.rs"]
+mod ipc_wait;
+
 struct Cluster {
     work: Option<TempDir>,
     bin: PathBuf,

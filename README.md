@@ -12,8 +12,10 @@ A standalone shared page-store engine, byte-object contract, and POSIX-file
 backend live in `crates/storage`. The `pg_spd_io` service exposes that engine
 through bounded iceoryx2 shared-memory request/response with a synchronous client in
 `crates/protocol`. IPC headers use vercode; page payloads remain raw, and the
-storage journal has its own unchanged format. They are not connected to
-PostgreSQL yet. The SPDK backend remains future work; the previous storage
+storage journal has its own unchanged format. A superuser-only
+`pg_spd_service_ping()` diagnostic exercises PostgreSQL-aware IPC waits, but
+relation storage is not connected to the service yet.
+The SPDK backend remains future work; the previous storage
 socket transport has been removed.
 The service uses a single-threaded Tokio coordinator and at most two blocking
 file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
@@ -92,6 +94,9 @@ just check
   read errors with another backend waiting on BufferIo, checksum rejection,
   recovery after repairing the fixture, and AIO-handle cleanup. It also checks
   rejection of late loading, built-in tablespaces, and worker AIO in non-FD mode.
+  A separate disposable cluster/service scenario verifies IPC notifications,
+  repeated query cancellation and loan cleanup, statement/completion deadlines,
+  service death, and backend exit after postmaster death.
   These lifecycle scenarios cannot run inside a `#[pg_test]` backend.
 
 The lifecycle harness uses private Unix sockets with TCP disabled, stops only
@@ -124,6 +129,8 @@ a separate Cargo profile and is not required for the development checks.
 For the independent file-backed service, see the
 [disposable service workflow](docs/storage-service.md). The PostgreSQL adapter
 below still uses md; starting the service does not change that routing.
+The service documentation also describes the
+[PostgreSQL wait probe](docs/storage-service.md#postgresql-wait-probe).
 
 Install with `just install`. In a disposable cluster using this project's
 patched PG19 build, configure:

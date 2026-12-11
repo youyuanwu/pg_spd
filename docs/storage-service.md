@@ -14,10 +14,11 @@ standalone backend/engine build does not require the IPC implementation.
 Neither crate calls PostgreSQL APIs. Only IPC headers use vercode; page payloads
 remain raw and the independently versioned storage journal is unchanged.
 
-PostgreSQL still routes all pages to md. PostgreSQL latch/wait integration,
-postmaster-death detection, and the full smgr connection remain separate gates;
-do not call this blocking client from a PostgreSQL callback yet. SPDK is not
-implemented.
+PostgreSQL still routes all pages to md. The extension's diagnostic client now
+waits using PostgreSQL latches, interrupts, and postmaster-death detection.
+The full smgr connection, its interrupt/lock boundaries, and recovery remain
+separate gates; do not call the default blocking client from a PostgreSQL
+callback. SPDK is not implemented.
 
 ## Run a disposable service
 
@@ -63,6 +64,52 @@ iceoryx2 intentionally retains a tiny node-ID management object for each IPC
 namespace across restarts. Disposable tests remove that object with the
 library's test cleanup API only after all their ports and child processes are
 gone; normal service cleanup never resets a live namespace's ID counter.
+
+## PostgreSQL wait probe
+
+With the extension preloaded and installed in a disposable PostgreSQL cluster,
+obtain its actual system identifier:
+
+```sql
+SELECT system_identifier FROM pg_control_system();
+```
+
+Use that identifier instead of `12345` when initializing/serving the disposable
+store above, then run as a PostgreSQL superuser:
+
+```sql
+SELECT pg_spd_service_ping('/absolute/private/ipc/directory', 5000);
+```
+
+The function creates a fresh process-local client after fork, validates cluster
+identity/page size with `Hello`, sends `Ping`, and drops the client. A successful
+call returns `true`; setup, protocol, transport, and deadline failures raise SQL
+errors. The positive timeout (default 5000 ms) bounds each exchange, not the
+entire two-exchange call or synchronous setup filesystem operations. No live
+node or port is created in the postmaster or inherited by another process.
+
+The protocol client's `Wait` hook runs host interrupt checks outside iceoryx2
+library frames. The PostgreSQL implementation uses `WaitLatchOrSocket` with
+the notification descriptor, backend latch, timeout, and postmaster-death event.
+Its visible wait event is `Extension / PgSpdIpc`. Latch reset precedes the
+interrupt check to avoid losing a cancellation wakeup. PostgreSQL ERRORs cross
+pgrx's FFI guard as Rust unwinding, releasing the pending response and client
+before the error reaches SQL. On postmaster death the adapter first releases
+those resources, then exits the orphan backend. A transport failure, timeout,
+or host interruption never automatically reconnects or replays a request.
+Abandoning a response does not cancel storage work the service already accepted.
+
+`just smgr-test` checks real service notifications, cancellation repeated beyond
+the IPC client-port limit, statement timeout, application deadline, service
+SIGKILL, and postmaster SIGKILL while a backend is waiting. Protocol tests also
+exercise host-error and unwind cleanup after acceptance of a mutation.
+
+This is a wait-boundary diagnostic, not service-backed relation storage or
+evidence of WAL recovery. The diagnostic runs at an ordinary SQL interrupt
+boundary. Before using it in smgr, define the cancellation/draining rules for
+each callback's locks, critical sections, interrupt holdoffs, and potentially
+accepted writes. IPC setup/teardown still performs synchronous library and
+filesystem operations; only request waiting uses PostgreSQL's wait machinery.
 
 ## Bounds, notifications, and ownership
 
@@ -164,8 +211,9 @@ request disconnection as failure.
 
 The caller supplies a nonzero completion deadline. Notifications and repeated
 peer checks do not reset it. Setup/cleanup and kernel filesystem operations are
-not cancellable PostgreSQL waits; the future PG adapter must provide those
-boundaries. A timed-out mutation may have completed. A fenced engine rejects
+not cancellable PostgreSQL waits; the wait probe does not make these operations
+interruptible. smgr integration still requires callback-specific interrupt and
+drain boundaries. A timed-out mutation may have completed. A fenced engine rejects
 even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
 Create clients only after fork; never inherit a live node/port from postmaster.
 

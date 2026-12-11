@@ -6,7 +6,9 @@ This is an experimental project, not a production-safe backend. The Rust/pgrx
 bootstrap, md-backed smgr adapter, opt-in non-FD synchronous read completion
 bridge, standalone physical file backend, shared relation-storage engine,
 and a bounded iceoryx2 shared-memory service/client are implemented.
-External-storage routing and SPDK remain proposed; PostgreSQL still uses md.
+A PostgreSQL diagnostic now exercises latch/interrupt/postmaster-death-aware
+service waits. External-storage routing and SPDK remain proposed;
+PostgreSQL still uses md.
 The `postgres` submodule is pinned to
 `0abf08969d0ee709c612e5db44ccea4da36ce1ac` on `pg-spd-smgr-pg19`, based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
@@ -239,7 +241,7 @@ selected physical backend.
 
 | Transport | Role | Conditions |
 | --- | --- | --- |
-| iceoryx2 request/response | Implemented standalone storage IPC | Bounded static loans, non-lossy backpressure, targeted event notifications; PostgreSQL wait/postmaster-death integration remains unimplemented |
+| iceoryx2 request/response | Implemented storage IPC and PostgreSQL wait probe | Bounded static loans, non-lossy backpressure, targeted event notifications; smgr callback interrupt/drain rules remain unimplemented |
 | PostgreSQL DSM + `shm_mq` | Not selected | Would require a PostgreSQL-managed worker with suitable startup/shutdown lifetime; not directly an external-daemon transport |
 
 Use iceoryx2's supported shared-memory-compatible headers and byte-slice payloads,
@@ -250,9 +252,11 @@ behavior for storage commands or completions.
 
 Standalone clients and the service use targeted event notifications rather than
 busy polling. Nodes explicitly disable iceoryx2 signal handling; child-process
-tests preserve a caller's installed handler. PostgreSQL integration must still
-establish compatible waits, safe interrupt boundaries, and postmaster-death
-detection. Never inherit live state from postmaster. The service must drain IPC
+tests preserve a caller's installed handler. The PostgreSQL wait probe uses the
+notification descriptor alongside the backend latch and postmaster-death event,
+with pgrx-guarded interrupt checks. This validates ordinary SQL cancellation,
+not the safe interrupt/drain rules for every smgr callback. Never inherit live
+state from postmaster. The service must drain IPC
 without starving future SPDK completions.
 
 For iceoryx2, the initial write path is:
@@ -504,8 +508,10 @@ The standalone iceoryx2 implementation now covers multi-process startup,
 bounded loans/backpressure, event wakeups, client/server exits, dead-node
 reclamation, and retained request loans after requester death. A client binds
 to one server incarnation and never automatically replays mutations.
-PostgreSQL-compatible waits, safe interrupt boundaries, and postmaster-death
-detection remain gates before real smgr I/O. No storage-success response may be
+The `pg_spd_service_ping()` diagnostic validates PostgreSQL-compatible waits,
+query cancellation, deadlines, service death, and postmaster-death exit using
+the actual file service. Callback-specific safe interrupt/drain boundaries
+remain a gate before real smgr I/O. No storage-success response may be
 faked in the PostgreSQL path; an isolated IPC echo is not a storage correctness
 test. The earlier socket transport is no longer maintained.
 
@@ -517,8 +523,8 @@ startup-process evidence. Both default md AIO and the opt-in non-FD synchronous
 completion path are covered. Fault tests verify error cleanup, waiting-backend
 progress, and PostgreSQL page validation. Standalone file-backend and shared
 engine tests now provide the next storage foundation. The next integration
-step is PostgreSQL-compatible service waits and full lifecycle routing, not
-another executor abstraction.
+step is full lifecycle routing with callback-specific interrupt/drain rules,
+building on the PostgreSQL-aware wait diagnostic, not another executor abstraction.
 Current PostgreSQL tests do not establish custom-storage correctness or SPDK I/O.
 
 ### 2. Custom file backend and common contract tests
@@ -535,8 +541,8 @@ Torn metadata fails closed rather than being repaired. The
 initialization/opening, Tokio file-job scheduling, dirty-object durability
 tracking, and process-level restart/disconnect tests. Deterministic tests check
 independent-fork overlap, same-fork ordering, lifecycle barriers, and failure
-draining. PostgreSQL
-wait integration, routing/admission fences, and end-to-end
+draining. The PostgreSQL wait diagnostic covers host wait integration separately.
+Callback interrupt/drain rules, routing/admission fences, and end-to-end
 WAL recovery remain to be built.
 
 Connect the complete smgr lifecycle to the Rust service without requiring SPDK
