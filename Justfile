@@ -87,7 +87,10 @@ lint:
 test:
     cargo pgrx test pg19 --package pg_spd --cargo=--locked
 
+storage-test:
+    cargo test --package pg_spd_protocol --package pg_spd_storage --package pg_spd_io --locked
+
 smgr-test: install
     PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
 
-check: fmt-check lint test smgr-test
+check: fmt-check lint storage-test test smgr-test

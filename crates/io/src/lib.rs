@@ -1,0 +1,183 @@
+use std::{
+    io::{self, ErrorKind},
+    path::Path,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+use pg_spd_protocol::{Frame, Header, MAX_PAYLOAD_BYTES, Operation, Status, shm};
+use pg_spd_storage::{
+    file::{FileBackend, FileBackendOptions},
+    store::{PageStore, StoreConfig},
+};
+
+mod coordinator;
+
+const FILE_WORKERS: usize = 2;
+
+pub fn file_runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        // File submission is capped separately; one extra slot is reserved for housekeeping.
+        .max_blocking_threads(FILE_WORKERS + 1)
+        .enable_all()
+        .build()
+}
+
+#[derive(Clone, Copy)]
+pub struct ServerOptions {
+    pub max_clients: usize,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            max_clients: shm::MAX_CLIENTS,
+        }
+    }
+}
+
+pub fn store_config(cluster_id: u64) -> StoreConfig {
+    StoreConfig {
+        cluster_id,
+        page_size: 8192,
+        max_relations: 128,
+        journal_records: 4096,
+    }
+}
+
+pub fn file_options() -> FileBackendOptions {
+    FileBackendOptions {
+        allocation_unit: 32768,
+        max_bytes: 64 * 1024 * 1024,
+        max_objects: 256,
+    }
+}
+
+pub struct Server {
+    store: PageStore<FileBackend>,
+    transport: shm::Server,
+    limit: usize,
+}
+
+impl Server {
+    pub fn bind(
+        store: PageStore<FileBackend>,
+        ipc_directory: impl AsRef<Path>,
+        options: ServerOptions,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            store,
+            transport: shm::Server::create(ipc_directory, options.max_clients)?,
+            limit: options.max_clients,
+        })
+    }
+
+    pub fn run(self, stop: Arc<AtomicBool>) -> io::Result<()> {
+        file_runtime()?.block_on(self.run_async(stop))
+    }
+
+    pub async fn run_async(self, stop: Arc<AtomicBool>) -> io::Result<()> {
+        coordinator::Coordinator::new(self.store, self.transport, self.limit)
+            .run(stop)
+            .await
+    }
+}
+
+async fn dispatch(store: &mut PageStore<FileBackend>, frame: Frame) -> Frame {
+    let request = frame.header;
+    if store.is_fenced() {
+        return Frame::error(
+            request,
+            Status::Fenced,
+            "store requires controlled shutdown and recovery",
+        );
+    }
+    match execute(store, frame).await {
+        Ok((value, payload)) => Frame {
+            header: request.response(Status::Ok, value, payload.len()),
+            payload,
+        },
+        Err(error) => failure(request, &error, store.is_fenced()),
+    }
+}
+
+fn failure(request: Header, error: &io::Error, fenced: bool) -> Frame {
+    let status = if fenced {
+        Status::Fenced
+    } else {
+        Status::from_error(error)
+    };
+    eprintln!(
+        "pg_spd_io: {:?} request {}: {error}",
+        request.operation, request.request_id
+    );
+    Frame::error(request, status, &error.to_string())
+}
+
+async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result<(u32, Vec<u8>)> {
+    let request = frame.header;
+    match request.operation {
+        Operation::Hello | Operation::Ping => return Ok((0, vec![])),
+        Operation::Sync => {
+            store.sync().await?;
+            return Ok((0, vec![]));
+        }
+        Operation::Read | Operation::Write => {
+            return Err(io::Error::other(
+                "page I/O requires prepared submission and completion",
+            ));
+        }
+        _ => {}
+    }
+    let relation = request.relation.expect("validated relation operation");
+    if matches!(request.operation, Operation::Extend | Operation::ZeroExtend) {
+        let old_blocks = store.nblocks(relation)?;
+        let end = request
+            .block
+            .checked_add(request.count)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "growth overflow"))?;
+        if u64::from(end.saturating_sub(old_blocks)) * u64::from(request.identity.page_size)
+            > MAX_PAYLOAD_BYTES as u64
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "growth including its gap exceeds request limit",
+            ));
+        }
+    }
+    let value = match request.operation {
+        Operation::Create => {
+            store.create(relation, request.mode).await?;
+            0
+        }
+        Operation::Exists => u32::from(store.exists(relation)?),
+        Operation::Nblocks => store.nblocks(relation)?,
+        Operation::Extend => {
+            store
+                .extend(relation, request.block, &frame.payload)
+                .await?;
+            0
+        }
+        Operation::ZeroExtend => {
+            store
+                .zero_extend(relation, request.block, request.count)
+                .await?;
+            0
+        }
+        Operation::Truncate => {
+            store.truncate(relation, request.block).await?;
+            0
+        }
+        Operation::Drop => {
+            store.drop_relation(relation, request.mode).await?;
+            0
+        }
+        Operation::Hello
+        | Operation::Ping
+        | Operation::Sync
+        | Operation::Read
+        | Operation::Write => {
+            unreachable!("handled operation")
+        }
+    };
+    Ok((value, vec![]))
+}

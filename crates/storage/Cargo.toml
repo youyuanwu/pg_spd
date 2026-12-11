@@ -1,0 +1,18 @@
+[package]
+name = "pg_spd_storage"
+description = "Shared page-store engine, physical backend contract, and POSIX-file storage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+crc32fast = "1"
+libc = "0.2"
+pg_spd_protocol = { path = "../protocol", default-features = false }
+
+[dev-dependencies]
+futures-executor = "0.3"
+tempfile.workspace = true

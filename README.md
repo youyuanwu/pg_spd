@@ -7,8 +7,17 @@ The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
 toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
 storage-manager adapter, opt-in tablespace routing, and shared diagnostic
 counters. An opt-in synchronous mode exercises a completion bridge that passes
-no file descriptor to AIO. All data still uses normal md storage; IPC and
-the custom file/SPDK backends are not implemented yet.
+no file descriptor to AIO. All PostgreSQL data still uses normal md storage.
+A standalone shared page-store engine, byte-object contract, and POSIX-file
+backend live in `crates/storage`. The `pg_spd_io` service exposes that engine
+through bounded iceoryx2 shared-memory request/response with a synchronous client in
+`crates/protocol`. IPC headers use vercode; page payloads remain raw, and the
+storage journal has its own unchanged format. They are not connected to
+PostgreSQL yet. The SPDK backend remains future work; the previous storage
+socket transport has been removed.
+The service uses a single-threaded Tokio coordinator and at most two blocking
+file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
+operations and durability publication remain ordered.
 
 ## Setup
 
@@ -60,8 +69,18 @@ The development build enables PostgreSQL injection points and installs its
 just check
 ```
 
-`just check` runs formatting, Clippy, `just test`, and `just smgr-test`:
+`just check` runs formatting, Clippy, `just storage-test`, `just test`, and
+`just smgr-test`:
 
+- `just storage-test` validates the independent byte-object contract, file
+  backend, shared page-store engine, protocol/client, and standalone service.
+  It covers exact I/O, bounds, lifecycle metadata, model-based recovery, real
+  service restart, concurrent clients, killed-client/loan cleanup, deadlines,
+  caller signal-handler preservation, deterministic worker overlap/order,
+  object-budget rejection/reopen, cleanup contention, failure draining, and transport failures. It needs no
+  PostgreSQL or SPDK build. See the [storage contract](docs/storage-backend.md),
+  [page-store engine](docs/page-store.md), and
+  [service/transport](docs/storage-service.md) for boundaries and limitations.
 - `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
   extension preloaded. It checks that changing routing or completion mode within
   a session is rejected. These tests run inside rolled-back transactions.
@@ -101,6 +120,10 @@ When an installable release-profile package is needed, run `just build`. It uses
 a separate Cargo profile and is not required for the development checks.
 
 ## Try the adapter
+
+For the independent file-backed service, see the
+[disposable service workflow](docs/storage-service.md). The PostgreSQL adapter
+below still uses md; starting the service does not change that routing.
 
 Install with `just install`. In a disposable cluster using this project's
 patched PG19 build, configure:
@@ -172,4 +195,5 @@ this is an integration diagnostic, not a performance benchmark.
 ## Design
 
 See [the page-I/O design](docs/spdk-page-io-design.md) for the architecture,
-backend abstraction, IPC candidates, and correctness milestones.
+backend abstraction, IPC candidates, and correctness milestones, and the
+[physical storage contract](docs/storage-backend.md) for the file implementation.

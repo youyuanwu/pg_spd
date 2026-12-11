@@ -1,0 +1,440 @@
+use std::sync::{Condvar, Mutex, mpsc};
+
+use pg_spd_protocol::{Fork, MAX_HEADER_BYTES, RelationId, StoreIdentity, encode_message};
+use pg_spd_storage::store::OperationMode;
+
+use super::*;
+use crate::{file_options, file_runtime, store_config};
+
+#[path = "../../../protocol/tests/support/mod.rs"]
+mod support;
+
+const PAGE: usize = 8192;
+const MAIN: RelationId = RelationId {
+    tablespace: 8000,
+    database: 100,
+    relfilenumber: 200,
+    fork: Fork::Main,
+};
+const OTHER: RelationId = RelationId {
+    relfilenumber: 201,
+    ..MAIN
+};
+const THIRD: RelationId = RelationId {
+    relfilenumber: 202,
+    ..MAIN
+};
+const IDENTITY: StoreIdentity = StoreIdentity {
+    cluster_id: 12345,
+    page_size: PAGE as u32,
+};
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct Gate {
+    released: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn wait(&self) {
+        let (_guard, timeout) = self
+            .changed
+            .wait_timeout_while(self.released.lock().expect("gate"), TIMEOUT, |released| {
+                !*released
+            })
+            .expect("gate wait");
+        assert!(!timeout.timed_out(), "file-worker gate was not released");
+    }
+
+    fn release(&self) {
+        *self.released.lock().expect("gate") = true;
+        self.changed.notify_all();
+    }
+}
+
+struct ReleaseOnDrop(Vec<Arc<Gate>>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for gate in &self.0 {
+            gate.release();
+        }
+    }
+}
+
+async fn fixture(directory: &support::TestDirectory) -> io::Result<Coordinator> {
+    let path = support::private_dir(directory.path(), "store")?;
+    let backend = FileBackend::open(path, file_options())?;
+    let mut store = PageStore::initialize(backend, store_config(IDENTITY.cluster_id)).await?;
+    for relation in [MAIN, OTHER, THIRD] {
+        store.create(relation, OperationMode::Normal).await?;
+        store.zero_extend(relation, 0, 1).await?;
+    }
+    let transport = shm::Server::create(directory.ipc(), 4)?;
+    Ok(Coordinator::new(store, transport, 4))
+}
+
+fn enqueue(
+    owner: &mut Coordinator,
+    client: &shm::Client,
+    id: u64,
+    operation: Operation,
+    relation: RelationId,
+    payload: &[u8],
+) -> io::Result<shm::Pending> {
+    let mut header = Header::request(operation, IDENTITY, id);
+    header.request_id = 1;
+    header.relation = Some(relation);
+    if matches!(operation, Operation::Read | Operation::Write) {
+        header.count = 1;
+    }
+    header.payload_len = payload.len() as u32;
+    header.validate_request()?;
+    let mut buffer = vec![0; MAX_HEADER_BYTES + payload.len()];
+    let pending = client.send_raw(encode_message(header, payload, &mut buffer)?)?;
+    let deadline = Instant::now() + TIMEOUT;
+    let request = loop {
+        if let Some(request) = owner.transport.receive()? {
+            break request;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let frame = decode_message(request.payload())?;
+    owner.queue.push_back(Queued { request, frame });
+    Ok(pending)
+}
+
+async fn finish_one(owner: &mut Coordinator) -> io::Result<()> {
+    let result = tokio::time::timeout(TIMEOUT, owner.jobs.join_next_with_id())
+        .await
+        .map_err(io::Error::other)?
+        .expect("pending I/O");
+    owner.finish_io(result)
+}
+
+fn status(pending: &shm::Pending) -> io::Result<Status> {
+    let response = pending
+        .receive()
+        .map_err(io::Error::other)?
+        .expect("queued completion");
+    Ok(decode_message(response.payload())?.header.status)
+}
+
+#[test]
+fn independent_forks_overlap_but_never_exceed_two_file_workers() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let first = Arc::new(Gate::default());
+        let second = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![first.clone(), second.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |header| {
+            started.send(header.client_id).expect("worker started");
+            match header.client_id {
+                1 => first.wait(),
+                2 => second.wait(),
+                _ => {}
+            }
+        }));
+        let clients = (0..3)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::Write,
+            MAIN,
+            &[17; PAGE],
+        )?;
+        let second = enqueue(
+            &mut owner,
+            &clients[1],
+            2,
+            Operation::Write,
+            OTHER,
+            &[19; PAGE],
+        )?;
+        let third = enqueue(
+            &mut owner,
+            &clients[2],
+            3,
+            Operation::Write,
+            THIRD,
+            &[23; PAGE],
+        )?;
+        owner.schedule()?;
+        let mut running = [
+            starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?,
+            starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?,
+        ];
+        running.sort();
+        assert_eq!(
+            running,
+            [1, 2],
+            "both workers must enter before either is released"
+        );
+        assert_eq!(owner.active.len(), FILE_WORKERS);
+        assert_eq!(owner.queue.len(), 1);
+        assert!(starts.try_recv().is_err(), "third job must stay queued");
+        release.0[0].release();
+        finish_one(&mut owner).await?;
+        owner.schedule()?;
+        assert_eq!(starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?, 3);
+        finish_one(&mut owner).await?;
+        let last_client = shm::Client::open(directory.ipc())?;
+        let last = enqueue(
+            &mut owner,
+            &last_client,
+            4,
+            Operation::Write,
+            MAIN,
+            &[43; PAGE],
+        )?;
+        let gate = release.0[1].clone();
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            gate.release();
+        });
+        let stopped = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(TIMEOUT, owner.run(stopped))
+            .await
+            .map_err(io::Error::other)??;
+        release_task.await.map_err(io::Error::other)?;
+        for pending in [&first, &second, &third, &last] {
+            assert_eq!(
+                status(pending)?,
+                Status::Ok,
+                "shutdown must finish accepted queued writes"
+            );
+        }
+        let backend = FileBackend::open(directory.path().join("store"), file_options())?;
+        let mut store = PageStore::open(backend, store_config(IDENTITY.cluster_id)).await?;
+        for (relation, expected) in [(MAIN, 43), (OTHER, 19), (THIRD, 23)] {
+            let mut page = [0; PAGE];
+            store.read_pages(relation, 0, &mut page).await?;
+            assert_eq!(page, [expected; PAGE]);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn same_fork_writes_and_global_lifecycle_barriers_preserve_order() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let pause = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![pause.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |header| {
+            started.send(header.client_id).expect("worker started");
+            if header.client_id == 1 {
+                pause.wait();
+            }
+        }));
+        let clients = (0..4)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::Write,
+            MAIN,
+            &[29; PAGE],
+        )?;
+        let second = enqueue(
+            &mut owner,
+            &clients[1],
+            2,
+            Operation::Write,
+            MAIN,
+            &[31; PAGE],
+        )?;
+        let truncate = enqueue(&mut owner, &clients[2], 3, Operation::Truncate, MAIN, &[])?;
+        let read = enqueue(&mut owner, &clients[3], 4, Operation::Read, OTHER, &[])?;
+        owner.schedule()?;
+        assert_eq!(starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?, 1);
+        assert_eq!(owner.active.len(), 1);
+        assert_eq!(owner.queue.len(), 3);
+        assert!(
+            starts.try_recv().is_err(),
+            "same-fork write and post-barrier read must not start"
+        );
+        release.0[0].release();
+        finish_one(&mut owner).await?;
+        owner.schedule()?;
+        assert_eq!(starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?, 2);
+        assert!(
+            owner.lifecycle.is_none(),
+            "truncate must drain the second write too"
+        );
+        finish_one(&mut owner).await?;
+        owner.schedule()?;
+        let lifecycle = owner.lifecycle.take().expect("exclusive truncate job");
+        assert_eq!(lifecycle.header.operation, Operation::Truncate);
+        assert!(owner.jobs.is_empty());
+        assert_eq!(owner.queue.len(), 1);
+        assert!(
+            starts.try_recv().is_err(),
+            "later read cannot cross the lifecycle barrier"
+        );
+        let (store, response) = lifecycle.task.await.map_err(io::Error::other)?;
+        owner.store = Some(store);
+        owner.respond(&lifecycle.request, &response);
+        assert_eq!(owner.store.as_ref().expect("store").nblocks(MAIN)?, 0);
+        owner.schedule()?;
+        assert_eq!(starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?, 4);
+        finish_one(&mut owner).await?;
+        for pending in [&first, &second, &truncate, &read] {
+            assert_eq!(status(pending)?, Status::Ok);
+        }
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
+fn worker_panics_fence_the_store_and_shutdown_drains_other_jobs() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let fail = Arc::new(Gate::default());
+        let pause = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![fail.clone(), pause.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |header| {
+            started.send(header.client_id).expect("worker started");
+            if header.client_id == 1 {
+                fail.wait();
+                panic!("injected file worker panic");
+            }
+
+            pause.wait();
+        }));
+        let clients = (0..3)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::Write,
+            MAIN,
+            &[37; PAGE],
+        )?;
+        let second = enqueue(
+            &mut owner,
+            &clients[1],
+            2,
+            Operation::Write,
+            OTHER,
+            &[41; PAGE],
+        )?;
+        let queued = enqueue(&mut owner, &clients[2], 3, Operation::Read, MAIN, &[])?;
+        owner.schedule()?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        release.0[0].release();
+        finish_one(&mut owner).await?;
+        assert!(owner.store.as_ref().expect("store").is_fenced());
+        owner.schedule()?;
+        assert!(owner.queue.is_empty());
+        assert_eq!(owner.active.len(), 1);
+        assert_eq!(status(&first)?, Status::Fenced);
+        assert_eq!(status(&queued)?, Status::Fenced);
+        let gate = release.0[1].clone();
+        let release_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            gate.release();
+        });
+        tokio::time::timeout(TIMEOUT, owner.run(Arc::new(AtomicBool::new(true))))
+            .await
+            .map_err(io::Error::other)??;
+        release_task.await.map_err(io::Error::other)?;
+        assert_eq!(status(&second)?, Status::Fenced);
+        Ok(())
+    })
+}
+
+#[test]
+fn housekeeping_does_not_block_completion_delivery_or_consume_file_capacity() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let cleanup = Arc::new(Gate::default());
+        let files = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![cleanup.clone(), files.clone()]);
+        let (cleaning, cleanup_started) = mpsc::channel();
+        owner.cleanup_hook = Some(Arc::new(move || {
+            cleaning.send(()).expect("cleanup started");
+            cleanup.wait();
+        }));
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |header| {
+            started.send(header.client_id).expect("file job started");
+            files.wait();
+        }));
+        owner.start_cleanup();
+        let id = owner.housekeeping.as_ref().expect("cleanup job").id();
+        owner.start_cleanup();
+        assert_eq!(
+            owner.housekeeping.as_ref().expect("one cleanup job").id(),
+            id
+        );
+        cleanup_started
+            .recv_timeout(TIMEOUT)
+            .map_err(io::Error::other)?;
+        let first_client = shm::Client::open(directory.ipc())?;
+        let second_client = shm::Client::open(directory.ipc())?;
+        let first = enqueue(
+            &mut owner,
+            &first_client,
+            1,
+            Operation::Write,
+            MAIN,
+            &[47; PAGE],
+        )?;
+        let second = enqueue(
+            &mut owner,
+            &second_client,
+            2,
+            Operation::Write,
+            OTHER,
+            &[53; PAGE],
+        )?;
+        owner.schedule()?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        assert_eq!(
+            owner.active.len(),
+            FILE_WORKERS,
+            "housekeeping must leave both file workers available"
+        );
+        release.0[1].release();
+        finish_one(&mut owner).await?;
+        finish_one(&mut owner).await?;
+        assert_eq!(status(&first)?, Status::Ok);
+        assert_eq!(status(&second)?, Status::Ok);
+        assert!(
+            !owner
+                .housekeeping
+                .as_ref()
+                .expect("held cleanup")
+                .is_finished()
+        );
+        let gate = release.0[0].clone();
+        let unpause = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            gate.release();
+        });
+        tokio::time::timeout(TIMEOUT, owner.run(Arc::new(AtomicBool::new(true))))
+            .await
+            .map_err(io::Error::other)??;
+        unpause.await.map_err(io::Error::other)?;
+        Ok(())
+    })
+}

@@ -1,0 +1,543 @@
+use std::{
+    collections::hash_map::DefaultHasher,
+    fmt::Display,
+    fs,
+    hash::{Hash, Hasher},
+    io::{self, ErrorKind},
+    os::{
+        fd::{BorrowedFd, OwnedFd},
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use iceoryx2::{
+    active_request::ActiveRequest,
+    config::Config,
+    identifiers::{UniqueNodeId, UniqueServerId},
+    node::{Node, NodeBuilder, NodeCleanupFailure, NodeState},
+    pending_response::PendingResponse,
+    port::{
+        BackpressureAction, client::Client as IoxClient, listener::Listener, notifier::Notifier,
+        server::Server as IoxServer,
+    },
+    prelude::{
+        AllocationStrategy, CallbackProgression, FileDescriptorBased, FileName, PortFactory as _,
+        PortName, SemanticString, SignalHandlingMode, ZeroCopySend, ipc,
+    },
+    service::{port_factory::request_response::PortFactory, service_name::ServiceName},
+};
+
+use crate::{Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message, encode_message};
+
+pub const MAX_CLIENTS: usize = 8;
+const WAKE_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Default, ZeroCopySend)]
+#[repr(C)]
+pub struct RequestTarget {
+    server: u128,
+}
+
+type Factory = PortFactory<ipc::Service, [u8], RequestTarget, [u8], ()>;
+type ClientPort = IoxClient<ipc::Service, [u8], RequestTarget, [u8], ()>;
+type ServerPort = IoxServer<ipc::Service, [u8], RequestTarget, [u8], ()>;
+pub type Request = ActiveRequest<ipc::Service, [u8], RequestTarget, [u8], ()>;
+pub type Pending = PendingResponse<ipc::Service, [u8], RequestTarget, [u8], ()>;
+
+struct Endpoint {
+    node: Node<ipc::Service>,
+}
+
+pub fn endpoint_config(root: &Path) -> io::Result<Config> {
+    if !root.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "IPC directory must be absolute",
+        ));
+    }
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "IPC directory must be private and owned by this user",
+        ));
+    }
+    let root = root.canonicalize()?;
+    let mut hash = DefaultHasher::new();
+    root.hash(&mut hash);
+    metadata.dev().hash(&mut hash);
+    metadata.ino().hash(&mut hash);
+    let mut config = Config::default();
+    config.global.set_root_path(
+        &iceoryx2::prelude::Path::new(root.as_os_str().as_bytes())
+            .map_err(|error| ipc_error("IPC directory", error))?,
+    );
+    config.global.prefix = FileName::new(format!("spd_{:016x}_", hash.finish()).as_bytes())
+        .map_err(|error| ipc_error("IPC prefix", error))?;
+    config.global.node.cleanup_dead_nodes_on_creation = false;
+    config.global.node.cleanup_dead_nodes_on_destruction = false;
+    Ok(config)
+}
+
+impl Endpoint {
+    fn new(root: &Path) -> io::Result<Self> {
+        let config = endpoint_config(root)?;
+        let node = NodeBuilder::new()
+            .config(&config)
+            .signal_handling_mode(SignalHandlingMode::Disabled)
+            .create::<ipc::Service>()
+            .map_err(|error| ipc_error("create IPC node", error))?;
+        cleanup_node(&node)?;
+        Ok(Self { node })
+    }
+
+    fn wake(&self, create: bool, max_clients: usize, listener_name: &str) -> io::Result<Wake> {
+        let name = service_name("pg_spd/events")?;
+        let builder = self
+            .node
+            .service_builder(&name)
+            .event()
+            .max_nodes(max_clients + 2)
+            .max_notifiers(max_clients + 1)
+            .max_listeners(max_clients + 1);
+        let service = if create {
+            builder
+                .open_or_create()
+                .map_err(|error| ipc_error("create IPC events", error))?
+        } else {
+            builder
+                .open()
+                .map_err(|error| ipc_error("open IPC events", error))?
+        };
+        Ok(Wake {
+            listener: service
+                .listener_builder()
+                .name(
+                    &PortName::new(listener_name)
+                        .map_err(|error| ipc_error("IPC listener name", error))?,
+                )
+                .create()
+                .map_err(|error| ipc_error("create IPC listener", error))?,
+            notifier: service
+                .notifier_builder()
+                .create()
+                .map_err(|error| ipc_error("create IPC notifier", error))?,
+        })
+    }
+}
+
+struct Wake {
+    listener: Listener<ipc::Service>,
+    notifier: Notifier<ipc::Service>,
+}
+
+impl Wake {
+    fn notify(&self, listener_name: &str) -> io::Result<()> {
+        let name =
+            PortName::new(listener_name).map_err(|error| ipc_error("IPC listener name", error))?;
+        let mut found = false;
+        let mut result = Ok(());
+        self.notifier.for_each_listener(|notifier, details| {
+            if details.listener_name == name {
+                found = true;
+                if let Err(error) = notifier.notify() {
+                    result = Err(ipc_error("notify IPC peer", error));
+                }
+            }
+            CallbackProgression::Continue
+        });
+        if !found {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "IPC notification peer stopped",
+            ));
+        }
+        result
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<()> {
+        self.listener
+            .timed_wait(|_| {}, timeout)
+            .map(|_| ())
+            .map_err(|error| match error {
+                iceoryx2::port::listener::ListenerWaitError::InterruptSignal => {
+                    io::Error::new(ErrorKind::Interrupted, "IPC wait interrupted by a signal")
+                }
+                error => ipc_error("wait for IPC event", error),
+            })
+    }
+}
+
+pub struct Server {
+    port: ServerPort,
+    wake: Wake,
+    endpoint: Endpoint,
+}
+
+impl Server {
+    pub fn create(root: impl AsRef<Path>, max_clients: usize) -> io::Result<Self> {
+        if !(1..=MAX_CLIENTS).contains(&max_clients) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid IPC client limit",
+            ));
+        }
+        let endpoint = Endpoint::new(root.as_ref())?;
+        let wake = endpoint.wake(true, max_clients, "storage-owner")?;
+        let name = service_name("pg_spd/requests")?;
+        let service = endpoint
+            .node
+            .service_builder(&name)
+            .request_response::<[u8], [u8]>()
+            .request_user_header::<RequestTarget>()
+            .enable_safe_overflow_for_requests(false)
+            .enable_safe_overflow_for_responses(false)
+            .enable_fire_and_forget_requests(false)
+            .max_servers(1)
+            .max_clients(max_clients)
+            .max_nodes(max_clients + 2)
+            .max_active_requests_per_client(1)
+            .max_loaned_requests(1)
+            .max_response_buffer_size(1)
+            .max_borrowed_responses_per_pending_response(1)
+            .open_or_create()
+            .map_err(|error| ipc_error("create IPC request service", error))?;
+        let port = service
+            .server_builder()
+            .initial_max_slice_len(MAX_MESSAGE_BYTES)
+            .allocation_strategy(AllocationStrategy::Static)
+            .max_loaned_responses_per_request(1)
+            // One owner loans one reply; each client retains one completion.
+            .override_response_preallocation(move |required| required.min(max_clients + 1))
+            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
+            .create()
+            .map_err(|error| ipc_error("create IPC server", error))?;
+        Ok(Self {
+            port,
+            wake,
+            endpoint,
+        })
+    }
+
+    pub fn receive(&self) -> io::Result<Option<Request>> {
+        self.port
+            .receive()
+            .map_err(|error| ipc_error("receive IPC request", error))
+    }
+
+    pub fn targets_this_server(&self, request: &Request) -> bool {
+        request.user_header().server == self.port.id().value()
+    }
+
+    pub fn respond(&self, request: &Request, frame: &Frame) -> io::Result<()> {
+        if !request.is_connected() {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "requester disconnected before completion",
+            ));
+        }
+        let mut header = [0; MAX_HEADER_BYTES];
+        let length = frame.header.encode(&mut header)?.len() + frame.payload.len();
+        let mut response = request
+            .loan_slice(length)
+            .map_err(|error| ipc_error("loan IPC response", error))?;
+        encode_message(frame.header, &frame.payload, response.payload_mut())?;
+        response
+            .send()
+            .map_err(|error| ipc_error("send IPC response", error))?;
+        self.wake
+            .notify(&format!("client-{:032x}", request.origin().value()))
+    }
+
+    pub fn wait(&self) -> io::Result<()> {
+        self.wake.wait(WAKE_INTERVAL)
+    }
+
+    pub fn notification_fd(&self) -> io::Result<OwnedFd> {
+        // The listener owns this descriptor for the whole borrow; duplicate it for the reactor.
+        let descriptor = unsafe { self.wake.listener.file_descriptor().native_handle() };
+        unsafe { BorrowedFd::borrow_raw(descriptor) }.try_clone_to_owned()
+    }
+
+    pub fn drain_notifications(&self) -> io::Result<()> {
+        self.wake
+            .listener
+            .try_wait(|_| {})
+            .map(|_| ())
+            .map_err(|error| ipc_error("drain IPC notifications", error))
+    }
+
+    pub fn cleanup_dead_nodes(&self) -> io::Result<()> {
+        cleanup_node(&self.endpoint.node)
+    }
+
+    pub fn cleanup_config(&self) -> Config {
+        self.endpoint.node.config().clone()
+    }
+}
+
+pub struct Client {
+    port: ClientPort,
+    factory: Factory,
+    wake: Wake,
+    endpoint: Endpoint,
+    server_id: UniqueServerId,
+    server_node: UniqueNodeId,
+}
+
+impl Client {
+    pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
+        let endpoint = Endpoint::new(root.as_ref())?;
+        let name = service_name("pg_spd/requests")?;
+        let factory = endpoint
+            .node
+            .service_builder(&name)
+            .request_response::<[u8], [u8]>()
+            .request_user_header::<RequestTarget>()
+            .enable_safe_overflow_for_requests(false)
+            .enable_safe_overflow_for_responses(false)
+            .enable_fire_and_forget_requests(false)
+            .max_servers(1)
+            .max_clients(1)
+            .max_active_requests_per_client(1)
+            .max_loaned_requests(1)
+            .max_response_buffer_size(1)
+            .max_borrowed_responses_per_pending_response(1)
+            .open()
+            .map_err(|error| {
+                io::Error::new(
+                    ErrorKind::ConnectionRefused,
+                    format!("open IPC request service: {error}"),
+                )
+            })?;
+        let mut server = None;
+        factory.dynamic_config().list_servers(|details| {
+            server = Some((details.server_id, details.node_id));
+            CallbackProgression::Stop
+        });
+        let (server_id, server_node) = server.ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::ConnectionRefused,
+                "IPC service has no storage owner",
+            )
+        })?;
+        let port = factory
+            .client_builder()
+            .initial_max_slice_len(MAX_MESSAGE_BYTES)
+            .allocation_strategy(AllocationStrategy::Static)
+            .max_active_requests(1)
+            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
+            .create()
+            .map_err(|error| {
+                use iceoryx2::service::port_factory::client::ClientCreateError;
+                let kind = if error == ClientCreateError::ExceedsMaxSupportedClients {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::Other
+                };
+                io::Error::new(kind, format!("create IPC client: {error}"))
+            })?;
+        let wake = endpoint.wake(false, 1, &format!("client-{:032x}", port.id().value()))?;
+        Ok(Self {
+            port,
+            factory,
+            wake,
+            endpoint,
+            server_id,
+            server_node,
+        })
+    }
+
+    fn check_server(&self) -> io::Result<()> {
+        if !matches!(
+            Node::<ipc::Service>::state_of(self.endpoint.node.config(), self.server_node)
+                .map_err(|error| ipc_error("inspect IPC server node", error))?,
+            Some(NodeState::Alive(_))
+        ) {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "original IPC storage owner stopped",
+            ));
+        }
+        let mut found = false;
+        self.factory.dynamic_config().list_servers(|details| {
+            found |= details.server_id == self.server_id;
+            CallbackProgression::Continue
+        });
+        if !found {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "IPC storage owner changed",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn send_raw(&self, bytes: &[u8]) -> io::Result<Pending> {
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "IPC request exceeds the message limit",
+            ));
+        }
+        self.check_server()?;
+        let mut request = self
+            .port
+            .loan_slice(bytes.len())
+            .map_err(|error| ipc_error("loan IPC request", error))?;
+        request.payload_mut().copy_from_slice(bytes);
+        request.user_header_mut().server = self.server_id.value();
+        let pending = request
+            .send()
+            .map_err(|error| ipc_error("send IPC request", error))?;
+        if pending.number_of_server_connections() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "request did not reach exactly one storage owner",
+            ));
+        }
+        self.wake.notify("storage-owner")?;
+        Ok(pending)
+    }
+
+    pub fn exchange(&self, header: Header, payload: &[u8], deadline: Instant) -> io::Result<Frame> {
+        remaining(deadline)?;
+        let mut encoded = [0; MAX_HEADER_BYTES];
+        let encoded = header.encode(&mut encoded)?;
+        if payload.len() != header.payload_len as usize
+            || encoded.len() + payload.len() > MAX_MESSAGE_BYTES
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid IPC payload length",
+            ));
+        }
+        self.check_server()?;
+        let mut request = self
+            .port
+            .loan_slice(encoded.len() + payload.len())
+            .map_err(|error| ipc_error("loan IPC request", error))?;
+        encode_message(header, payload, request.payload_mut())?;
+        request.user_header_mut().server = self.server_id.value();
+        remaining(deadline)?;
+        let pending = request
+            .send()
+            .map_err(|error| ipc_error("send IPC request", error))?;
+        if pending.number_of_server_connections() != 1 {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "request has no storage owner",
+            ));
+        }
+        self.wake.notify("storage-owner")?;
+        loop {
+            remaining(deadline)?;
+            if let Some(response) = self.receive_response(&pending)? {
+                return Ok(response);
+            }
+            let server_state = self.check_server();
+            if server_state.is_err() || !pending.is_connected() {
+                // A final response can arrive between checking the queue and disconnection.
+                if let Some(response) = self.receive_response(&pending)? {
+                    return Ok(response);
+                }
+                return server_state.and(Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "storage owner dropped the request; outcome may be uncertain",
+                )));
+            }
+            self.wake.wait(remaining(deadline)?.min(WAKE_INTERVAL))?;
+        }
+    }
+
+    fn receive_response(&self, pending: &Pending) -> io::Result<Option<Frame>> {
+        let Some(response) = pending
+            .receive()
+            .map_err(|error| ipc_error("receive IPC response", error))?
+        else {
+            return Ok(None);
+        };
+        if response.origin() != self.server_id {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "response came from a replacement storage owner",
+            ));
+        }
+        decode_message(response.payload()).map(Some)
+    }
+}
+
+pub fn cleanup_endpoint(root: impl AsRef<Path>) -> io::Result<()> {
+    let endpoint = Endpoint::new(root.as_ref())?;
+    cleanup_node(&endpoint.node)
+}
+
+fn cleanup_node(node: &Node<ipc::Service>) -> io::Result<()> {
+    cleanup_config(node.config()).map(|_| ())
+}
+
+#[derive(Debug, Default)]
+pub struct CleanupReport {
+    pub deferred: usize,
+}
+
+pub fn cleanup_config(config: &Config) -> io::Result<CleanupReport> {
+    let mut report = CleanupReport::default();
+    let mut result = Ok(());
+    Node::<ipc::Service>::list(config, |state| {
+        if let NodeState::Dead(dead) = state {
+            match cleanup_result(dead.try_remove_stale_resources()) {
+                Ok(true) => report.deferred += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    result = Err(error);
+                    return CallbackProgression::Stop;
+                }
+            }
+        }
+        CallbackProgression::Continue
+    })
+    .map_err(|error| ipc_error("list private IPC nodes", error))?;
+    result?;
+    if report.deferred > 0 {
+        eprintln!(
+            "pg_spd IPC: deferred cleanup of {} nodes owned by another cleaner",
+            report.deferred
+        );
+    }
+    Ok(report)
+}
+
+fn cleanup_result(result: Result<(), NodeCleanupFailure>) -> io::Result<bool> {
+    match result {
+        Ok(()) | Err(NodeCleanupFailure::ResourcesAlreadyCleanedUp) => Ok(false),
+        Err(NodeCleanupFailure::AnotherInstanceIsCleaningUpTheNode) => Ok(true),
+        Err(error) => Err(ipc_error("clean dead IPC node", error)),
+    }
+}
+
+fn service_name(name: &str) -> io::Result<ServiceName> {
+    name.try_into()
+        .map_err(|error| ipc_error("IPC service name", error))
+}
+
+fn ipc_error(context: &str, error: impl Display) -> io::Error {
+    io::Error::other(format!("{context}: {error}"))
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::TimedOut,
+                "IPC completion deadline expired; request may have executed",
+            )
+        })
+}

@@ -16,6 +16,8 @@ pgrx-tests = { version = "=0.20.1" }
 anyhow = "1"
 postgres = "0.19"
 tempfile = "3"
+iceoryx2 = { version = "=0.10.1", default-features = false, features = ["std", "console"] }
+tokio = { version = "1.54.1", features = ["rt", "net", "time", "macros"] }
 
 [profile.dev]
 panic = "unwind"

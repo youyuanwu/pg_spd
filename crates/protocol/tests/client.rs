@@ -1,0 +1,236 @@
+#![cfg(feature = "shm")]
+
+mod support;
+
+use std::{
+    io::{self, ErrorKind},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use pg_spd_protocol::{
+    Fork, Frame, Header, MAX_MESSAGE_BYTES, Operation, OperationMode, RelationId, Status,
+    StoreIdentity, client::Client, decode_message, shm,
+};
+use support::TestDirectory;
+
+const IDENTITY: StoreIdentity = StoreIdentity {
+    cluster_id: 12345,
+    page_size: 8192,
+};
+const RELATION: RelationId = RelationId {
+    tablespace: 8000,
+    database: 100,
+    relfilenumber: 200,
+    fork: Fork::Main,
+};
+const TIMEOUT: Duration = Duration::from_secs(3);
+
+fn receive(server: &shm::Server) -> io::Result<shm::Request> {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(request) = server.receive()? {
+            return Ok(request);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(ErrorKind::TimedOut, "test peer request"));
+        }
+        server.wait()?;
+    }
+}
+
+fn hello(server: &shm::Server) -> io::Result<()> {
+    let request = receive(server)?;
+    let frame = decode_message(request.payload())?;
+    assert_eq!(frame.header.operation, Operation::Hello);
+    server.respond(
+        &request,
+        &Frame {
+            header: frame.header.response(Status::Ok, 0, 0),
+            payload: vec![],
+        },
+    )
+}
+
+fn with_peer(
+    peer: impl FnOnce(&shm::Server) -> io::Result<()> + Send,
+    client: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let root = directory.ipc();
+    thread::scope(|scope| {
+        let (ready, readiness) = mpsc::sync_channel(1);
+        let (finished, client_done) = mpsc::sync_channel(1);
+        let task = scope.spawn(move || {
+            let server = shm::Server::create(root, 1);
+            ready
+                .send(
+                    server
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|error| io::Error::new(error.kind(), error.to_string())),
+                )
+                .map_err(io::Error::other)?;
+            let server = server?;
+            let result = peer(&server);
+            let completion = client_done.recv_timeout(TIMEOUT).map_err(io::Error::other);
+            result.and(completion)
+        });
+        let result = readiness
+            .recv_timeout(TIMEOUT)
+            .map_err(io::Error::other)
+            .and_then(|ready| ready)
+            .and_then(|()| client(root));
+        finished.send(()).map_err(io::Error::other)?;
+        let peer_result = task.join().expect("peer must not panic");
+        result.and(peer_result)
+    })
+}
+
+#[test]
+fn mismatched_completions_fence_the_client() -> io::Result<()> {
+    with_peer(
+        |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let frame = decode_message(request.payload())?;
+            let mut response = frame.header.response(Status::Ok, 0, 0);
+            response.request_id += 1;
+            server.respond(
+                &request,
+                &Frame {
+                    header: response,
+                    payload: vec![],
+                },
+            )
+        },
+        |root| {
+            let mut client = Client::connect(root, IDENTITY, 1, TIMEOUT)?;
+            assert_eq!(
+                client
+                    .create(RELATION, OperationMode::Normal)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn lost_completions_do_not_replay_mutations() -> io::Result<()> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let peer_calls = calls.clone();
+    with_peer(
+        move |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let frame = decode_message(request.payload())?;
+            assert_eq!(frame.header.operation, Operation::Create);
+            peer_calls.fetch_add(1, Ordering::Relaxed);
+            drop(request);
+            Ok(())
+        },
+        |root| {
+            let mut client = Client::connect(root, IDENTITY, 2, TIMEOUT)?;
+            assert!(client.create(RELATION, OperationMode::Normal).is_err());
+            assert_eq!(
+                client
+                    .create(RELATION, OperationMode::Normal)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::NotConnected
+            );
+            Ok(())
+        },
+    )?;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[test]
+fn completion_deadlines_are_bounded_and_do_not_cancel_accepted_work() -> io::Result<()> {
+    with_peer(
+        |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let frame = decode_message(request.payload())?;
+            assert_eq!(frame.header.operation, Operation::Create);
+            thread::sleep(Duration::from_millis(250));
+            assert!(
+                !request.is_connected(),
+                "client deadline must release its pending loan"
+            );
+            Ok(())
+        },
+        |root| {
+            let mut client = Client::connect(root, IDENTITY, 3, Duration::from_millis(150))?;
+            let start = Instant::now();
+            assert_eq!(
+                client
+                    .create(RELATION, OperationMode::Normal)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::TimedOut
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn client_and_pending_request_limits_release_without_lossy_overwrite() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let server = shm::Server::create(directory.ipc(), 1)?;
+    let client = shm::Client::open(directory.ipc())?;
+    assert_eq!(
+        shm::Client::open(directory.ipc())
+            .err()
+            .expect("client limit")
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    assert!(client.send_raw(&vec![0; MAX_MESSAGE_BYTES + 1]).is_err());
+    let mut header = Header::request(Operation::Ping, IDENTITY, 4);
+    header.request_id = 1;
+    let mut encoded = [0; pg_spd_protocol::MAX_HEADER_BYTES];
+    let bytes = header.encode(&mut encoded)?;
+    let pending = client.send_raw(bytes)?;
+    assert!(
+        client.send_raw(bytes).is_err(),
+        "only one pending request may be held"
+    );
+    let request = receive(&server)?;
+    assert_eq!(decode_message(request.payload())?.header, header);
+    server.respond(
+        &request,
+        &Frame {
+            header: header.response(Status::Ok, 0, 0),
+            payload: vec![],
+        },
+    )?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(response) = pending.receive().map_err(io::Error::other)? {
+            assert_eq!(decode_message(response.payload())?.header.request_id, 1);
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(request);
+    drop(pending);
+    drop(client);
+    shm::Client::open(directory.ipc())?;
+    Ok(())
+}

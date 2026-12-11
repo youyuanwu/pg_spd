@@ -1,0 +1,22 @@
+[package]
+name = "pg_spd_io"
+description = "Standalone file-backed page-store service."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+pg_spd_protocol = { path = "../protocol" }
+pg_spd_storage = { path = "../storage" }
+signal-hook = "0.3"
+tokio.workspace = true
+
+[dev-dependencies]
+futures-executor = "0.3"
+iceoryx2.workspace = true
+iceoryx2-cal = "=0.10.1"
+libc = "0.2"
+tempfile.workspace = true
