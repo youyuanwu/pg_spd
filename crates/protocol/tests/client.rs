@@ -318,6 +318,33 @@ fn host_wait_errors_and_unwinding_release_loans_without_replay() -> io::Result<(
 }
 
 #[test]
+fn replacement_owner_in_the_same_process_never_receives_an_old_clients_mutation() -> io::Result<()>
+{
+    let directory = TestDirectory::new()?;
+    let server = shm::Server::create(directory.ipc(), 1)?;
+    let client = shm::Client::open(directory.ipc())?;
+    drop(server);
+    let replacement = shm::Server::create(directory.ipc(), 1)?;
+    let mut header = Header::request(Operation::Create, IDENTITY, 9);
+    header.request_id = 1;
+    header.relation = Some(RELATION);
+    let mut bytes = [0; pg_spd_protocol::MAX_HEADER_BYTES];
+    let encoded = header.encode(&mut bytes)?;
+    assert_eq!(
+        client
+            .send_raw(encoded)
+            .expect_err("old owner must be rejected")
+            .kind(),
+        ErrorKind::NotConnected
+    );
+    assert!(
+        replacement.receive()?.is_none(),
+        "old mutation reached the replacement"
+    );
+    Ok(())
+}
+
+#[test]
 fn client_and_pending_request_limits_release_without_lossy_overwrite() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let server = shm::Server::create(directory.ipc(), 1)?;

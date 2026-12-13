@@ -10,10 +10,11 @@ authors.workspace = true
 
 [features]
 default = ["shm"]
-shm = ["dep:iceoryx2", "dep:libc"]
+shm = ["dep:iceoryx2", "dep:iceoryx2-cal", "dep:libc"]
 
 [dependencies]
 iceoryx2 = { workspace = true, optional = true }
+iceoryx2-cal = { version = "=0.10.1", optional = true }
 libc = { version = "0.2", optional = true }
 vercode = "=0.7.0"
 

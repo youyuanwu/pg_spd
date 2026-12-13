@@ -267,7 +267,13 @@ fn shared_memory_lifecycle_and_durable_contents_survive_service_restarts() -> io
     writer.read_pages(OTHER, 0, &mut actual)?;
     assert_eq!(actual, payload);
     writer.write_pages(MAIN, 0, &[29; PAGE])?;
+    let mut killed_owner_client = service.client(6)?;
     service.stop(true)?;
+    assert_eq!(
+        killed_owner_client.ping().unwrap_err().kind(),
+        ErrorKind::NotConnected,
+        "a killed owner must be rejected before attempting another request"
+    );
     service.start()?;
     assert!(
         writer

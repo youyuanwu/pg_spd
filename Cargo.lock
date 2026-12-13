@@ -1152,6 +1152,7 @@ name = "pg_spd_protocol"
 version = "0.0.1"
 dependencies = [
  "iceoryx2",
+ "iceoryx2-cal",
  "libc",
  "tempfile",
  "vercode",

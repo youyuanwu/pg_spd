@@ -48,6 +48,14 @@ ownership attempt. Concurrent-cleaner contention is reported as deferred,
 not a storage failure; genuine permission/internal failures are still surfaced.
 Cleanup never force-removes live nodes or resets an incompatible service.
 
+Clients construct a monitor for the original owner's node token using the pinned
+iceoryx2 CAL monitoring API. Each send/wait check reads that live token directly
+instead of enumerating nodes and deserializing their configuration files.
+The exact server-incarnation check remains separate and mandatory; another
+server in the same process is not the original owner. No liveness result is
+cached across requests. Recheck the node-monitor naming/configuration when
+upgrading the pinned iceoryx2 version.
+
 For performance experiments, put this transient IPC directory on a RAM-backed
 filesystem, separate from the persistent store. On Linux, `mktemp -d
 /dev/shm/pg-spd-ipc.XXXXXX` creates a fresh private namespace parent suitable for

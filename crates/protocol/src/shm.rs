@@ -28,6 +28,10 @@ use iceoryx2::{
     },
     service::{port_factory::request_response::PortFactory, service_name::ServiceName},
 };
+use iceoryx2_cal::{
+    monitoring::{Monitoring, MonitoringBuilder, MonitoringMonitor, State as MonitorState},
+    named_concept::{NamedConceptBuilder, NamedConceptConfiguration, NamedConceptMgmt},
+};
 
 use crate::{Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message, encode_message};
 
@@ -43,8 +47,24 @@ pub struct RequestTarget {
 type Factory = PortFactory<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type ClientPort = IoxClient<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type ServerPort = IoxServer<ipc::Service, [u8], RequestTarget, [u8], ()>;
+type OwnerMonitoring = <ipc::Service as iceoryx2::service::Service>::Monitoring;
+type OwnerMonitor = <OwnerMonitoring as Monitoring>::Monitor;
 pub type Request = ActiveRequest<ipc::Service, [u8], RequestTarget, [u8], ()>;
 pub type Pending = PendingResponse<ipc::Service, [u8], RequestTarget, [u8], ()>;
+
+fn owner_monitor(config: &Config, node: UniqueNodeId) -> io::Result<OwnerMonitor> {
+    // Match the pinned iceoryx2 node-monitor layout, without loading node details.
+    let monitoring = <OwnerMonitoring as NamedConceptMgmt>::Configuration::default()
+        .prefix(&config.global.prefix)
+        .suffix(&config.global.node.monitor_suffix)
+        .path_hint(&config.global.node_dir());
+    let name = FileName::new(node.value().to_string().as_bytes())
+        .map_err(|error| ipc_error("IPC owner monitor name", error))?;
+    <OwnerMonitoring as Monitoring>::Builder::new(&name)
+        .config(&monitoring)
+        .monitor()
+        .map_err(|error| ipc_error("open IPC owner monitor", error))
+}
 
 struct Endpoint {
     node: Node<ipc::Service>,
@@ -325,9 +345,9 @@ pub struct Client {
     port: ClientPort,
     factory: Factory,
     wake: Wake,
-    endpoint: Endpoint,
+    _endpoint: Endpoint,
     server_id: UniqueServerId,
-    server_node: UniqueNodeId,
+    server_monitor: OwnerMonitor,
 }
 
 impl Client {
@@ -370,6 +390,7 @@ impl Client {
                 "IPC service has no storage owner",
             )
         })?;
+        let server_monitor = owner_monitor(endpoint.node.config(), server_node)?;
         let port = factory
             .client_builder()
             .initial_max_slice_len(MAX_MESSAGE_BYTES)
@@ -391,18 +412,19 @@ impl Client {
             port,
             factory,
             wake,
-            endpoint,
+            _endpoint: endpoint,
             server_id,
-            server_node,
+            server_monitor,
         })
     }
 
     fn check_server(&self) -> io::Result<()> {
-        if !matches!(
-            Node::<ipc::Service>::state_of(self.endpoint.node.config(), self.server_node)
-                .map_err(|error| ipc_error("inspect IPC server node", error))?,
-            Some(NodeState::Alive(_))
-        ) {
+        if self
+            .server_monitor
+            .state()
+            .map_err(|error| ipc_error("inspect IPC owner monitor", error))?
+            != MonitorState::Alive
+        {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
                 "original IPC storage owner stopped",
