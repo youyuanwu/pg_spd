@@ -36,7 +36,8 @@ use iceoryx2_cal::{
 
 use crate::{Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message, encode_message};
 
-pub const MAX_CLIENTS: usize = 8;
+pub const DEFAULT_MAX_CLIENTS: usize = 8;
+pub const MAX_CLIENTS: usize = 128;
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
@@ -47,6 +48,26 @@ pub struct ConnectionTimings {
     pub client_port_creation: Duration,
     pub notification_setup: Duration,
     pub admission_cleanup: Duration,
+    pub notifications: NotificationTimings,
+}
+
+#[derive(Default)]
+pub struct NotificationTimings {
+    pub service_open: Duration,
+    pub listener_creation: Duration,
+    pub notifier_creation: Duration,
+}
+
+#[derive(Default)]
+pub struct ExchangeTimings {
+    pub wait_preparation: Duration,
+    pub encoding: Duration,
+    pub owner_check: Duration,
+    pub request_loan: Duration,
+    pub request_send: Duration,
+    pub notification: Duration,
+    pub response_poll: Duration,
+    pub response_wait: Duration,
 }
 
 pub(crate) fn timed<T>(
@@ -171,36 +192,60 @@ impl Endpoint {
     }
 
     fn wake(&self, create: bool, max_clients: usize, listener_name: &str) -> io::Result<Wake> {
-        let name = service_name("pg_spd/events")?;
-        let builder = self
-            .node
-            .service_builder(&name)
-            .event()
-            .max_nodes(max_clients + 2)
-            .max_notifiers(max_clients + 1)
-            .max_listeners(max_clients + 1);
-        let service = if create {
-            builder
-                .open_or_create()
-                .map_err(|error| ipc_error("create IPC events", error))?
-        } else {
-            builder
-                .open()
-                .map_err(|error| ipc_error("open IPC events", error))?
-        };
+        self.wake_using(create, max_clients, listener_name, None)
+    }
+
+    fn wake_using(
+        &self,
+        create: bool,
+        max_clients: usize,
+        listener_name: &str,
+        mut timings: Option<&mut NotificationTimings>,
+    ) -> io::Result<Wake> {
+        let service = timed(
+            timings.as_deref_mut().map(|value| &mut value.service_open),
+            || {
+                let name = service_name("pg_spd/events")?;
+                let builder = self
+                    .node
+                    .service_builder(&name)
+                    .event()
+                    .max_nodes(max_clients + 2)
+                    .max_notifiers(max_clients + 1)
+                    .max_listeners(max_clients + 1);
+                if create {
+                    builder
+                        .open_or_create()
+                        .map_err(|error| ipc_error("create IPC events", error))
+                } else {
+                    builder
+                        .open()
+                        .map_err(|error| ipc_error("open IPC events", error))
+                }
+            },
+        )?;
         Ok(Wake {
-            listener: service
-                .listener_builder()
-                .name(
-                    &PortName::new(listener_name)
-                        .map_err(|error| ipc_error("IPC listener name", error))?,
-                )
-                .create()
-                .map_err(|error| ipc_error("create IPC listener", error))?,
-            notifier: service
-                .notifier_builder()
-                .create()
-                .map_err(|error| ipc_error("create IPC notifier", error))?,
+            listener: timed(
+                timings
+                    .as_deref_mut()
+                    .map(|value| &mut value.listener_creation),
+                || {
+                    service
+                        .listener_builder()
+                        .name(
+                            &PortName::new(listener_name)
+                                .map_err(|error| ipc_error("IPC listener name", error))?,
+                        )
+                        .create()
+                        .map_err(|error| ipc_error("create IPC listener", error))
+                },
+            )?,
+            notifier: timed(timings.map(|value| &mut value.notifier_creation), || {
+                service
+                    .notifier_builder()
+                    .create()
+                    .map_err(|error| ipc_error("create IPC notifier", error))
+            })?,
         })
     }
 }
@@ -325,6 +370,12 @@ impl Server {
             .max_borrowed_responses_per_pending_response(1)
             .open_or_create()
             .map_err(|error| ipc_error("create IPC request service", error))?;
+        if service.static_config().max_clients() != max_clients {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "existing IPC client capacity differs; stop all users and select a fresh IPC directory",
+            ));
+        }
         let port = service
             .server_builder()
             .initial_max_slice_len(MAX_MESSAGE_BYTES)
@@ -542,8 +593,20 @@ impl Client {
                     })
             },
         )?;
-        let wake = timed(timings.map(|value| &mut value.notification_setup), || {
-            endpoint.wake(false, 1, &format!("client-{:032x}", port.id().value()))
+        let (setup, notifications) = match timings {
+            Some(value) => (
+                Some(&mut value.notification_setup),
+                Some(&mut value.notifications),
+            ),
+            None => (None, None),
+        };
+        let wake = timed(setup, || {
+            endpoint.wake_using(
+                false,
+                1,
+                &format!("client-{:032x}", port.id().value()),
+                notifications,
+            )
         })?;
         Ok(Self {
             port,
@@ -619,11 +682,30 @@ impl Client {
         deadline: Instant,
         wait: &mut impl Wait,
     ) -> io::Result<Frame> {
+        self.exchange_using(header, payload, deadline, wait, None)
+    }
+
+    pub(crate) fn exchange_using(
+        &self,
+        header: Header,
+        payload: &[u8],
+        deadline: Instant,
+        wait: &mut impl Wait,
+        mut timings: Option<&mut ExchangeTimings>,
+    ) -> io::Result<Frame> {
         wait.check_interrupts()?;
         remaining(deadline)?;
-        wait.prepare(Notifications(&self.wake))?;
+        timed(
+            timings
+                .as_deref_mut()
+                .map(|value| &mut value.wait_preparation),
+            || wait.prepare(Notifications(&self.wake)),
+        )?;
         let mut encoded = [0; MAX_HEADER_BYTES];
-        let encoded = header.encode(&mut encoded)?;
+        let encoded = timed(
+            timings.as_deref_mut().map(|value| &mut value.encoding),
+            || header.encode(&mut encoded),
+        )?;
         if payload.len() != header.payload_len as usize
             || encoded.len() + payload.len() > MAX_MESSAGE_BYTES
         {
@@ -632,37 +714,67 @@ impl Client {
                 "invalid IPC payload length",
             ));
         }
-        self.check_server()?;
-        let mut request = self
-            .port
-            .loan_slice(encoded.len() + payload.len())
-            .map_err(|error| ipc_error("loan IPC request", error))?;
-        encode_message(header, payload, request.payload_mut())?;
+        timed(
+            timings.as_deref_mut().map(|value| &mut value.owner_check),
+            || self.check_server(),
+        )?;
+        let mut request = timed(
+            timings.as_deref_mut().map(|value| &mut value.request_loan),
+            || {
+                self.port
+                    .loan_slice(encoded.len() + payload.len())
+                    .map_err(|error| ipc_error("loan IPC request", error))
+            },
+        )?;
+        timed(
+            timings.as_deref_mut().map(|value| &mut value.encoding),
+            || encode_message(header, payload, request.payload_mut()),
+        )?;
         request.user_header_mut().server = self.server_id.value();
         wait.check_interrupts()?;
         remaining(deadline)?;
-        let pending = request
-            .send()
-            .map_err(|error| ipc_error("send IPC request", error))?;
+        let pending = timed(
+            timings.as_deref_mut().map(|value| &mut value.request_send),
+            || {
+                request
+                    .send()
+                    .map_err(|error| ipc_error("send IPC request", error))
+            },
+        )?;
         if pending.number_of_server_connections() != 1 {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
                 "request has no storage owner",
             ));
         }
-        self.wake.notify("storage-owner")?;
+        timed(
+            timings.as_deref_mut().map(|value| &mut value.notification),
+            || self.wake.notify("storage-owner"),
+        )?;
         loop {
             wait.check_interrupts()?;
             remaining(deadline)?;
             // External reactors observe readiness but do not consume event data.
-            self.wake.drain()?;
-            if let Some(response) = self.receive_response(&pending)? {
+            let response = timed(
+                timings.as_deref_mut().map(|value| &mut value.response_poll),
+                || {
+                    self.wake.drain()?;
+                    self.receive_response(&pending)
+                },
+            )?;
+            if let Some(response) = response {
                 return Ok(response);
             }
-            let server_state = self.check_server();
+            let server_state = timed(
+                timings.as_deref_mut().map(|value| &mut value.owner_check),
+                || self.check_server(),
+            );
             if server_state.is_err() || !pending.is_connected() {
                 // A final response can arrive between checking the queue and disconnection.
-                if let Some(response) = self.receive_response(&pending)? {
+                if let Some(response) = timed(
+                    timings.as_deref_mut().map(|value| &mut value.response_poll),
+                    || self.receive_response(&pending),
+                )? {
                     return Ok(response);
                 }
                 return server_state.and(Err(io::Error::new(
@@ -670,9 +782,14 @@ impl Client {
                     "storage owner dropped the request; outcome may be uncertain",
                 )));
             }
-            wait.wait(
-                Notifications(&self.wake),
-                remaining(deadline)?.min(WAKE_INTERVAL),
+            timed(
+                timings.as_deref_mut().map(|value| &mut value.response_wait),
+                || {
+                    wait.wait(
+                        Notifications(&self.wake),
+                        remaining(deadline)?.min(WAKE_INTERVAL),
+                    )
+                },
             )?;
         }
     }

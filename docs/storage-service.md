@@ -30,13 +30,27 @@ install -d -m 700 "$PWD/.pgrx/io-demo/store" "$PWD/.pgrx/io-demo/ipc"
 cargo run --package pg_spd_io --locked -- \
     init "$PWD/.pgrx/io-demo/store" 12345
 cargo run --package pg_spd_io --locked -- \
-    serve "$PWD/.pgrx/io-demo/store" "$PWD/.pgrx/io-demo/ipc" 12345
+    serve "$PWD/.pgrx/io-demo/store" "$PWD/.pgrx/io-demo/ipc" 12345 --max-clients 16
 ```
 
 `12345` is a disposable example cluster system identifier. Initialization and
 opening remain distinct: `serve` never initializes missing/corrupt metadata,
 and repeated `init` fails instead of overwriting storage. The CLI uses 8192-byte
 pages; library users can construct another supported page size.
+
+`serve --max-clients N` configures 1-128 client ports (default 8). This bounds
+registered connections, not just concurrent requests. Size it for every
+PostgreSQL process that may use external storage, including idle ordinary
+backends, startup, checkpointer/background writer, workers, and diagnostics.
+Reserve headroom and constrain PostgreSQL connections/workers accordingly;
+the service does not evict idle clients or grow capacity automatically.
+For example, 16 slots can cover 12 ordinary connections plus four reserved
+storage/diagnostic users, if that covers the configured worker population.
+Exhausted admission is an explicit error and fences PostgreSQL external I/O;
+it is not a signal to reconnect or replay. A different capacity cannot be
+adopted while an existing request service remains registered. Stop all users
+and use a fresh private IPC namespace when changing such a service's capacity;
+keep the persistent store and its recovery identity unchanged.
 
 The IPC directory must already exist, be absolute, and be owned by the service
 user with no group/other permission bits. Its canonical path and directory
@@ -181,14 +195,22 @@ Writeback, immediate-sync, and
 register-sync perform real service-wide barriers. Writes ignore `skipFsync`
 only by providing stronger durability, never by omitting persistence.
 
-Clients are created only after fork. Each backend retains at most one client
-during an active transaction; startup retains one during WAL replay.
-The bare local IPC node is reused until backend exit, but client ports, service
-registrations, notifications, and PostgreSQL wait sets are still released at
-transaction end. An idle node holds no client/event/service-node admission slot;
-its metadata/monitor resources are bounded by the number of PostgreSQL processes
-that have used external storage, rather than by the eight active-client slots.
-Namespace permissions and directory identity are revalidated on each connection.
+Clients are created lazily, only after fork and on first external-storage I/O.
+Each PostgreSQL process retains at most one successful client until process
+exit, including ordinary backends, startup/recovery and background storage
+users. Commit, abort, and prepare do not release a healthy client. Autocommit
+queries therefore reuse the connection, Hello result, notification ports and
+PostgreSQL wait set rather than rebuilding them per query. Unrelated SQL errors
+do not discard a healthy connection. Failed exchanges/unwinding drop the active
+client and fence storage; a process that observes the shared fence releases its
+cached client before reporting the error. There is no failed-client reuse.
+Idle connected backends retain client/event/service-node admission slots and
+static buffers, so capacity must cover connected storage users rather than
+only active transactions. Exit releases the client and its local node; there
+is no separately retained bare node in PostgreSQL. Standalone diagnostic
+clients remain short-lived and can still reuse a bare node explicitly.
+Namespace permissions and directory identity are checked on connection creation;
+the original owner-token and exact server-ID checks still run on every request.
 On resource-admission pressure, one scoped nonwaiting dead-node cleanup and
 admission retry are allowed before any request is sent. Requests themselves are
 never replayed. Implicit iceoryx2 service-open cleanup is disabled: otherwise
@@ -199,16 +221,14 @@ The first noncritical exchange prepares its notification wait set before
 submission. PostgreSQL's pre-truncation size lookup therefore prepares the
 client/wait resources that the critical truncate callback reuses. An unprepared
 critical callback fails explicitly rather than allocating PostgreSQL resources.
-Transaction completion/abort and session exit release the cache. Closing one
-relation does not discard resources needed by other forks with cached redo sizes.
-Post-transaction cleanup and other nontransactional background calls
-use short-lived clients instead of retaining a new idle connection.
+Closing one relation does not discard resources needed by other forks with
+cached redo sizes. Post-transaction cleanup and nontransactional background
+storage calls also reuse the process-owned client.
 The first client binds shared PostgreSQL state to the service incarnation;
 later connections/processes must match it, and failed clients are never cached.
-The eight-client bound includes retained transaction/recovery clients,
-concurrent background calls, and diagnostics. Long-running transactions consume
-client slots even while not issuing I/O; this remains a bounded experimental path,
-not a performance claim.
+The configured client bound includes idle backend/recovery clients, background
+storage users, and diagnostics. Service replacement still requires controlled
+PostgreSQL restart; persistent connections cannot adopt a new incarnation.
 Rust callbacks use the generated PostgreSQL bindings and typed client methods
 directly; the former private C/Rust request dispatcher has been removed.
 
@@ -282,7 +302,7 @@ The CLI's experiment defaults are:
 | Relation-fork identities | 128, including tombstones |
 | Metadata journal | 4096 records, preallocated plus header and allocation rounding |
 | Shared-memory storage servers | 1 |
-| Client ports | 8 |
+| Client ports | 8 by default; `serve --max-clients N`, 1-128 |
 | Accepted requests, including queued/executing/completing | At most the configured client limit |
 | File-I/O blocking workers / concurrently submitted page jobs | 2 / 2 |
 | Housekeeping jobs / total Tokio blocking-thread cap | 1 / 3 |
@@ -301,6 +321,9 @@ The single storage owner preallocates at most `max_clients + 1` response chunks,
 covering one retained completion per normal client and its current response.
 At the default client limit, these payload pools account for about 8.3 MiB,
 excluding iceoryx2 headers/alignment, event/control storage, and local buffers.
+At capacity `N` with all clients connected, the payload-pool budget is
+approximately `(4N + 1) * 262400` bytes; at 128 it is about 128.4 MiB.
+This IPC memory is separate from the 64 MiB physical page-store budget.
 Exhausted response pools are reported; raw callers must not retain old response
 loans while issuing new requests beyond this client contract.
 

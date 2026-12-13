@@ -30,7 +30,7 @@ pub struct ServerOptions {
 impl Default for ServerOptions {
     fn default() -> Self {
         Self {
-            max_clients: shm::MAX_CLIENTS,
+            max_clients: shm::DEFAULT_MAX_CLIENTS,
         }
     }
 }

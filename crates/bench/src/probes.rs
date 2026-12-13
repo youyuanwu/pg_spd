@@ -25,6 +25,7 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
         "timing": "client wall-clock; includes encoding, checks, scheduling, and response copies",
         "phases": {},
         "connection_stages": {},
+        "connection_details": {},
         "connection_stage_policy": "separate instrumented reused-node connections; stages include admission retries; Hello includes first-use IPC and EventWait preparation, not PostgreSQL PgWait",
     });
     write_json(&path, &report)?;
@@ -101,6 +102,7 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
         write_json(&path, &report)?;
 
         let mut stages: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        let mut details: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
         for sample in 0..samples {
             check(stop, deadline)?;
             let started = Instant::now();
@@ -136,10 +138,40 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
                     .or_default()
                     .push(elapsed.as_secs_f64() * 1000.0);
             }
+            for (name, elapsed) in [
+                (
+                    "event_service_open",
+                    timings.transport.notifications.service_open,
+                ),
+                (
+                    "listener_creation",
+                    timings.transport.notifications.listener_creation,
+                ),
+                (
+                    "notifier_creation",
+                    timings.transport.notifications.notifier_creation,
+                ),
+                ("hello_wait_preparation", timings.exchange.wait_preparation),
+                ("hello_encoding", timings.exchange.encoding),
+                ("hello_owner_check", timings.exchange.owner_check),
+                ("hello_request_loan", timings.exchange.request_loan),
+                ("hello_request_send", timings.exchange.request_send),
+                ("hello_notification", timings.exchange.notification),
+                ("hello_response_poll", timings.exchange.response_poll),
+                ("hello_response_wait", timings.exchange.response_wait),
+            ] {
+                details
+                    .entry(name)
+                    .or_default()
+                    .push(elapsed.as_secs_f64() * 1000.0);
+            }
             drop(client);
         }
         for (name, samples) in stages {
             report["connection_stages"][name] = distribution(samples)?;
+        }
+        for (name, samples) in details {
+            report["connection_details"][name] = distribution(samples)?;
         }
         write_json(&path, &report)?;
         drop(node);

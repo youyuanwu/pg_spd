@@ -547,7 +547,6 @@ pub(super) fn install() {
     }
     let manager = if SERVICE.get() {
         service::check_config(PgLogLevel::ERROR);
-        service::install();
         admission::install();
         service::manager()
     } else {

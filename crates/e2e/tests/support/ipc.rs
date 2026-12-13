@@ -9,8 +9,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use iceoryx2::{
+    node::NodeBuilder,
+    prelude::{CallbackProgression, PortFactory as _, SignalHandlingMode, ipc},
+};
 use pg_spd_io::{Server, ServerOptions, file_options, file_runtime, store_config};
-use pg_spd_protocol::{Fork, RelationId, StoreIdentity, client::Client as StorageClient};
+use pg_spd_protocol::{Fork, RelationId, StoreIdentity, client::Client as StorageClient, shm};
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use postgres::{Client, error::SqlState};
 
@@ -22,6 +26,7 @@ mod support;
 const CHILD_ROOT: &str = "PG_SPD_WAIT_TEST_SERVICE";
 const CHILD_CLUSTER: &str = "PG_SPD_WAIT_TEST_CLUSTER";
 const CHILD_REOPEN: &str = "PG_SPD_WAIT_TEST_REOPEN";
+const CHILD_CLIENTS: &str = "PG_SPD_WAIT_TEST_CLIENTS";
 
 #[test]
 fn service_child() -> Result<()> {
@@ -30,6 +35,7 @@ fn service_child() -> Result<()> {
     };
     let root = Path::new(&root);
     let identity: u64 = std::env::var(CHILD_CLUSTER)?.parse()?;
+    let max_clients: usize = std::env::var(CHILD_CLIENTS)?.parse()?;
     file_runtime()?.block_on(async {
         let backend = FileBackend::open(root.join("store"), file_options())?;
         let store = if std::env::var_os(CHILD_REOPEN).is_some() {
@@ -37,7 +43,7 @@ fn service_child() -> Result<()> {
         } else {
             PageStore::initialize(backend, store_config(identity)).await?
         };
-        Server::bind(store, root.join("ipc"), ServerOptions::default())?
+        Server::bind(store, root.join("ipc"), ServerOptions { max_clients })?
             .run_async(Arc::new(AtomicBool::new(false)))
             .await
     })?;
@@ -48,10 +54,15 @@ struct Service {
     child: Option<Child>,
     directory: support::TestDirectory,
     cluster_id: u64,
+    max_clients: usize,
 }
 
 impl Service {
     fn new(cluster_id: u64) -> Result<Self> {
+        Self::with_capacity(cluster_id, shm::DEFAULT_MAX_CLIENTS)
+    }
+
+    fn with_capacity(cluster_id: u64, max_clients: usize) -> Result<Self> {
         let directory = support::TestDirectory::new()?;
         support::private_dir(directory.path(), "store")?;
         let log = File::create(directory.path().join("service.log"))?;
@@ -59,6 +70,7 @@ impl Service {
             child: None,
             directory,
             cluster_id,
+            max_clients,
         };
         service.start(log, false)?;
         Ok(service)
@@ -71,6 +83,7 @@ impl Service {
             .args(["--exact", "ipc_wait::service_child", "--nocapture"])
             .env(CHILD_ROOT, self.directory.path())
             .env(CHILD_CLUSTER, self.cluster_id.to_string())
+            .env(CHILD_CLIENTS, self.max_clients.to_string())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         if reopen {
@@ -489,6 +502,10 @@ impl Drop for StopPgOnDrop<'_> {
 }
 
 fn service_cluster() -> Result<(Cluster, Service, u64)> {
+    service_cluster_with_capacity(shm::DEFAULT_MAX_CLIENTS)
+}
+
+fn service_cluster_with_capacity(max_clients: usize) -> Result<(Cluster, Service, u64)> {
     let cluster = Cluster::new()?;
     cluster.start("sync", true)?;
     let mut client = cluster.connect()?;
@@ -500,7 +517,7 @@ fn service_cluster() -> Result<(Cluster, Service, u64)> {
         )?
         .get(0);
     let cluster_id = cluster_id.parse()?;
-    let service = Service::new(cluster_id)?;
+    let service = Service::with_capacity(cluster_id, max_clients)?;
     enable_service(&cluster, &mut client, &service)?;
     drop(client);
     cluster.restart("sync", true)?;
@@ -517,6 +534,133 @@ fn storage_client(service: &Service, cluster_id: u64) -> Result<StorageClient> {
         u64::MAX,
         Duration::from_secs(3),
     )?)
+}
+
+fn registered_client_ids(service: &Service, backend_pid: i32) -> Result<Vec<u128>> {
+    let node = NodeBuilder::new()
+        .config(&shm::endpoint_config(service.directory.ipc())?)
+        .signal_handling_mode(SignalHandlingMode::Disabled)
+        .create::<ipc::Service>()
+        .map_err(io::Error::other)?;
+    let name = "pg_spd/requests".try_into().map_err(io::Error::other)?;
+    let factory = node
+        .service_builder(&name)
+        .request_response::<[u8], [u8]>()
+        .request_user_header::<shm::RequestTarget>()
+        .enable_safe_overflow_for_requests(false)
+        .enable_safe_overflow_for_responses(false)
+        .enable_fire_and_forget_requests(false)
+        .max_servers(1)
+        .max_clients(1)
+        .max_active_requests_per_client(1)
+        .max_loaned_requests(1)
+        .max_response_buffer_size(1)
+        .max_borrowed_responses_per_pending_response(1)
+        .open()
+        .map_err(io::Error::other)?;
+    let mut clients = Vec::new();
+    factory.dynamic_config().list_clients(|details| {
+        clients.push((
+            details.client_id.value(),
+            details.node_id.pid::<ipc::Service>(),
+        ));
+        CallbackProgression::Continue
+    });
+    let mut ids = Vec::new();
+    for (id, pid) in clients {
+        if pid.map_err(io::Error::other)?.value() == backend_pid {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[test]
+fn persistent_backend_clients_survive_transactions_and_release_on_exit() -> Result<()> {
+    let (cluster, mut service, cluster_id) = service_cluster_with_capacity(16)?;
+    let stop = StopPgOnDrop(&cluster);
+    let mut setup = cluster.connect()?;
+    setup.batch_execute("ALTER SYSTEM SET max_prepared_transactions = 4")?;
+    drop(setup);
+    cluster.restart("sync", true)?;
+    let mut idle = Vec::new();
+    for index in 0..9 {
+        let mut client = cluster.connect()?;
+        let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+        ensure!(
+            registered_client_ids(&service, pid)?.is_empty(),
+            "ordinary SQL opened an external-storage client"
+        );
+        client.batch_execute(&format!(
+            "CREATE TABLE persistent_{index}(id integer) TABLESPACE spd_target"
+        ))?;
+        let ids = registered_client_ids(&service, pid)?;
+        ensure!(ids.len() == 1, "autocommit dropped its storage client");
+        client.batch_execute(&format!(
+            "BEGIN; CREATE TABLE aborted_persistent_{index}(id integer) TABLESPACE spd_target; ROLLBACK"
+        ))?;
+        ensure!(
+            registered_client_ids(&service, pid)? == ids,
+            "rollback replaced the storage client"
+        );
+        ensure!(
+            client.batch_execute("SELECT 1/0").is_err(),
+            "expected SQL error"
+        );
+        client.batch_execute(&format!(
+            "CREATE TABLE subsequent_{index}(id integer) TABLESPACE spd_target"
+        ))?;
+        ensure!(
+            registered_client_ids(&service, pid)? == ids,
+            "a later transaction replaced the healthy storage client"
+        );
+        if index == 0 {
+            client.batch_execute("BEGIN")?;
+            client.batch_execute(
+                "CREATE TABLE prepared_persistent(id integer) TABLESPACE spd_target",
+            )?;
+            client.batch_execute("PREPARE TRANSACTION 'persistent-client'")?;
+            ensure!(
+                registered_client_ids(&service, pid)? == ids,
+                "PREPARE replaced the storage client"
+            );
+            client.batch_execute("COMMIT PREPARED 'persistent-client'")?;
+            ensure!(
+                registered_client_ids(&service, pid)? == ids,
+                "COMMIT PREPARED replaced the storage client"
+            );
+        }
+        idle.push((pid, ids[0], client));
+    }
+    storage_client(&service, cluster_id)?.ping()?;
+    let (pid, id, client) = idle.remove(0);
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while registered_client_ids(&service, pid)?.contains(&id) {
+        ensure!(
+            Instant::now() < deadline,
+            "backend exit retained its client slot"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut replacement = cluster.connect()?;
+    replacement
+        .batch_execute("CREATE TABLE replacement_persistent(id integer) TABLESPACE spd_target")?;
+    let pid = replacement
+        .query_one("SELECT pg_backend_pid()", &[])?
+        .get(0);
+    ensure!(
+        registered_client_ids(&service, pid)?.len() == 1,
+        "replacement backend could not acquire a client"
+    );
+    replacement.batch_execute("CHECKPOINT")?;
+    drop(replacement);
+    drop(idle);
+    cluster.stop("fast")?;
+    drop(stop);
+    service.kill()?;
+    cluster.finish()
 }
 
 #[test]
@@ -1002,7 +1146,7 @@ fn service_backed_relations_preserve_lifecycle_and_wal_recovery() -> Result<()> 
             .as_db_error()
             .context("SQL error")?
             .message()
-            .contains("incarnation changed"),
+            .contains("original IPC storage owner stopped"),
         "{error}"
     );
     let mut other = cluster.connect()?;

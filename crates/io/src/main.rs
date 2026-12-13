@@ -7,6 +7,7 @@ use std::{
 };
 
 use pg_spd_io::{Server, ServerOptions, file_options, file_runtime, store_config};
+use pg_spd_protocol::shm;
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
@@ -25,7 +26,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID | pg_spd_io serve STORE IPC_DIR CLUSTER_ID (8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--max-clients N] (1..128 clients, default 8; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -39,6 +40,17 @@ async fn run() -> io::Result<()> {
         .next()
         .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
         .ok_or_else(usage)?;
+    let mut options = ServerOptions::default();
+    if let Some(flag) = args.next() {
+        if command != "serve" || flag != "--max-clients" {
+            return Err(usage());
+        }
+        options.max_clients = args
+            .next()
+            .and_then(|value| value.to_str().and_then(|value| value.parse::<usize>().ok()))
+            .filter(|value| (1..=shm::MAX_CLIENTS).contains(value))
+            .ok_or_else(usage)?;
+    }
     if args.next().is_some() || (command != "init" && command != "serve") {
         return Err(usage());
     }
@@ -55,10 +67,11 @@ async fn run() -> io::Result<()> {
             let stop = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(SIGINT, stop.clone())?;
             signal_hook::flag::register(SIGTERM, stop.clone())?;
-            let server = Server::bind(store, &ipc_directory, ServerOptions::default())?;
+            let server = Server::bind(store, &ipc_directory, options)?;
             println!(
-                "pg_spd_io: shared-memory service ready {}",
-                ipc_directory.display()
+                "pg_spd_io: shared-memory service ready {} (max_clients={})",
+                ipc_directory.display(),
+                options.max_clients,
             );
             server.run_async(stop).await
         }

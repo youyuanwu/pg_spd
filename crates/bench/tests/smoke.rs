@@ -229,6 +229,51 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
             .sum();
         ensure!(measured <= total, "connection-stage timers overlap");
     }
+    for (parent, details) in [
+        (
+            "notification_setup",
+            &[
+                "event_service_open",
+                "listener_creation",
+                "notifier_creation",
+            ][..],
+        ),
+        (
+            "hello",
+            &[
+                "hello_wait_preparation",
+                "hello_encoding",
+                "hello_owner_check",
+                "hello_request_loan",
+                "hello_request_send",
+                "hello_notification",
+                "hello_response_poll",
+                "hello_response_wait",
+            ][..],
+        ),
+    ] {
+        let mut sums = [0.0; 2];
+        for detail in details {
+            let samples = attribution["connection_details"][detail]["samples_ms"]
+                .as_array()
+                .context("missing connection-detail samples")?;
+            ensure!(samples.len() == 2, "wrong sample count for {detail}");
+            for (sum, sample) in sums.iter_mut().zip(samples) {
+                let value = sample.as_f64().context("non-numeric detail timing")?;
+                ensure!(
+                    value.is_finite() && value >= 0.0,
+                    "invalid timing for {detail}"
+                );
+                *sum += value;
+            }
+        }
+        for (sample, sum) in sums.into_iter().enumerate() {
+            let total = attribution["connection_stages"][parent]["samples_ms"][sample]
+                .as_f64()
+                .context("parent timing")?;
+            ensure!(sum <= total, "connection details overlap in {parent}");
+        }
+    }
     ensure!(
         fs::read_dir(success.path().join("work"))?.next().is_none(),
         "successful fixture leaked"

@@ -53,11 +53,14 @@ after its owned client/loans have been released.
 
 There is no extension-side C shim. The wait set has a Rust RAII owner and no
 transaction resource owner. The client's wait preparation hook creates it
-outside critical sections and before submitting a request; transaction/startup
-client caching keeps it available for physical truncation after the size
-lookup. Completion/abort and process exit release cached resources; relation
-close must not discard a process-owned client needed by another cached redo
-size. Post-transaction cleanup does not retain a newly opened client.
+outside critical sections and before submitting a request. Successful clients
+and their wait sets are process-owned: commit/abort/prepare preserve them,
+while process exit releases them. This keeps prepared resources available for
+physical truncation after the size lookup, including post-transaction cleanup.
+Relation close must not discard a client needed by another cached redo size.
+Failed exchanges/unwinding release the client and fence storage; there is no
+automatic reconnect/replay. Idle connected processes retain service admission
+slots, so configure bounded service capacity with background/diagnostic headroom.
 Unlink uses `PgTryBuilder` to
 handle native PostgreSQL ERRORs and Rust panics after destructors run.
 `PgTryBuilder` clears handled PostgreSQL error state; the callback then restores

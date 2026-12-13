@@ -64,8 +64,8 @@ owned clients/processes have exited. Failed fixtures record and retain both
 the data and IPC paths. The selected parent must have at least 16 MiB free;
 there is no silent fallback to another path.
 
-This does not put relation data or WAL in RAM, weaken page-store barriers, change
-the eight-client bound, or extend PostgreSQL client lifetimes. Do not place the
+This does not put relation data or WAL in RAM, weaken page-store barriers, or
+change the configured client bound or PostgreSQL client lifetime. Do not place the
 persistent store under the IPC root or describe tmpfs IPC metadata as device I/O.
 
 To separate development-build overhead from runtime design costs, explicitly
@@ -88,6 +88,15 @@ stand in for an optimized PostgreSQL-side client. PostgreSQL itself still has
 the configure options reported in the manifest, including assertions/debugging
 in the default local installation. This is not a fully optimized upstream
 PostgreSQL baseline.
+
+Service-mode PostgreSQL clients now persist lazily until process exit, across
+commit/abort/prepare. The fixture explicitly provisions eight service slots:
+at most four pgbench clients plus control/background/diagnostic headroom.
+An idle connected backend consumes a slot; the general service CLI supports
+`--max-clients 1..128` for larger explicitly budgeted configurations. Manifests
+record the PostgreSQL client lifetime and service capacity. Historical runs
+without that lifetime field used transaction-scoped clients; retain their
+binary hashes and labels when comparing results.
 
 `just bench-attribution` runs three sequential 10-second md/file-service pairs
 with two seconds of warmup, reversing mode order on the second repetition.
@@ -124,12 +133,23 @@ IPC connection work, the full round-trip/response validation, and standalone
 wait-set allocation. PostgreSQL wait and server queue/execution breakdowns
 remain uninstrumented.
 
+`connection_details` breaks notification setup into event-service open,
+listener creation, and notifier creation. Hello details measure wait preparation,
+encoding, owner checks, request loan/send, notification, response polling/decoding,
+and waiting. Repeated checks/polls/waits accumulate within the same sample.
+Details are nested within their parent stage, not additional costs to add to
+the connection total. Client-port creation remains one upstream call; its internal
+allocation/registration phases are not separately measured. Timers run only in
+the separate instrumented probe, never during timed SQL.
+
 For a transaction-lifetime diagnostic, run `just bench-attribution 32`, or set
 `--queries-per-transaction 1..64` explicitly. The default 1 preserves pgbench's
 built-in select-only workload. Larger values use a saved `workload.sql` containing
 one `BEGIN`/`COMMIT` around that many independently randomized point reads. Both
-md and the service run the same grouped script. This amortizes transaction-scoped
-setup, including the service client cache, without changing production code.
+md and the service run the same grouped script. This changes transaction/statement
+overhead without changing production code. With process-lifetime clients it no
+longer amortizes a fresh service connection per transaction; that interpretation
+applies only to historical transaction-scoped builds.
 
 Grouped runs report both transaction TPS and point reads per second
 (`TPS * queries_per_transaction`). Latency percentiles still describe whole

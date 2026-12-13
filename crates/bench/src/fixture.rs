@@ -315,6 +315,8 @@ impl Fixture {
                 .arg(self.path().join("store"))
                 .arg(self.ipc_path())
                 .arg(identity)
+                .arg("--max-clients")
+                .arg(pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS.to_string())
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone()?))
                 .stderr(Stdio::from(log))

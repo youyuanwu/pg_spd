@@ -10,7 +10,6 @@ use std::{
 
 use pg_spd_protocol::{
     Fork, MAX_PAYLOAD_BYTES, OperationMode, RelationId, StoreIdentity, client::Client,
-    shm::ClientNode,
 };
 use pgrx::{
     pg_sys::panic::{CaughtError, ErrorReport},
@@ -32,7 +31,6 @@ const RECOVERY_HINT: &str =
 
 thread_local! {
     static CLIENT: RefCell<Option<Client<PgWait>>> = const { RefCell::new(None) };
-    static CLIENT_NODE: RefCell<Option<ClientNode>> = const { RefCell::new(None) };
     static EXIT_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -42,29 +40,8 @@ fn release_client() {
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn end_transaction(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
-    use pg_sys::XactEvent;
-    if matches!(
-        event,
-        XactEvent::XACT_EVENT_COMMIT
-            | XactEvent::XACT_EVENT_PARALLEL_COMMIT
-            | XactEvent::XACT_EVENT_ABORT
-            | XactEvent::XACT_EVENT_PARALLEL_ABORT
-            | XactEvent::XACT_EVENT_PREPARE
-    ) {
-        release_client();
-    }
-}
-
-#[pg_guard]
 unsafe extern "C-unwind" fn end_session(_code: c_int, _arg: pg_sys::Datum) {
     release_client();
-    let node = CLIENT_NODE.with(|slot| slot.borrow_mut().take());
-    drop(node);
-}
-
-pub(super) fn install() {
-    unsafe { pg_sys::RegisterXactCallback(Some(end_transaction), std::ptr::null_mut()) };
 }
 
 // Generated pg_sys calls unwind through Rust; fence even on unexpected PG errors.
@@ -73,6 +50,7 @@ struct FenceOnFailure(bool);
 impl Drop for FenceOnFailure {
     fn drop(&mut self) {
         if self.0 {
+            release_client();
             smgr::fence();
         }
     }
@@ -146,6 +124,7 @@ fn call_inner<T>(
         "smgr must suppress interrupts"
     );
     if smgr::is_fenced() {
+        release_client();
         ErrorReport::new(
             PgSqlErrorCode::ERRCODE_IO_ERROR,
             "pg_spd external storage is fenced",
@@ -175,6 +154,7 @@ fn call_inner<T>(
         }
     };
     smgr::fence();
+    release_client();
     guard.0 = false;
     ErrorReport::new(
         PgSqlErrorCode::ERRCODE_IO_ERROR,
@@ -217,27 +197,7 @@ fn execute<T>(
             };
             let client_id = std::process::id().into();
             let timeout = Duration::from_millis(SERVICE_TIMEOUT_MS.get() as u64);
-            let node = CLIENT_NODE.with(|slot| slot.borrow().clone());
-            match node {
-                Some(node) => Client::connect_with_node_and_wait(
-                    &node,
-                    identity,
-                    client_id,
-                    timeout,
-                    PgWait::default(),
-                )?,
-                None => {
-                    let client = Client::connect_with_wait(
-                        directory,
-                        identity,
-                        client_id,
-                        timeout,
-                        PgWait::default(),
-                    )?;
-                    CLIENT_NODE.with(|slot| *slot.borrow_mut() = Some(client.node()));
-                    client
-                }
-            }
+            Client::connect_with_wait(directory, identity, client_id, timeout, PgWait::default())?
         }
     };
     // A new connection cannot adopt a replacement storage owner.
@@ -264,11 +224,7 @@ fn execute<T>(
         },
     };
     let result = action(&mut client, relation);
-    if result.is_ok()
-        && unsafe {
-            pg_sys::IsTransactionState() || pg_sys::MyBackendType == pg_sys::BackendType::B_STARTUP
-        }
-    {
+    if result.is_ok() && !smgr::is_fenced() {
         CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
     }
     result
@@ -323,7 +279,7 @@ unsafe extern "C-unwind" fn open(reln: SMgrRelation) {
 
 #[pg_guard]
 unsafe extern "C-unwind" fn close(_reln: SMgrRelation, _forknum: ForkNumber::Type) {
-    // The client is process/transaction-owned, not owned by an individual relation.
+    // The client is process-owned, not owned by an individual relation.
 }
 
 #[pg_guard]

@@ -355,6 +355,27 @@ fn profiled_connections_measure_hello_and_release_their_admission_slot() -> io::
                     + transport.admission_cleanup
                     + timings.hello;
                 assert!(measured <= started.elapsed(), "stage measurements overlap");
+                let notifications = transport.notifications;
+                assert!(
+                    notifications.service_open
+                        + notifications.listener_creation
+                        + notifications.notifier_creation
+                        <= transport.notification_setup,
+                    "notification details overlap"
+                );
+                let hello = timings.exchange;
+                assert!(
+                    hello.wait_preparation
+                        + hello.encoding
+                        + hello.owner_check
+                        + hello.request_loan
+                        + hello.request_send
+                        + hello.notification
+                        + hello.response_poll
+                        + hello.response_wait
+                        <= timings.hello,
+                    "Hello details overlap"
+                );
                 drop(client);
             }
             Ok(())
@@ -363,11 +384,29 @@ fn profiled_connections_measure_hello_and_release_their_admission_slot() -> io::
 }
 
 #[test]
+fn service_reopen_rejects_a_different_admission_capacity() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let server = shm::Server::create(directory.ipc(), 12)?;
+    let client = shm::Client::open(directory.ipc())?;
+    drop(server);
+    assert_eq!(
+        shm::Server::create(directory.ipc(), 8)
+            .err()
+            .expect("capacity mismatch")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    drop(shm::Server::create(directory.ipc(), 12)?);
+    drop(client);
+    Ok(())
+}
+
+#[test]
 fn idle_nodes_release_all_service_and_client_admission_slots() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let _server = shm::Server::create(directory.ipc(), 1)?;
     let mut idle = Vec::new();
-    for _ in 0..shm::MAX_CLIENTS * 2 {
+    for _ in 0..shm::DEFAULT_MAX_CLIENTS * 2 {
         let node = shm::ClientNode::new(directory.ipc())?;
         drop(shm::Client::open_with_node(&node)?);
         idle.push(node);

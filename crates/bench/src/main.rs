@@ -242,9 +242,11 @@ fn run(mut options: Options) -> Result<()> {
         "repetitions": options.repetitions, "modes": options.modes,
         "order": "listed modes on odd repetitions, reversed on even repetitions",
         "cache_policy": "4 MiB shared buffers; declared warmup; OS/device caches uncontrolled",
+        "service_client_lifetime": "lazy PostgreSQL process lifetime; standalone diagnostic clients are short-lived",
         "runner_debug_assertions": cfg!(debug_assertions),
         "limits": { "service_bytes": 64 * 1024 * 1024, "journal_records": 4096,
-            "service_clients": 8, "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
+            "service_clients": pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
+            "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
         "unavailable_metrics": {
             "cpu_rss": "resource sampling is not implemented in the smoke milestone",
             "ipc_queue_barrier_latencies": "per-request queue/barrier and PostgreSQL wait timing is not implemented; optional standalone connection-stage probes are available"

@@ -13,6 +13,7 @@ use crate::{
 pub struct ConnectionTimings {
     pub transport: shm::ConnectionTimings,
     pub hello: Duration,
+    pub exchange: shm::ExchangeTimings,
 }
 
 pub struct Client<W = shm::EventWait> {
@@ -59,6 +60,7 @@ impl Client<shm::EventWait> {
             timeout,
             shm::EventWait,
             Some(&mut timings.hello),
+            Some(&mut timings.exchange),
         )?;
         Ok((client, timings))
     }
@@ -90,6 +92,7 @@ impl<W: shm::Wait> Client<W> {
             timeout,
             wait,
             None,
+            None,
         )
     }
 
@@ -107,6 +110,7 @@ impl<W: shm::Wait> Client<W> {
             timeout,
             wait,
             None,
+            None,
         )
     }
 
@@ -117,6 +121,7 @@ impl<W: shm::Wait> Client<W> {
         timeout: Duration,
         mut wait: W,
         hello: Option<&mut Duration>,
+        exchange: Option<&mut shm::ExchangeTimings>,
     ) -> io::Result<Self> {
         wait.check_interrupts()?;
         identity.validate()?;
@@ -140,7 +145,9 @@ impl<W: shm::Wait> Client<W> {
         };
         client.wait.check_interrupts()?;
         let header = client.header(Operation::Hello, None);
-        shm::timed(hello, || client.exchange_until(header, &[], deadline))?;
+        shm::timed(hello, || {
+            client.exchange_until(header, &[], deadline, exchange)
+        })?;
         Ok(client)
     }
 
@@ -154,7 +161,7 @@ impl<W: shm::Wait> Client<W> {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "timeout overflow"))?;
-        self.exchange_until(header, payload, deadline)
+        self.exchange_until(header, payload, deadline, None)
     }
 
     fn exchange_until(
@@ -162,6 +169,7 @@ impl<W: shm::Wait> Client<W> {
         mut header: Header,
         payload: &[u8],
         deadline: Instant,
+        timings: Option<&mut shm::ExchangeTimings>,
     ) -> io::Result<Frame> {
         if self.broken {
             return Err(io::Error::new(
@@ -180,7 +188,7 @@ impl<W: shm::Wait> Client<W> {
         self.broken = true;
         let response =
             self.transport
-                .exchange_with_wait(header, payload, deadline, &mut self.wait)?;
+                .exchange_using(header, payload, deadline, &mut self.wait, timings)?;
         let result = response.header;
         if result.kind != Kind::Response
             || result.operation != header.operation

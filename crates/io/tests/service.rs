@@ -83,6 +83,7 @@ struct Service {
     ipc: PathBuf,
     store: PathBuf,
     directory: TestDirectory,
+    max_clients: usize,
 }
 
 struct StopOnDrop(Arc<AtomicBool>);
@@ -95,6 +96,10 @@ impl Drop for StopOnDrop {
 
 impl Service {
     fn new() -> io::Result<Self> {
+        Self::with_capacity(shm::DEFAULT_MAX_CLIENTS)
+    }
+
+    fn with_capacity(max_clients: usize) -> io::Result<Self> {
         let directory = TestDirectory::new()?;
         let ipc = directory.ipc().to_path_buf();
         let store = support::private_dir(directory.path(), "store")?;
@@ -113,6 +118,7 @@ impl Service {
             ipc,
             store,
             directory,
+            max_clients,
         };
         service.start()?;
         Ok(service)
@@ -127,6 +133,8 @@ impl Service {
                 .arg(&self.store)
                 .arg(&self.ipc)
                 .arg(IDENTITY.cluster_id.to_string())
+                .arg("--max-clients")
+                .arg(self.max_clients.to_string())
                 .stdout(Stdio::from(log.try_clone()?))
                 .stderr(Stdio::from(log))
                 .spawn()?,
@@ -217,6 +225,40 @@ impl Drop for Service {
             }
         }
     }
+}
+
+#[test]
+fn configured_capacity_admits_idle_clients_and_reuses_released_slots() -> io::Result<()> {
+    let mut service = Service::with_capacity(12)?;
+    let mut idle = (0..12)
+        .map(|id| service.client(id + 1))
+        .collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(
+        service
+            .client(20)
+            .err()
+            .expect("configured client limit")
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    for client in &mut idle {
+        client.ping()?;
+    }
+    drop(idle.pop());
+    service.client(21)?.ping()?;
+    for value in ["0", "129", "invalid"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pg_spd_io"))
+            .arg("serve")
+            .arg(&service.store)
+            .arg(&service.ipc)
+            .arg(IDENTITY.cluster_id.to_string())
+            .args(["--max-clients", value])
+            .output()?;
+        assert!(!output.status.success(), "invalid capacity was accepted");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("usage:"));
+    }
+    drop(idle);
+    service.stop(false)
 }
 
 #[test]
@@ -647,7 +689,7 @@ fn killed_client_resources_are_reclaimed_and_durable_data_remains() -> io::Resul
     let mut service = Service::new()?;
     let node = shm::ClientNode::new(&service.ipc)?;
     for mode in ["write", "response"] {
-        for number in 0..(shm::MAX_CLIENTS as u32 + 2) {
+        for number in 0..(shm::DEFAULT_MAX_CLIENTS as u32 + 2) {
             let mut process = ClientProcess::start(&service.ipc, mode, number)?;
             process.kill()?;
             let mut client =
