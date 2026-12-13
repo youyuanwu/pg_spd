@@ -74,6 +74,11 @@ struct Cli {
     work_root: Option<PathBuf>,
     #[arg(
         long,
+        help = "Separate IPC namespace parent, e.g. /dev/shm (default: inside each fixture)"
+    )]
+    ipc_root: Option<PathBuf>,
+    #[arg(
+        long,
         value_enum,
         value_delimiter = ',',
         default_value = "md,file-service"
@@ -111,6 +116,7 @@ struct Options {
     service: PathBuf,
     output: PathBuf,
     work_root: PathBuf,
+    ipc_root: Option<PathBuf>,
     modes: Vec<Mode>,
     clients: u32,
     seconds: u64,
@@ -152,6 +158,7 @@ impl Cli {
             },
             output,
             work_root: self.work_root.unwrap_or(home),
+            ipc_root: self.ipc_root,
             modes: self.modes,
             clients: self.clients,
             seconds: self.seconds,
@@ -172,6 +179,7 @@ struct Case {
     status: String,
     error: Option<String>,
     fixture_path: Option<PathBuf>,
+    ipc_path: Option<PathBuf>,
     transaction_wall_seconds: Option<f64>,
     checkpoint_seconds: Option<f64>,
     transaction_plus_checkpoint_seconds: Option<f64>,
@@ -188,6 +196,7 @@ impl Case {
             status: "incomplete".into(),
             error: None,
             fixture_path: None,
+            ipc_path: None,
             transaction_wall_seconds: None,
             checkpoint_seconds: None,
             transaction_plus_checkpoint_seconds: None,
@@ -213,6 +222,10 @@ fn run(mut options: Options) -> Result<()> {
     signal_hook::flag::register(SIGTERM, stop.clone())?;
     fs::create_dir_all(&options.work_root)?;
     options.work_root = options.work_root.canonicalize()?;
+    if let Some(root) = options.ipc_root.as_mut() {
+        fs::create_dir_all(&*root)?;
+        *root = root.canonicalize()?;
+    }
     if let Some(parent) = options.output.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -255,6 +268,9 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
             + options.modes.len() as u64 * u64::from(options.repetitions) * process::LOG_LIMIT;
         preflight(&options.work_root, required)?;
         preflight(&options.output, required)?;
+        if let Some(root) = &options.ipc_root {
+            preflight(root, 16 * 1024 * 1024)?;
+        }
         options.pg_config = options
             .pg_config
             .canonicalize()
@@ -295,11 +311,26 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
                 ]
             )?);
         }
+        if options.modes.iter().any(|mode| *mode != Mode::Md) {
+            let library = PathBuf::from(process::text(
+                Command::new(&options.pg_config).arg("--pkglibdir"),
+            )?)
+            .join("pg_spd.so");
+            manifest["build"]["extension_binary_hash"] = json!(git(
+                &root,
+                &[
+                    "hash-object",
+                    "--no-filters",
+                    library.to_str().context("extension path")?
+                ],
+            )?);
+        }
         manifest["environment"] = json!({
             "kernel": process::text(Command::new("uname").arg("-srvm"))?,
             "memory": fs::read_to_string("/proc/meminfo")?,
             "cpu": fs::read_to_string("/proc/cpuinfo")?,
             "work_root": options.work_root, "result_root": options.output,
+            "ipc_root": options.ipc_root,
             "placement": "operator-selected filesystem paths; device traffic/cache state not isolated",
         });
         Ok(bin)
@@ -397,6 +428,7 @@ fn execute_case(
 ) -> Result<()> {
     let mut fixture = Fixture::new(options, directory, bin, case.mode)?;
     case.fixture_path = Some(fixture.path().to_owned());
+    case.ipc_path = Some(fixture.ipc_path());
     write_json(&directory.join("result.json"), &case)?;
     let outcome = (|| {
         fixture.provision(options, stop)?;
@@ -467,6 +499,7 @@ fn execute_case(
     match (outcome, cleanup) {
         (Ok(()), Ok(_)) => {
             case.fixture_path = None;
+            case.ipc_path = None;
             Ok(())
         }
         (Err(error), Ok(_)) => Err(error),
@@ -565,6 +598,37 @@ mod tests {
     }
 
     #[test]
+    fn separate_ipc_namespace_is_private_owned_and_cleaned() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir()?;
+        let work = parent.path().join("work");
+        let ipc = parent.path().join("ipc");
+        fs::create_dir(&work)?;
+        fs::create_dir(&ipc)?;
+        fs::set_permissions(&ipc, fs::Permissions::from_mode(0o755))?;
+        let options = parse(&[
+            "--work-root",
+            work.to_str().context("test work path")?,
+            "--ipc-root",
+            ipc.to_str().context("test IPC path")?,
+        ])?;
+        let mut fixture = Fixture::new(&options, parent.path(), parent.path(), Mode::Md)?;
+        let data = fixture.path().to_owned();
+        let namespace = fixture.ipc_path();
+        assert!(data.starts_with(&work) && namespace.starts_with(&ipc));
+        assert_eq!(
+            fs::metadata(&namespace)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(&ipc)?.permissions().mode() & 0o777, 0o755);
+        fixture.finish(false)?;
+        assert!(!data.exists() && !namespace.exists());
+        assert!(ipc.is_dir() && work.is_dir());
+        Ok(())
+    }
+
+    #[test]
     fn clap_preserves_mode_order_paths_and_boundary_values() -> Result<()> {
         let options = parse(&[
             "--modes",
@@ -577,6 +641,8 @@ mod tests {
             "/custom results/run",
             "--work-root",
             "/custom work",
+            "--ipc-root",
+            "/custom ipc",
             "--clients",
             "4",
             "--seconds",
@@ -601,6 +667,7 @@ mod tests {
         assert_eq!(options.service, Path::new("/custom pg/pg_spd_io"));
         assert_eq!(options.output, Path::new("/custom results/run"));
         assert_eq!(options.work_root, Path::new("/custom work"));
+        assert_eq!(options.ipc_root.as_deref(), Some(Path::new("/custom ipc")));
         assert_eq!(
             (
                 options.clients,

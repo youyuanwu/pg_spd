@@ -7,6 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use iceoryx2::{
+    node::Node,
+    prelude::{CallbackProgression, ipc},
+};
+use pg_spd_protocol::shm;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -31,6 +36,8 @@ impl Run {
             .arg(root.path().join("results"))
             .arg("--work-root")
             .arg(root.path().join("work"))
+            .arg("--ipc-root")
+            .arg(root.path().join("ipc-parent"))
             .args([
                 "--modes",
                 modes,
@@ -93,6 +100,15 @@ impl Run {
             !fixture.join("data/postmaster.pid").exists(),
             "PostgreSQL was left running"
         );
+        let ipc = Path::new(
+            result["ipc_path"]
+                .as_str()
+                .context("missing retained IPC path")?,
+        );
+        ensure!(
+            ipc.starts_with(self.path().join("ipc-parent")) && ipc.is_dir(),
+            "separate IPC fixture was not retained"
+        );
         Ok(())
     }
 }
@@ -115,6 +131,19 @@ impl Drop for Run {
                         !entry?.path().join("data/postmaster.pid").exists(),
                         "live fixture retained"
                     );
+                }
+            }
+            let namespaces = self.path().join("ipc-parent");
+            if namespaces.is_dir() {
+                for namespace in fs::read_dir(namespaces)? {
+                    let config = shm::endpoint_config(&namespace?.path())?;
+                    let mut occupied = false;
+                    Node::<ipc::Service>::list(&config, |_| {
+                        occupied = true;
+                        CallbackProgression::Stop
+                    })
+                    .map_err(std::io::Error::other)?;
+                    ensure!(!occupied, "IPC users remain; retaining test root");
                 }
             }
             Ok(())
@@ -157,6 +186,12 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
     ensure!(
         fs::read_dir(success.path().join("work"))?.next().is_none(),
         "successful fixture leaked"
+    );
+    ensure!(
+        fs::read_dir(success.path().join("ipc-parent"))?
+            .next()
+            .is_none(),
+        "successful separate IPC fixture leaked"
     );
 
     let mut failure = Run::new("file-service,md", "1", Path::new("/bin/false"))?;

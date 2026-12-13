@@ -48,6 +48,15 @@ ownership attempt. Concurrent-cleaner contention is reported as deferred,
 not a storage failure; genuine permission/internal failures are still surfaced.
 Cleanup never force-removes live nodes or resets an incompatible service.
 
+For performance experiments, put this transient IPC directory on a RAM-backed
+filesystem, separate from the persistent store. On Linux, `mktemp -d
+/dev/shm/pg-spd-ipc.XXXXXX` creates a fresh private namespace parent suitable for
+the CLI. iceoryx2 synchronizes control files during client creation; a disk-backed
+IPC directory can add storage latency even to read-only SQL. Never move relation
+data into that directory, delete it while users are live, or treat its loss as
+permission to reconnect/replay an uncertain request. See the
+[benchmark placement controls](benchmark-infrastructure.md#run-the-initial-smoke-milestone).
+
 SIGINT/SIGTERM stops admitting requests, then drains already accepted queued and
 executing storage operations before releasing IPC or store ownership.
 Signal handlers are registered only in the standalone binary.

@@ -50,7 +50,7 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
             fork: Fork::Main,
         };
         drop(pg);
-        let endpoint = fixture.path().join("ipc");
+        let endpoint = fixture.ipc_path();
         let connect = || {
             Client::connect(
                 &endpoint,

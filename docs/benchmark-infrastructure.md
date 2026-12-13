@@ -54,6 +54,41 @@ directory, and `--work-root` selects the parent of temporary fixtures. Defaults
 are under `.pgrx/`; work paths must remain short for IPC and Unix sockets.
 The output directory is printed even after suite failure.
 
+`--ipc-root PATH` puts only the private IPC namespace under a separate parent.
+The default keeps it inside the owned disk-backed fixture. On Linux, compare
+with `--ipc-root /dev/shm`: iceoryx2 synchronizes its filesystem-backed control
+metadata during node/port creation, and using disk for that transient metadata
+can dominate short transactions. Each fixture creates its own mode-0700 child,
+never changes the shared parent's permissions, and cleans it only after all
+owned clients/processes have exited. Failed fixtures record and retain both
+the data and IPC paths. The selected parent must have at least 16 MiB free;
+there is no silent fallback to another path.
+
+This does not put relation data or WAL in RAM, weaken page-store barriers, change
+the eight-client bound, or extend PostgreSQL client lifetimes. Do not place the
+persistent store under the IPC root or describe tmpfs IPC metadata as device I/O.
+
+To separate development-build overhead from runtime design costs, explicitly
+build/install optimized Rust components after stopping project clusters:
+
+```sh
+just install-release
+just bench-release-build
+cargo run --release --package pg_spd_bench --locked -- \
+    --pg-config "$PWD/.pgrx/pg19/bin/pg_config" \
+    --modes md,file-service --clients 1 --warmup 2 --seconds 10 \
+    --repetitions 3 --attribution-samples 32 --ipc-root /dev/shm
+```
+
+`install-release` replaces the extension in the selected repo-local PostgreSQL
+installation; do not run it against a live cluster. `just install` restores the
+development build. The manifest fingerprints the actual installed extension
+library as well as the service and runner, so a release runner cannot silently
+stand in for an optimized PostgreSQL-side client. PostgreSQL itself still has
+the configure options reported in the manifest, including assertions/debugging
+in the default local installation. This is not a fully optimized upstream
+PostgreSQL baseline.
+
 `just bench-attribution` runs three sequential 10-second md/file-service pairs
 with two seconds of warmup, reversing mode order on the second repetition.
 After the timed SQL, final checkpoint, and verification, the service cases also

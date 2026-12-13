@@ -39,6 +39,9 @@ build:
 install:
     cargo pgrx install --package pg_spd --pg-config "{{pg_config}}"
 
+install-release:
+    cargo pgrx install --release --package pg_spd --pg-config "{{pg_config}}" --cargo=--locked
+
 smoke: install
     #!/usr/bin/env bash
     set -euo pipefail
@@ -95,6 +98,9 @@ smgr-test: install
 
 bench-build:
     cargo build --package pg_spd_bench --package pg_spd_io --locked
+
+bench-release-build:
+    cargo build --release --package pg_spd_bench --package pg_spd_io --locked
 
 bench-test:
     cargo test --package pg_spd_bench --locked

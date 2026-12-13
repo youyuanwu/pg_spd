@@ -23,6 +23,7 @@ use crate::{Mode, Options, process, results::write_json};
 
 pub struct Fixture {
     root: Option<TempDir>,
+    ipc: Option<TempDir>,
     bin: PathBuf,
     output: PathBuf,
     postgres: Option<Child>,
@@ -39,24 +40,50 @@ impl Fixture {
             root.path().as_os_str().as_bytes().len() < 70,
             "work root is too long for private IPC/socket paths"
         );
+        let ipc = options
+            .ipc_root
+            .as_ref()
+            .map(|root| {
+                tempfile::Builder::new()
+                    .prefix("spd-bench.")
+                    .tempdir_in(root)
+            })
+            .transpose()?;
         let fixture = Self {
             root: Some(root),
+            ipc,
             bin: bin.to_owned(),
             output: output.to_owned(),
             postgres: None,
             service: None,
             mode,
         };
-        for name in ["socket", "tablespace", "ipc", "store"] {
+        for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
             fs::create_dir(&path)?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
+        let ipc = fixture.ipc_path();
+        ensure!(
+            ipc.as_os_str().as_bytes().len() < 70,
+            "IPC root is too long"
+        );
+        if fixture.ipc.is_none() {
+            fs::create_dir(&ipc)?;
+        }
+        fs::set_permissions(ipc, fs::Permissions::from_mode(0o700))?;
         Ok(fixture)
     }
 
     pub fn path(&self) -> &Path {
         self.root.as_ref().expect("owned fixture").path()
+    }
+
+    pub fn ipc_path(&self) -> PathBuf {
+        match &self.ipc {
+            Some(ipc) => ipc.path().to_owned(),
+            None => self.path().join("ipc"),
+        }
     }
 
     pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
@@ -143,12 +170,12 @@ impl Fixture {
                 self.start_service(options, &identity, stop)?;
                 client.query_one(
                     "SELECT pg_spd_service_ping($1)",
-                    &[&self.path().join("ipc").to_str().context("IPC path")?],
+                    &[&self.ipc_path().to_str().context("IPC path")?],
                 )?;
                 let directory: String = client
                     .query_one(
                         "SELECT quote_literal($1::text)",
-                        &[&self.path().join("ipc").to_str().context("IPC path")?],
+                        &[&self.ipc_path().to_str().context("IPC path")?],
                     )?
                     .get(0);
                 client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
@@ -286,7 +313,7 @@ impl Fixture {
             Command::new(&options.service)
                 .arg("serve")
                 .arg(self.path().join("store"))
-                .arg(self.path().join("ipc"))
+                .arg(self.ipc_path())
                 .arg(identity)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone()?))
@@ -424,7 +451,7 @@ impl Fixture {
             ensure!(status.success(), "service shutdown failed: {status}");
         }
         if self.mode == Mode::FileService {
-            let ipc_directory = self.path().join("ipc");
+            let ipc_directory = self.ipc_path();
             shm::cleanup_endpoint(&ipc_directory)?;
             let config = shm::endpoint_config(&ipc_directory)?;
             let mut occupied = false;
@@ -440,8 +467,14 @@ impl Fixture {
         }
         let root = self.root.take().expect("owned fixture");
         if preserve {
+            if let Some(ipc) = self.ipc.take() {
+                eprintln!("retained private IPC directory: {}", ipc.keep().display());
+            }
             Ok(Some(root.keep()))
         } else {
+            if let Some(ipc) = self.ipc.take() {
+                ipc.close()?;
+            }
             root.close()?;
             Ok(None)
         }
@@ -454,7 +487,10 @@ impl Drop for Fixture {
             && let Err(error) = self.finish(true)
         {
             let root = self.root.take().map(TempDir::keep);
-            eprintln!("benchmark cleanup failed: {error:#}; retained fixture: {root:?}");
+            let ipc = self.ipc.take().map(TempDir::keep);
+            eprintln!(
+                "benchmark cleanup failed: {error:#}; retained fixture: {root:?}; IPC: {ipc:?}"
+            );
         }
     }
 }
