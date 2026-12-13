@@ -9,6 +9,12 @@ use crate::{
     StoreIdentity, malformed, shm,
 };
 
+#[derive(Default)]
+pub struct ConnectionTimings {
+    pub transport: shm::ConnectionTimings,
+    pub hello: Duration,
+}
+
 pub struct Client<W = shm::EventWait> {
     transport: shm::Client,
     identity: StoreIdentity,
@@ -37,6 +43,25 @@ impl Client<shm::EventWait> {
     ) -> io::Result<Self> {
         Self::connect_with_node_and_wait(node, identity, client_id, timeout, shm::EventWait)
     }
+
+    /// Profile reused-node setup and Hello; the client retains ordinary ownership.
+    pub fn connect_with_node_profiled(
+        node: &shm::ClientNode,
+        identity: StoreIdentity,
+        client_id: u64,
+        timeout: Duration,
+    ) -> io::Result<(Self, ConnectionTimings)> {
+        let mut timings = ConnectionTimings::default();
+        let client = Self::connect_using(
+            || shm::Client::open_with_node_profiled(node, &mut timings.transport),
+            identity,
+            client_id,
+            timeout,
+            shm::EventWait,
+            Some(&mut timings.hello),
+        )?;
+        Ok((client, timings))
+    }
 }
 
 impl<W: shm::Wait> Client<W> {
@@ -64,6 +89,7 @@ impl<W: shm::Wait> Client<W> {
             client_id,
             timeout,
             wait,
+            None,
         )
     }
 
@@ -80,6 +106,7 @@ impl<W: shm::Wait> Client<W> {
             client_id,
             timeout,
             wait,
+            None,
         )
     }
 
@@ -89,6 +116,7 @@ impl<W: shm::Wait> Client<W> {
         client_id: u64,
         timeout: Duration,
         mut wait: W,
+        hello: Option<&mut Duration>,
     ) -> io::Result<Self> {
         wait.check_interrupts()?;
         identity.validate()?;
@@ -112,7 +140,7 @@ impl<W: shm::Wait> Client<W> {
         };
         client.wait.check_interrupts()?;
         let header = client.header(Operation::Hello, None);
-        client.exchange_until(header, &[], deadline)?;
+        shm::timed(hello, || client.exchange_until(header, &[], deadline))?;
         Ok(client)
     }
 

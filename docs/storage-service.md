@@ -328,12 +328,17 @@ handles, never IPC loans or PostgreSQL resources.
 
 Reads and writes to different relation forks can overlap. All page I/O within
 one fork is ordered by its in-flight ticket. Create, extend/zero-extend,
-truncate, drop, sync, and current diagnostic operations are global scheduling
+truncate, drop, sync, Hello/Ping, and existence/size lookups are global scheduling
 barriers: they wait for all earlier page jobs, and later requests cannot bypass
-them. The exclusively owned engine is temporarily transferred to a blocking
-job for these operations and returned on completion; metadata is never mutated
-concurrently or shared between workers. Allocation, fsync, and journal I/O
-therefore do not block the coordinator's reactor.
+them. Hello, Ping, Exists, and Nblocks then complete directly on the coordinator
+without a blocking-worker handoff; these operations inspect only in-memory
+state and do not allocate physical storage or issue filesystem I/O. Their
+validation, error responses, and failure fence are unchanged.
+For mutations and sync, the exclusively owned engine is temporarily transferred
+to a blocking job and returned on completion; metadata is never mutated
+concurrently or shared between workers. Truncate and drop still persist journal
+records, so they are not eligible for the inline path. Allocation, fsync, and
+journal I/O therefore do not block the coordinator's reactor.
 
 The coordinator retains active loans until storage completion, even if the
 requester dies. It sends a response only after the engine's durability contract

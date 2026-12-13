@@ -85,7 +85,12 @@ fn enqueue(
 ) -> io::Result<shm::Pending> {
     let mut header = Header::request(operation, IDENTITY, id);
     header.request_id = 1;
-    header.relation = Some(relation);
+    if !matches!(
+        operation,
+        Operation::Hello | Operation::Ping | Operation::Sync
+    ) {
+        header.relation = Some(relation);
+    }
     if matches!(operation, Operation::Read | Operation::Write) {
         header.count = 1;
     }
@@ -114,12 +119,109 @@ async fn finish_one(owner: &mut Coordinator) -> io::Result<()> {
     owner.finish_io(result)
 }
 
-fn status(pending: &shm::Pending) -> io::Result<Status> {
+fn completion(pending: &shm::Pending) -> io::Result<Header> {
     let response = pending
         .receive()
         .map_err(io::Error::other)?
         .expect("queued completion");
-    Ok(decode_message(response.payload())?.header.status)
+    let frame = decode_message(response.payload())?;
+    assert_eq!(frame.payload.len(), frame.header.payload_len as usize);
+    Ok(frame.header)
+}
+
+fn status(pending: &shm::Pending) -> io::Result<Status> {
+    Ok(completion(pending)?.status)
+}
+
+#[test]
+fn inline_controls_complete_without_workers_and_preserve_errors_and_fencing() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let client = shm::Client::open(directory.ipc())?;
+        let missing = RelationId {
+            relfilenumber: 999,
+            ..MAIN
+        };
+        for (operation, relation, expected_status, count) in [
+            (Operation::Hello, MAIN, Status::Ok, 0),
+            (Operation::Ping, MAIN, Status::Ok, 0),
+            (Operation::Exists, MAIN, Status::Ok, 1),
+            (Operation::Nblocks, MAIN, Status::Ok, 1),
+            (Operation::Exists, missing, Status::Ok, 0),
+            (Operation::Nblocks, missing, Status::NotFound, 0),
+        ] {
+            let pending = enqueue(&mut owner, &client, 1, operation, relation, &[])?;
+            owner.schedule()?;
+            assert!(owner.lifecycle.is_none(), "control request used a worker");
+            assert!(owner.jobs.is_empty());
+            assert!(owner.queue.is_empty());
+            let response = completion(&pending)?;
+            assert_eq!(response.operation, operation);
+            assert_eq!(response.status, expected_status);
+            assert_eq!(response.count, count);
+        }
+        owner.store.as_mut().expect("store").fence();
+        let pending = enqueue(&mut owner, &client, 1, Operation::Ping, MAIN, &[])?;
+        owner.schedule()?;
+        assert_eq!(status(&pending)?, Status::Fenced);
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
+fn inline_metadata_waits_for_prior_page_io_and_lifecycle_mutations() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let pause = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![pause.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |_| {
+            started.send(()).expect("worker started");
+            pause.wait();
+        }));
+        let clients = (0..4)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let write = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::Write,
+            MAIN,
+            &[59; PAGE],
+        )?;
+        let before = enqueue(&mut owner, &clients[1], 2, Operation::Nblocks, MAIN, &[])?;
+        let truncate = enqueue(&mut owner, &clients[2], 3, Operation::Truncate, MAIN, &[])?;
+        let after = enqueue(&mut owner, &clients[3], 4, Operation::Nblocks, MAIN, &[])?;
+        owner.schedule()?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        assert_eq!(owner.queue.len(), 3);
+        assert!(owner.lifecycle.is_none());
+        assert!(before.receive().map_err(io::Error::other)?.is_none());
+        assert!(after.receive().map_err(io::Error::other)?.is_none());
+        release.0[0].release();
+        finish_one(&mut owner).await?;
+        owner.schedule()?;
+        assert_eq!(completion(&before)?.count, 1);
+        assert_eq!(owner.queue.len(), 1);
+        assert!(after.receive().map_err(io::Error::other)?.is_none());
+        let lifecycle = owner.lifecycle.take().expect("exclusive truncate job");
+        assert_eq!(lifecycle.header.operation, Operation::Truncate);
+        let (store, response) = lifecycle.task.await.map_err(io::Error::other)?;
+        owner.store = Some(store);
+        owner.respond(&lifecycle.request, &response);
+        owner.schedule()?;
+        let response = completion(&after)?;
+        assert_eq!(response.status, Status::Ok);
+        assert_eq!(response.count, 0);
+        assert_eq!(status(&write)?, Status::Ok);
+        assert_eq!(status(&truncate)?, Status::Ok);
+        assert!(owner.jobs.is_empty());
+        assert!(owner.lifecycle.is_none());
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
 }
 
 #[test]

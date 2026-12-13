@@ -320,6 +320,49 @@ fn host_wait_errors_and_unwinding_release_loans_without_replay() -> io::Result<(
 }
 
 #[test]
+fn profiled_connections_measure_hello_and_release_their_admission_slot() -> io::Result<()> {
+    const HELLO_DELAY: Duration = Duration::from_millis(20);
+    with_peer(
+        |server| {
+            for _ in 0..2 {
+                let request = receive(server)?;
+                let frame = decode_message(request.payload())?;
+                assert_eq!(frame.header.operation, Operation::Hello);
+                thread::sleep(HELLO_DELAY);
+                server.respond(
+                    &request,
+                    &Frame {
+                        header: frame.header.response(Status::Ok, 0, 0),
+                        payload: vec![],
+                    },
+                )?;
+            }
+            Ok(())
+        },
+        |root| {
+            let node = shm::ClientNode::new(root)?;
+            for _ in 0..2 {
+                let started = Instant::now();
+                let (client, timings) =
+                    Client::connect_with_node_profiled(&node, IDENTITY, 1, TIMEOUT)?;
+                assert!(timings.hello >= HELLO_DELAY);
+                let transport = timings.transport;
+                let measured = transport.namespace_validation
+                    + transport.request_service_open
+                    + transport.owner_binding
+                    + transport.client_port_creation
+                    + transport.notification_setup
+                    + transport.admission_cleanup
+                    + timings.hello;
+                assert!(measured <= started.elapsed(), "stage measurements overlap");
+                drop(client);
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn idle_nodes_release_all_service_and_client_admission_slots() -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let _server = shm::Server::create(directory.ipc(), 1)?;

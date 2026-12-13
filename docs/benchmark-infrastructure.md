@@ -110,6 +110,20 @@ server execution alone. Setup includes handshake work; persistent read timing
 includes IPC, worker dispatch, copies, and content verification. Do not subtract
 percentiles to manufacture a server/device timing breakdown.
 
+Attribution schema 2 also records `connection_stages`, using a separate set of
+instrumented reused-node connections. Stages cover namespace validation,
+request-service open, owner binding/monitor open, client-port creation,
+notification setup, admission-pressure cleanup, and Hello. Stage durations
+accumulate across the existing admission retry; cleanup is zero when unused.
+Each sample also records its total connection time. Ordinary clients and the
+seven original probe phases do not enable these timers. Compare the instrumented
+total with the uninstrumented reused-node phase to assess timing overhead.
+These stages do not include node creation or teardown. Hello includes first-use
+IPC connection work, the full round-trip/response validation, and standalone
+`EventWait` preparation; it is not isolated service dispatch or PostgreSQL
+wait-set allocation. PostgreSQL wait and server queue/execution breakdowns
+remain uninstrumented.
+
 For a transaction-lifetime diagnostic, run `just bench-attribution 32`, or set
 `--queries-per-transaction 1..64` explicitly. The default 1 preserves pgbench's
 built-in select-only workload. Larger values use a saved `workload.sql` containing
@@ -406,8 +420,8 @@ sampling. Optional `pidstat`, `iostat`, tracing, or privileged tools must be
 detected explicitly, not installed or enabled automatically. Mark unavailable
 optional metrics; fail when a required metric cannot be collected.
 
-The probes above expose aggregate connect/Hello and round-trip timings only.
-Separating transport setup from Hello, IPC wait, queue wait, execution, copying,
+The probes above expose connection stages and aggregate round-trip timings.
+Separating PostgreSQL wait preparation, IPC wait, queue wait, execution, copying,
 and barrier time remains future instrumentation. Use bounded counters/histograms
 and measure instrumentation overhead when adding that breakdown. Do not infer
 it by subtracting unrelated end-to-end percentile measurements.

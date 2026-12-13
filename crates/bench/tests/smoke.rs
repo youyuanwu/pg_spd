@@ -47,6 +47,8 @@ impl Run {
                 "1",
                 "--clients",
                 "2",
+                "--attribution-samples",
+                "2",
             ])
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
@@ -182,6 +184,50 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
                 > 0,
             "no transactions"
         );
+    }
+    let attribution: Value = serde_json::from_slice(&fs::read(
+        success.result("file-service").join("attribution.json"),
+    )?)?;
+    ensure!(attribution["status"] == "ok", "attribution failed");
+    for stage in [
+        "namespace_validation",
+        "request_service_open",
+        "owner_binding",
+        "client_port_creation",
+        "notification_setup",
+        "admission_cleanup",
+        "hello",
+        "total",
+    ] {
+        let samples = attribution["connection_stages"][stage]["samples_ms"]
+            .as_array()
+            .context("missing connection-stage samples")?;
+        ensure!(samples.len() == 2, "wrong sample count for {stage}");
+        for sample in samples {
+            let value = sample.as_f64().context("non-numeric stage timing")?;
+            ensure!(
+                value.is_finite() && value >= 0.0,
+                "invalid timing for {stage}"
+            );
+        }
+    }
+    for sample in 0..2 {
+        let stages = &attribution["connection_stages"];
+        let total = stages["total"]["samples_ms"][sample]
+            .as_f64()
+            .context("total")?;
+        let measured: f64 = stages
+            .as_object()
+            .context("connection stages")?
+            .iter()
+            .filter(|(name, _)| name.as_str() != "total")
+            .map(|(_, stage)| {
+                stage["samples_ms"][sample]
+                    .as_f64()
+                    .expect("validated timing")
+            })
+            .sum();
+        ensure!(measured <= total, "connection-stage timers overlap");
     }
     ensure!(
         fs::read_dir(success.path().join("work"))?.next().is_none(),

@@ -39,6 +39,28 @@ use crate::{Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message, 
 pub const MAX_CLIENTS: usize = 8;
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
 
+#[derive(Default)]
+pub struct ConnectionTimings {
+    pub namespace_validation: Duration,
+    pub request_service_open: Duration,
+    pub owner_binding: Duration,
+    pub client_port_creation: Duration,
+    pub notification_setup: Duration,
+    pub admission_cleanup: Duration,
+}
+
+pub(crate) fn timed<T>(
+    elapsed: Option<&mut Duration>,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let started = elapsed.as_ref().map(|_| Instant::now());
+    let result = operation();
+    if let Some((elapsed, started)) = elapsed.zip(started) {
+        *elapsed += started.elapsed();
+    }
+    result
+}
+
 #[derive(Debug, Default, ZeroCopySend)]
 #[repr(C)]
 pub struct RequestTarget {
@@ -392,81 +414,137 @@ impl Client {
     }
 
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
-        Self::register(&ClientNode::new(root)?)
+        Self::register(&ClientNode::new(root)?, None)
     }
 
     pub fn open_with_node(node: &ClientNode) -> io::Result<Self> {
-        node.validate()?;
-        Self::register(node)
+        Self::open_with_node_using(node, None)
     }
 
-    fn register(node: &ClientNode) -> io::Result<Self> {
-        match Self::open_registered(node) {
+    /// Accumulate diagnostic timings, including any pre-submission admission retry.
+    pub fn open_with_node_profiled(
+        node: &ClientNode,
+        timings: &mut ConnectionTimings,
+    ) -> io::Result<Self> {
+        Self::open_with_node_using(node, Some(timings))
+    }
+
+    fn open_with_node_using(
+        node: &ClientNode,
+        mut timings: Option<&mut ConnectionTimings>,
+    ) -> io::Result<Self> {
+        timed(
+            timings
+                .as_deref_mut()
+                .map(|value| &mut value.namespace_validation),
+            || node.validate(),
+        )?;
+        Self::register(node, timings)
+    }
+
+    fn register(
+        node: &ClientNode,
+        mut timings: Option<&mut ConnectionTimings>,
+    ) -> io::Result<Self> {
+        match Self::open_registered(node, timings.as_deref_mut()) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 // Retry only resource admission, before sending any request.
-                cleanup_node(&node.endpoint.node)?;
-                Self::open_registered(node)
+                timed(
+                    timings
+                        .as_deref_mut()
+                        .map(|value| &mut value.admission_cleanup),
+                    || cleanup_node(&node.endpoint.node),
+                )?;
+                Self::open_registered(node, timings)
             }
             result => result,
         }
     }
 
-    fn open_registered(node: &ClientNode) -> io::Result<Self> {
+    fn open_registered(
+        node: &ClientNode,
+        mut timings: Option<&mut ConnectionTimings>,
+    ) -> io::Result<Self> {
         let endpoint = &node.endpoint;
-        let name = service_name("pg_spd/requests")?;
-        let factory = endpoint
-            .node
-            .service_builder(&name)
-            .request_response::<[u8], [u8]>()
-            .request_user_header::<RequestTarget>()
-            .enable_safe_overflow_for_requests(false)
-            .enable_safe_overflow_for_responses(false)
-            .enable_fire_and_forget_requests(false)
-            .max_servers(1)
-            .max_clients(1)
-            .max_active_requests_per_client(1)
-            .max_loaned_requests(1)
-            .max_response_buffer_size(1)
-            .max_borrowed_responses_per_pending_response(1)
-            .open()
-            .map_err(|error| {
-                use iceoryx2::service::builder::request_response::RequestResponseOpenError;
-                let kind = if matches!(error, RequestResponseOpenError::ExceedsMaxNumberOfNodes) {
-                    ErrorKind::WouldBlock
-                } else {
-                    ErrorKind::ConnectionRefused
-                };
-                io::Error::new(kind, format!("open IPC request service: {error}"))
-            })?;
-        let mut server = None;
-        factory.dynamic_config().list_servers(|details| {
-            server = Some((details.server_id, details.node_id));
-            CallbackProgression::Stop
-        });
-        let (server_id, server_node) = server.ok_or_else(|| {
-            io::Error::new(
-                ErrorKind::ConnectionRefused,
-                "IPC service has no storage owner",
-            )
+        let factory = timed(
+            timings
+                .as_deref_mut()
+                .map(|value| &mut value.request_service_open),
+            || {
+                let name = service_name("pg_spd/requests")?;
+                endpoint
+                    .node
+                    .service_builder(&name)
+                    .request_response::<[u8], [u8]>()
+                    .request_user_header::<RequestTarget>()
+                    .enable_safe_overflow_for_requests(false)
+                    .enable_safe_overflow_for_responses(false)
+                    .enable_fire_and_forget_requests(false)
+                    .max_servers(1)
+                    .max_clients(1)
+                    .max_active_requests_per_client(1)
+                    .max_loaned_requests(1)
+                    .max_response_buffer_size(1)
+                    .max_borrowed_responses_per_pending_response(1)
+                    .open()
+                    .map_err(|error| {
+                        use iceoryx2::service::builder::request_response::RequestResponseOpenError;
+                        let kind =
+                            if matches!(error, RequestResponseOpenError::ExceedsMaxNumberOfNodes) {
+                                ErrorKind::WouldBlock
+                            } else {
+                                ErrorKind::ConnectionRefused
+                            };
+                        io::Error::new(kind, format!("open IPC request service: {error}"))
+                    })
+            },
+        )?;
+        let (server_id, server_monitor) = timed(
+            timings.as_deref_mut().map(|value| &mut value.owner_binding),
+            || {
+                let mut server = None;
+                factory.dynamic_config().list_servers(|details| {
+                    server = Some((details.server_id, details.node_id));
+                    CallbackProgression::Stop
+                });
+                let (server_id, server_node) = server.ok_or_else(|| {
+                    io::Error::new(
+                        ErrorKind::ConnectionRefused,
+                        "IPC service has no storage owner",
+                    )
+                })?;
+                Ok((
+                    server_id,
+                    owner_monitor(endpoint.node.config(), server_node)?,
+                ))
+            },
+        )?;
+        let port = timed(
+            timings
+                .as_deref_mut()
+                .map(|value| &mut value.client_port_creation),
+            || {
+                factory
+                    .client_builder()
+                    .initial_max_slice_len(MAX_MESSAGE_BYTES)
+                    .allocation_strategy(AllocationStrategy::Static)
+                    .max_active_requests(1)
+                    .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
+                    .create()
+                    .map_err(|error| {
+                        use iceoryx2::service::port_factory::client::ClientCreateError;
+                        let kind = if error == ClientCreateError::ExceedsMaxSupportedClients {
+                            ErrorKind::WouldBlock
+                        } else {
+                            ErrorKind::Other
+                        };
+                        io::Error::new(kind, format!("create IPC client: {error}"))
+                    })
+            },
+        )?;
+        let wake = timed(timings.map(|value| &mut value.notification_setup), || {
+            endpoint.wake(false, 1, &format!("client-{:032x}", port.id().value()))
         })?;
-        let server_monitor = owner_monitor(endpoint.node.config(), server_node)?;
-        let port = factory
-            .client_builder()
-            .initial_max_slice_len(MAX_MESSAGE_BYTES)
-            .allocation_strategy(AllocationStrategy::Static)
-            .max_active_requests(1)
-            .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
-            .create()
-            .map_err(|error| {
-                use iceoryx2::service::port_factory::client::ClientCreateError;
-                let kind = if error == ClientCreateError::ExceedsMaxSupportedClients {
-                    ErrorKind::WouldBlock
-                } else {
-                    ErrorKind::Other
-                };
-                io::Error::new(kind, format!("create IPC client: {error}"))
-            })?;
-        let wake = endpoint.wake(false, 1, &format!("client-{:032x}", port.id().value()))?;
         Ok(Self {
             port,
             factory,

@@ -113,10 +113,29 @@ fn failure(request: Header, error: &io::Error, fenced: bool) -> Frame {
     Frame::error(request, status, &error.to_string())
 }
 
+fn dispatch_control(store: &PageStore<FileBackend>, request: Header) -> Option<Frame> {
+    let result = match request.operation {
+        Operation::Hello | Operation::Ping => Ok(0),
+        Operation::Exists => store
+            .exists(request.relation.expect("validated relation operation"))
+            .map(u32::from),
+        Operation::Nblocks => {
+            store.nblocks(request.relation.expect("validated relation operation"))
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(value) => Frame {
+            header: request.response(Status::Ok, value, 0),
+            payload: vec![],
+        },
+        Err(error) => failure(request, &error, store.is_fenced()),
+    })
+}
+
 async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result<(u32, Vec<u8>)> {
     let request = frame.header;
     match request.operation {
-        Operation::Hello | Operation::Ping => return Ok((0, vec![])),
         Operation::Sync => {
             store.sync().await?;
             return Ok((0, vec![]));
@@ -149,8 +168,6 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
             store.create(relation, request.mode).await?;
             0
         }
-        Operation::Exists => u32::from(store.exists(relation)?),
-        Operation::Nblocks => store.nblocks(relation)?,
         Operation::Extend => {
             store
                 .extend(relation, request.block, &frame.payload)
@@ -173,10 +190,12 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
         }
         Operation::Hello
         | Operation::Ping
+        | Operation::Exists
+        | Operation::Nblocks
         | Operation::Sync
         | Operation::Read
         | Operation::Write => {
-            unreachable!("handled operation")
+            unreachable!("inline control or handled operation")
         }
     };
     Ok((value, vec![]))

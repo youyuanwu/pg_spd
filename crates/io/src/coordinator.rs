@@ -21,7 +21,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-use crate::{FILE_WORKERS, dispatch, failure};
+use crate::{FILE_WORKERS, dispatch, dispatch_control, failure};
 
 #[cfg(test)]
 mod tests;
@@ -296,6 +296,10 @@ impl Coordinator {
             let queued = self.queue.remove(index).expect("queued request");
             let header = queued.frame.header;
             if !matches!(header.operation, Operation::Read | Operation::Write) {
+                if let Some(response) = dispatch_control(store, header) {
+                    self.respond(&queued.request, &response);
+                    continue;
+                }
                 let mut store = self.store.take().expect("exclusive lifecycle store");
                 let runtime = tokio::runtime::Handle::current();
                 let task = tokio::task::spawn_blocking(move || {

@@ -247,7 +247,7 @@ fn run(mut options: Options) -> Result<()> {
             "service_clients": 8, "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
         "unavailable_metrics": {
             "cpu_rss": "resource sampling is not implemented in the smoke milestone",
-            "ipc_queue_barrier_latencies": "detailed timing instrumentation is not implemented"
+            "ipc_queue_barrier_latencies": "per-request queue/barrier and PostgreSQL wait timing is not implemented; optional standalone connection-stage probes are available"
         }
     });
     write_json(&options.output.join("manifest.json"), &manifest)?;

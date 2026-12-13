@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -16,13 +17,15 @@ use crate::{
 pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) -> Result<()> {
     let path = output.join("attribution.json");
     let mut report = json!({
-        "schema_version": 1, "status": "incomplete",
+        "schema_version": 2, "status": "incomplete",
         "samples_per_phase": samples,
         "client": "standalone EventWait; not PostgreSQL PgWait",
         "policy": "one outstanding request; no storage or durability changes",
         "read_policy": "same 8 KiB page after an untimed read; not device-cold",
         "timing": "client wall-clock; includes encoding, checks, scheduling, and response copies",
         "phases": {},
+        "connection_stages": {},
+        "connection_stage_policy": "separate instrumented reused-node connections; stages include admission retries; Hello includes first-use IPC and EventWait preparation, not PostgreSQL PgWait",
     });
     write_json(&path, &report)?;
     let outcome = (|| {
@@ -95,6 +98,49 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
         }
         report["phases"]["reused_node_connect_hello"] = distribution(setup)?;
         report["phases"]["reused_node_teardown"] = distribution(teardown)?;
+        write_json(&path, &report)?;
+
+        let mut stages: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+        for sample in 0..samples {
+            check(stop, deadline)?;
+            let started = Instant::now();
+            let (client, timings) = Client::connect_with_node_profiled(
+                &node,
+                identity,
+                u64::from(std::process::id()),
+                Duration::from_secs(5),
+            )
+            .with_context(|| format!("connection-stage sample {sample} failed; not retried"))?;
+            let total = started.elapsed();
+            for (name, elapsed) in [
+                (
+                    "namespace_validation",
+                    timings.transport.namespace_validation,
+                ),
+                (
+                    "request_service_open",
+                    timings.transport.request_service_open,
+                ),
+                ("owner_binding", timings.transport.owner_binding),
+                (
+                    "client_port_creation",
+                    timings.transport.client_port_creation,
+                ),
+                ("notification_setup", timings.transport.notification_setup),
+                ("admission_cleanup", timings.transport.admission_cleanup),
+                ("hello", timings.hello),
+                ("total", total),
+            ] {
+                stages
+                    .entry(name)
+                    .or_default()
+                    .push(elapsed.as_secs_f64() * 1000.0);
+            }
+            drop(client);
+        }
+        for (name, samples) in stages {
+            report["connection_stages"][name] = distribution(samples)?;
+        }
         write_json(&path, &report)?;
         drop(node);
 
