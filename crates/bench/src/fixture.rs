@@ -1,0 +1,464 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use iceoryx2::{
+    node::Node,
+    prelude::{CallbackProgression, ipc},
+};
+use pg_spd_protocol::shm;
+use postgres::{Client, Config, NoTls};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::{Mode, Options, process, results::write_json};
+
+pub struct Fixture {
+    root: Option<TempDir>,
+    bin: PathBuf,
+    output: PathBuf,
+    postgres: Option<Child>,
+    service: Option<Child>,
+    pub mode: Mode,
+}
+
+impl Fixture {
+    pub fn new(options: &Options, output: &Path, bin: &Path, mode: Mode) -> Result<Self> {
+        let root = tempfile::Builder::new()
+            .prefix("bench.")
+            .tempdir_in(&options.work_root)?;
+        ensure!(
+            root.path().as_os_str().as_bytes().len() < 70,
+            "work root is too long for private IPC/socket paths"
+        );
+        let fixture = Self {
+            root: Some(root),
+            bin: bin.to_owned(),
+            output: output.to_owned(),
+            postgres: None,
+            service: None,
+            mode,
+        };
+        for name in ["socket", "tablespace", "ipc", "store"] {
+            let path = fixture.path().join(name);
+            fs::create_dir(&path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(fixture)
+    }
+
+    pub fn path(&self) -> &Path {
+        self.root.as_ref().expect("owned fixture").path()
+    }
+
+    pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
+        process::run(
+            Command::new(self.bin.join("initdb"))
+                .arg("-D")
+                .arg(self.path().join("data"))
+                .args([
+                    "-U",
+                    "spd_bench",
+                    "--auth-local=trust",
+                    "--auth-host=reject",
+                    "--encoding=UTF8",
+                    "--locale=C",
+                    "--data-checksums",
+                ]),
+            &self.output,
+            "initdb",
+            Duration::from_secs(60),
+            stop,
+        )?;
+        let mut config = OpenOptions::new()
+            .append(true)
+            .open(self.path().join("data/postgresql.conf"))?;
+        writeln!(
+            config,
+            "\n\
+            listen_addresses = ''\n\
+            unix_socket_directories = {}\n\
+            port = 54339\n\
+            io_method = 'sync'\n\
+            shared_buffers = '4MB'\n\
+            work_mem = '1MB'\n\
+            maintenance_work_mem = '16MB'\n\
+            max_connections = 12\n\
+            max_parallel_workers_per_gather = 0\n\
+            autovacuum = off\n\
+            fsync = on\n\
+            full_page_writes = on\n\
+            synchronous_commit = on\n\
+            wal_level = replica\n\
+            max_wal_senders = 0\n\
+            checkpoint_timeout = '30s'\n\
+            max_wal_size = '256MB'\n\
+            log_checkpoints = on\n\
+            shared_preload_libraries = {}\n",
+            quote(self.path().join("socket").to_str().context("socket path")?),
+            quote(if self.mode == Mode::Md { "" } else { "pg_spd" })
+        )?;
+        drop(config);
+        self.start_pg(stop)?;
+        let mut client = self.connect()?;
+        if self.mode != Mode::Md {
+            client.batch_execute("CREATE EXTENSION pg_spd")?;
+        }
+        let tablespace: String = client
+            .query_one(
+                "SELECT quote_literal($1::text)",
+                &[&self
+                    .path()
+                    .join("tablespace")
+                    .to_str()
+                    .context("tablespace path")?],
+            )?
+            .get(0);
+        client.batch_execute(&format!(
+            "CREATE TABLESPACE bench_target LOCATION {tablespace}"
+        ))?;
+        if matches!(self.mode, Mode::MdAdapter | Mode::FileService) {
+            let oid: String = client
+                .query_one(
+                    "SELECT oid::text FROM pg_tablespace WHERE spcname = 'bench_target'",
+                    &[],
+                )?
+                .get(0);
+            client.batch_execute(&format!("ALTER SYSTEM SET pg_spd.tablespace_oid = '{oid}'"))?;
+            if self.mode == Mode::FileService {
+                let identity: String = client
+                    .query_one(
+                        "SELECT system_identifier::text FROM pg_control_system()",
+                        &[],
+                    )?
+                    .get(0);
+                self.start_service(options, &identity, stop)?;
+                client.query_one(
+                    "SELECT pg_spd_service_ping($1)",
+                    &[&self.path().join("ipc").to_str().context("IPC path")?],
+                )?;
+                let directory: String = client
+                    .query_one(
+                        "SELECT quote_literal($1::text)",
+                        &[&self.path().join("ipc").to_str().context("IPC path")?],
+                    )?
+                    .get(0);
+                client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
+                client.batch_execute(&format!(
+                    "ALTER SYSTEM SET pg_spd.ipc_directory = {directory}"
+                ))?;
+            }
+            drop(client);
+            self.stop_pg()?;
+            self.start_pg(stop)?;
+        }
+        let mut client = self.connect()?;
+        let settings: Vec<Value> = client
+            .query(
+                "SELECT name, setting, unit, source FROM pg_settings ORDER BY name",
+                &[],
+            )?
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row.get::<_, String>(0), "setting": row.get::<_, String>(1),
+                    "unit": row.get::<_, Option<String>>(2), "source": row.get::<_, String>(3),
+                })
+            })
+            .collect();
+        write_json(&self.output.join("settings.json"), &settings)?;
+        process::run(
+            self.pgbench().args([
+                "-i",
+                "-s",
+                "1",
+                "-I",
+                "tgp",
+                "--tablespace=bench_target",
+                "--index-tablespace=bench_target",
+            ]),
+            &self.output,
+            "load",
+            Duration::from_secs(120),
+            stop,
+        )?;
+        for sql in [
+            "VACUUM (ANALYZE) pgbench_accounts",
+            "VACUUM (ANALYZE) pgbench_branches",
+            "VACUUM (ANALYZE) pgbench_tellers",
+            "VACUUM (ANALYZE) pgbench_history",
+            "CHECKPOINT",
+        ] {
+            client.batch_execute(sql)?;
+        }
+        self.verify()?;
+        Ok(())
+    }
+
+    pub fn connect(&self) -> Result<Client> {
+        Ok(Config::new()
+            .host_path(self.path().join("socket"))
+            .port(54339)
+            .user("spd_bench")
+            .dbname("postgres")
+            .connect_timeout(Duration::from_secs(2))
+            .options("-c statement_timeout=30000 -c lock_timeout=10000")
+            .connect(NoTls)?)
+    }
+
+    pub fn pgbench(&self) -> Command {
+        let mut command = Command::new(self.bin.join("pgbench"));
+        command.arg("-h").arg(self.path().join("socket")).args([
+            "-p",
+            "54339",
+            "-U",
+            "spd_bench",
+            "-d",
+            "postgres",
+        ]);
+        command
+    }
+
+    fn start_pg(&mut self, stop: &AtomicBool) -> Result<()> {
+        let log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.output.join("postgres.log"))?;
+        self.postgres = Some(
+            Command::new(self.bin.join("postgres"))
+                .arg("-D")
+                .arg(self.path().join("data"))
+                .env("LC_ALL", "C")
+                .env_remove("PGOPTIONS")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log))
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            ensure!(!stop.load(Ordering::Relaxed), "benchmark interrupted");
+            ensure!(
+                self.postgres
+                    .as_mut()
+                    .expect("postgres child")
+                    .try_wait()?
+                    .is_none(),
+                "PostgreSQL exited; see postgres.log"
+            );
+            match self.connect() {
+                Ok(_) => return Ok(()),
+                Err(error) => ensure!(
+                    Instant::now() < deadline,
+                    "PostgreSQL readiness timeout: {error:#}"
+                ),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn start_service(
+        &mut self,
+        options: &Options,
+        identity: &str,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        process::run(
+            Command::new(&options.service)
+                .arg("init")
+                .arg(self.path().join("store"))
+                .arg(identity),
+            &self.output,
+            "service-init",
+            Duration::from_secs(30),
+            stop,
+        )?;
+        let log = File::create(self.output.join("service.log"))?;
+        self.service = Some(
+            Command::new(&options.service)
+                .arg("serve")
+                .arg(self.path().join("store"))
+                .arg(self.path().join("ipc"))
+                .arg(identity)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log))
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            ensure!(!stop.load(Ordering::Relaxed), "benchmark interrupted");
+            ensure!(
+                self.service
+                    .as_mut()
+                    .expect("service child")
+                    .try_wait()?
+                    .is_none(),
+                "service exited; see service.log"
+            );
+            if fs::read_to_string(self.output.join("service.log"))?
+                .contains("shared-memory service ready ")
+            {
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "service readiness timeout");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub fn snapshot(&self) -> Result<Value> {
+        let mut client = self.connect()?;
+        let mut snapshot = serde_json::Map::new();
+        for (key, query) in [
+            (
+                "database",
+                "SELECT row_to_json(s)::text FROM pg_stat_database s WHERE datname=current_database()",
+            ),
+            ("wal", "SELECT row_to_json(s)::text FROM pg_stat_wal s"),
+            (
+                "checkpointer",
+                "SELECT row_to_json(s)::text FROM pg_stat_checkpointer s",
+            ),
+            ("io", "SELECT json_agg(s)::text FROM pg_stat_io s"),
+        ] {
+            let raw: String = client.query_one(query, &[])?.get(0);
+            snapshot.insert(key.into(), serde_json::from_str(&raw)?);
+        }
+        let smgr = if self.mode == Mode::Md {
+            json!({"value": null, "reason": "extension not loaded in md baseline"})
+        } else {
+            let raw: String = client
+                .query_one("SELECT json_agg(s)::text FROM pg_spd_smgr_stats() s", &[])?
+                .get(0);
+            serde_json::from_str(&raw)?
+        };
+        snapshot.insert("smgr".into(), smgr);
+        Ok(Value::Object(snapshot))
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let mut client = self.connect()?;
+        let valid: bool = client.query_one(
+            "SELECT count(*)=100000 AND sum(aid)=5000050000 AND sum(abalance)=0 FROM pgbench_accounts", &[],
+        )?.get(0);
+        ensure!(valid, "pgbench account contents changed or are incomplete");
+        let rows = client.query(
+            "SELECT c.relname, c.reltablespace = t.oid, pg_relation_filepath(c.oid) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace \
+             CROSS JOIN pg_tablespace t WHERE n.nspname='public' AND t.spcname='bench_target' \
+             AND c.relname LIKE 'pgbench_%' AND c.relkind IN ('r','i')",
+            &[],
+        )?;
+        ensure!(
+            rows.len() == 7,
+            "expected four pgbench tables and three primary keys"
+        );
+        for row in rows {
+            let name: String = row.get(0);
+            ensure!(row.get::<_, bool>(1), "{name} not in target tablespace");
+            let path: String = row.get(2);
+            ensure!(
+                self.path().join("data").join(path).try_exists()?
+                    != (self.mode == Mode::FileService),
+                "{name} has unexpected md file placement"
+            );
+        }
+        if matches!(self.mode, Mode::MdAdapter | Mode::FileService) {
+            let reads: i64 = client
+                .query_one(
+                    "SELECT sum(calls)::bigint FROM pg_spd_smgr_stats() WHERE operation IN ('readv','startreadv')",
+                    &[],
+                )?
+                .get(0);
+            ensure!(reads > 0, "no routed read callbacks observed");
+        }
+        Ok(())
+    }
+
+    fn stop_pg(&mut self) -> Result<()> {
+        if let Some(child) = self.postgres.as_mut() {
+            if child.try_wait()?.is_none() {
+                let mut control = process::spawn(
+                    Command::new(self.bin.join("pg_ctl"))
+                        .arg("-D")
+                        .arg(self.root.as_ref().expect("fixture").path().join("data"))
+                        .args(["-m", "fast", "-w", "-t", "10", "stop"]),
+                    &self.output,
+                    "stop",
+                )?;
+                let result = process::wait(&mut control, Duration::from_secs(15));
+                if result.is_err() && control.try_wait()?.is_none() {
+                    control.kill()?;
+                    control.wait()?;
+                }
+                ensure!(result?.success(), "pg_ctl stop failed; see stop.stderr");
+            }
+            let status = process::wait(child, Duration::from_secs(5))?;
+            self.postgres = None;
+            ensure!(status.success(), "PostgreSQL shutdown failed: {status}");
+        }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, preserve: bool) -> Result<Option<PathBuf>> {
+        self.stop_pg()?;
+        if let Some(child) = self.service.as_mut() {
+            if child.try_wait()?.is_none() {
+                // This child exclusively owns this fixture's store and namespace.
+                ensure!(
+                    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) } == 0,
+                    "service SIGTERM: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            let status = process::wait(child, Duration::from_secs(10))?;
+            self.service = None;
+            ensure!(status.success(), "service shutdown failed: {status}");
+        }
+        if self.mode == Mode::FileService {
+            let ipc_directory = self.path().join("ipc");
+            shm::cleanup_endpoint(&ipc_directory)?;
+            let config = shm::endpoint_config(&ipc_directory)?;
+            let mut occupied = false;
+            Node::<ipc::Service>::list(&config, |_| {
+                occupied = true;
+                CallbackProgression::Stop
+            })
+            .map_err(std::io::Error::other)?;
+            ensure!(!occupied, "private IPC namespace still occupied");
+            // All owned children and clients are gone; this namespace cannot have live users.
+            unsafe { iceoryx2::testing::remove_global_mgmt_segment::<ipc::Service>(&config) }
+                .map_err(std::io::Error::other)?;
+        }
+        let root = self.root.take().expect("owned fixture");
+        if preserve {
+            Ok(Some(root.keep()))
+        } else {
+            root.close()?;
+            Ok(None)
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if self.root.is_some()
+            && let Err(error) = self.finish(true)
+        {
+            let root = self.root.take().map(TempDir::keep);
+            eprintln!("benchmark cleanup failed: {error:#}; retained fixture: {root:?}");
+        }
+    }
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}

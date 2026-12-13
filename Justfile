@@ -93,4 +93,19 @@ storage-test:
 smgr-test: install
     PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
 
-check: fmt-check lint storage-test test smgr-test
+bench-build:
+    cargo build --package pg_spd_bench --package pg_spd_io --locked
+
+bench-test:
+    cargo test --package pg_spd_bench --locked
+
+bench-smoke: bench-build
+    cargo run --package pg_spd_bench --locked -- --pg-config "{{pg_config}}" --modes md,md-preload,md-adapter,file-service --seconds 2 --warmup 1
+
+bench-attribution queries="1": bench-build
+    cargo run --package pg_spd_bench --locked -- --pg-config "{{pg_config}}" --modes md,file-service --seconds 10 --warmup 2 --repetitions 3 --attribution-samples 32 --queries-per-transaction "{{queries}}"
+
+bench-lifecycle-test: bench-build
+    PG_SPD_BENCH_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_bench --test smoke --locked -- --ignored
+
+check: fmt-check lint storage-test bench-test test smgr-test

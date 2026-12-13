@@ -1,0 +1,440 @@
+# Benchmark infrastructure
+
+## Status and objective
+
+The first runner milestone is implemented in `crates/bench`. It performs bounded,
+scale-1 pgbench select-only comparisons with isolated PostgreSQL/service fixtures,
+raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
+It is a smoke harness, not a published performance result. The remaining
+sections describe the target infrastructure; limitations of the initial runner
+are listed below. SPDK is not implemented.
+
+Measure the cost of the PostgreSQL adapter, shared-memory service, and durability
+policy separately before optimizing. Answer:
+
+- How do transaction throughput and latency compare with PostgreSQL's md path?
+- What changes when reads hit shared buffers versus requiring storage?
+- How much CPU, memory, copying, queueing, and synchronization does the service
+  add?
+- How much write work remains after the timed transactions finish?
+
+Benchmarks do not replace the recovery suite or prove power-loss durability.
+See the [architecture](spdk-page-io-design.md),
+[service restrictions](storage-service.md#restricted-postgresql-storage-mode),
+and [physical storage contract](storage-backend.md).
+
+## Run the initial smoke milestone
+
+Use the repo-local patched PostgreSQL and installed extension:
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+just install
+just bench-smoke
+```
+
+`just bench-smoke` builds the debug runner/service before starting any fixture,
+then sequentially exercises `md`, `md-preload`, `md-adapter`, and `file-service`.
+Each uses one client, one second of warmup, and two seconds of measurement.
+The runner itself never builds or installs software.
+
+For an explicitly configured read-only run after `just bench-build`:
+
+```sh
+cargo run --package pg_spd_bench --locked -- \
+    --pg-config "$PWD/.pgrx/pg19/bin/pg_config" \
+    --modes md,file-service --clients 2 --warmup 2 --seconds 10 \
+    --repetitions 3 --seed 42
+```
+
+Clap generates `--help`, `--version`, and argument validation/usage messages.
+Use `--help` for all options. `--service` selects an explicit service executable;
+otherwise it must be beside the runner. `--output` must name a new result
+directory, and `--work-root` selects the parent of temporary fixtures. Defaults
+are under `.pgrx/`; work paths must remain short for IPC and Unix sockets.
+The output directory is printed even after suite failure.
+
+`just bench-attribution` runs three sequential 10-second md/file-service pairs
+with two seconds of warmup, reversing mode order on the second repetition.
+After the timed SQL, final checkpoint, and verification, the service cases also
+record 32 samples per phase in `attribution.json`:
+
+- Fresh client setup including `Hello`, and client teardown measured separately.
+- `Ping` using one persistent client.
+- Logical EOF lookup using that client.
+- An 8 KiB read of the same page after an untimed read.
+
+Select the sample count with `--attribution-samples 0..256` (default 0, disabled).
+The probes have a 60-second overall budget and five-second exchange timeouts.
+They run serially and never retry failed operations. Each phase preserves raw
+samples as well as mean and percentile summaries. These are standalone
+`EventWait` client round-trips, not measurements of PostgreSQL's `PgWait` or
+server execution alone. Setup includes handshake work; persistent read timing
+includes IPC, worker dispatch, copies, and content verification. Do not subtract
+percentiles to manufacture a server/device timing breakdown.
+
+For a transaction-lifetime diagnostic, run `just bench-attribution 32`, or set
+`--queries-per-transaction 1..64` explicitly. The default 1 preserves pgbench's
+built-in select-only workload. Larger values use a saved `workload.sql` containing
+one `BEGIN`/`COMMIT` around that many independently randomized point reads. Both
+md and the service run the same grouped script. This amortizes transaction-scoped
+setup, including the service client cache, without changing production code.
+
+Grouped runs report both transaction TPS and point reads per second
+(`TPS * queries_per_transaction`). Latency percentiles still describe whole
+transactions, not individual reads. Grouped and ungrouped TPS are not comparable
+units of SQL work; use point-read throughput and retain both labels. Grouping
+also changes transaction/statement overhead, so it is a controlled diagnostic,
+not proof that all improvement comes from one implementation detail.
+
+Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,
+1-5 repetitions, a fixed scale-1 permanent dataset, and 64 MiB of output per
+case. Disk preflight reserves space for the fixture and bounded case logs.
+PostgreSQL uses 4 MiB shared buffers, one pgbench worker, prepared queries,
+no parallel query or autovacuum, and the durability/checkpoint settings below.
+Mode order reverses on alternate repetitions. All modes use fresh data.
+Failed fixtures are stopped and retained; successful fixtures are removed.
+The suite stops at its first unsuccessful case instead of accumulating failed
+datasets across repetitions. Unstarted cases are not CSV rows.
+
+The initial runner records binary hashes/revisions, host information, resolved
+PostgreSQL settings, routing/content checks, raw transaction latencies and
+percentiles, SQL statistics snapshots, and final-checkpoint timing.
+TPS is pgbench's value excluding initial connection time; transaction wall time
+also includes child startup/exit detection. Checkpoint timing excludes opening
+the control connection, and transaction-plus-checkpoint time sums those two
+phases without statistics-collection time.
+Case directories currently use `<mode>/select-only-<clients>-<repetition>/`.
+CSV has one row per attempted case; `result.json` includes failure reasons and
+retained fixture paths. A suite manifest starts as incomplete, and failures
+produce a nonzero exit. SIGINT/SIGTERM requests owned cleanup.
+
+Not implemented yet: write/scan workloads, capacity configuration, cache-profile
+selection, process CPU/RSS sampling, physical-allocation tracking, query-plan
+capture, derived SQL counter deltas, and detailed IPC/queue/barrier timing.
+Missing resource/timing instrumentation is explicitly marked in the manifest.
+SQL statistics are asynchronous snapshots, not exact per-request measurements.
+Do not use the initial runner to claim sustained-write or device-cold performance.
+
+`just bench-test` runs the small unit tests. `just bench-lifecycle-test` is an
+opt-in real-fixture test covering successful md/service runs, service setup
+failure, and interruption during measurement. It imposes no TPS threshold.
+
+## Comparison modes
+
+Run one mode at a time on the same host and storage placement:
+
+| Mode | PostgreSQL and routing | Purpose |
+| --- | --- | --- |
+| `md` | Patched PostgreSQL, no extension preload, normal md tablespace | Primary baseline |
+| `md-preload` | Same binary, extension preloaded, routing disabled | Preload/hook overhead |
+| `md-adapter` | Same binary, selected tablespace routed through the md wrapper; `pg_spd.sync_reads=off` | Adapter/counter overhead |
+| `file-service` | Same binary, selected tablespace served by `pg_spd_io` | Complete current implementation |
+| `spdk-service` | Future SPDK backend behind the same contract | Add only after implementation and correctness gates |
+
+The primary `md` baseline isolates the storage changes but is not an unpatched
+upstream build. A separate optional upstream baseline must use the recorded
+PostgreSQL base revision, matching configure/compiler options and settings.
+Label it explicitly; do not call the patched baseline an upstream measurement.
+
+Keep the SQL, dataset seed, client count, connection protocol, storage device,
+filesystem/mount options, WAL placement, and cache preparation identical.
+Record all intentional differences. Use `io_method=sync` in the primary
+comparison because the service requires it; an md worker-AIO comparison is a
+separate experiment, not a replacement baseline.
+
+### Durability is part of the result
+
+All modes keep checksums, `fsync=on`, `full_page_writes=on`,
+`synchronous_commit=on`, `wal_level=replica`, and `max_wal_senders=0`.
+WAL remains on ordinary local storage.
+
+Matching these settings does not make the page-write policies equivalent.
+The file service synchronizes mutations before acknowledging them, including
+prepared existing-page writes; md normally defers relation-file durability to
+checkpoint processing. This is stronger page-write behavior, not stronger SQL
+commit semantics than PostgreSQL's WAL-based guarantees. Do not disable service
+barriers to make a chart look comparable.
+
+Report transaction-phase performance and the time/bytes needed for a final
+`CHECKPOINT` separately. Also report elapsed transaction-plus-final-checkpoint
+time for write runs. Neither short transactions nor a high TPS number prove
+that substantial service page writes occurred. A future equal-policy
+microbenchmark can isolate IPC cost without changing production semantics.
+
+## Runner and ownership
+
+The Rust workspace binary, `pg_spd_bench`, drives the installed
+PostgreSQL tools, `pgbench`, and service as child processes. Reuse the existing
+`postgres`, `tempfile`, and error-handling conventions. Extract only genuinely
+shared cluster-ownership helpers from the lifecycle harness when needed;
+do not invoke the correctness test suite as a timed benchmark.
+
+The runner accepts explicit PostgreSQL/service binary paths, mode, workload,
+seed, clients, cache profile, durations, repetitions, work/result roots, and
+resource budgets. It resolves binaries once, records their versions and build
+identities, and never builds, downloads dependencies, or installs software
+inside a measured run. The initial subset of options and Justfile recipes is
+described above; the full option/measurement set remains a later milestone.
+
+Each repetition owns a fresh cluster, database, dedicated tablespace, store,
+private IPC namespace, and short private Unix-socket directory. Use no TCP
+listener. Create the database and tablespace before enabling service admission
+restrictions, then bind the store to the actual cluster system identifier.
+Route both heap tables and indexes; TOAST follows its table. Never switch an
+existing populated tablespace between md and service modes.
+
+Use the [documented service startup sequence](storage-service.md#restricted-postgresql-storage-mode).
+Check PostgreSQL readiness and an actual service exchange before loading data.
+On restart, start/reopen the service before PostgreSQL can recover external
+relations. Never replace a live service transparently or retry uncertain SQL
+mutations. Ordinary pgbench connections persist for the run; connection-per-
+transaction mode is a separately labeled experiment.
+
+On completion or interruption, stop the owned load generator and monitors,
+stop PostgreSQL, then drain/stop the service. Target recorded child processes
+only. Verify exit before deleting only the exact owned temporary paths. If
+shutdown fails, retain the fixture and report its path. Keep diagnostic logs
+and an incomplete result record even when setup fails.
+
+## Resource and capacity preflight
+
+Run sequentially by default. Never evict another project's cache, change global
+kernel settings, rebind devices, or stop unrelated processes. Require explicit
+operator authorization for any future dedicated-device hardware experiment.
+Use bounded build concurrency outside measurement and bound monitor/log output.
+
+The current service CLI has fixed limits, not capacity flags:
+
+| Limit | Current value |
+| --- | --- |
+| Aggregate object capacity | 64 MiB, including metadata and retained objects |
+| Allocation unit | 32 KiB |
+| Physical objects | 256, including metadata object zero |
+| Relation-fork identities | 128, including tombstones |
+| Journal records | 4,096, without compaction |
+| Service clients | 8 total, including background/recovery clients |
+| File page workers | 2, plus one housekeeping slot |
+| Payload per request | 256 KiB |
+
+Limits come from the [service defaults](../crates/io/src/lib.rs) and
+[transport contract](storage-service.md). Drop/truncate does not reclaim the
+physical allocation or journal budget. Repeatedly initializing pgbench tables
+in the same store is not a valid reset strategy.
+
+Before each case, budget the dataset, indexes, TOAST, allocation rounding,
+journal, write growth, WAL, logs, temporary files, and free-disk reserve.
+Account for peak memory across PostgreSQL, the service, pgbench, monitors, and
+the OS cache; `work_mem` can be used multiple times per query/backend.
+Start SQL runs with 1, 2, and 4 clients, reserving service slots for background
+activity. Eight pgbench clients are not automatically a supported configuration.
+Disable parallel query in the initial comparison to avoid hidden client demand.
+
+Initial read-only cases can use pgbench scale 1, subject to measured capacity
+validation. Scale 1 is not a guarantee that a sustained write run fits.
+Before larger or sustained-write benchmarks, add explicit, bounded service
+capacity/journal configuration, preserve defaults, and validate exact settings
+on reopen. Do not silently enlarge compiled-in limits or shrink the workload.
+If the requested case cannot fit, mark it blocked before timing.
+
+Use the debug/assertion-enabled development PostgreSQL build only for smoke
+validation unless clearly labeled. Publish performance results from a separately
+prepared optimized PostgreSQL build with recorded configure options and Rust
+release binaries. All comparison modes must use matching build profiles.
+Do not overwrite another project's installation to prepare those binaries.
+
+## Dataset and workloads
+
+Use the selected build's `pgbench`, with fixed seeds, client count, worker count,
+and query protocol. Start with one pgbench worker thread for the small client
+matrix; record it and check load-generator CPU before increasing it.
+Initialize permanent tables using both `--tablespace` and `--index-tablespace`
+pointing to the owned target. Do not use unlogged tables.
+
+Run explicit `VACUUM (ANALYZE)` after loading, outside timing, then use
+`pgbench -n` to avoid implicit preparation between cases. The initial controlled
+profile disables autovacuum equally in all modes and bounds test length and
+growth; it is not a production steady-state configuration. Add a separately
+labeled autovacuum-enabled soak profile later. Never disable checkpoints to
+hide writes.
+
+| Workload | Driver | What it measures |
+| --- | --- | --- |
+| Point reads | pgbench select-only (`-S`) | Indexed lookup and transaction overhead |
+| Read scan | Fixed custom SQL over a recorded row range | Sequential page reads and batching |
+| Updates | pgbench simple-update (`-N`) | Existing-row updates, WAL, and checkpoint interaction |
+| Mixed | pgbench built-in default workload | Multi-table updates, insert growth, and lock contention |
+| Bulk load | Timed initialization/COPY as its own case | Extension, allocation, and lifecycle cost |
+| Checkpoint | Explicit checkpoint after a recorded write phase | Remaining persistence cost |
+
+Record query scripts and hashes, schema/index definitions, row counts, seed,
+and query plans. Restore the same logical starting dataset by fresh load for
+every repetition; never time provisioning as part of transaction throughput.
+For writes, record both the starting state and the changes made by warmup.
+Reject unexpected sequential/index-plan differences or report them as a
+separate experiment rather than attributing them solely to storage.
+
+### Cache profiles
+
+- **Shared-buffer-resident:** warm the target working set and verify hits with
+  buffer statistics. A 32 MiB `shared_buffers` setting is a small initial
+  candidate, not evidence that the chosen workload fits.
+- **Shared-buffer misses, OS cache uncontrolled:** use a working set larger than
+  `shared_buffers` (initial candidate 4 MiB), or restart PostgreSQL. Verify real
+  read activity. The file backend can still hit the kernel page cache.
+- **Device-read experiment:** optional on a dedicated host with an explicitly
+  controlled cache procedure or safely budgeted larger dataset. Not part of
+  shared-machine defaults.
+
+A restart clears PostgreSQL buffers, not the OS/device caches. Never label it
+device-cold. A repeated scan of a tiny dataset is not a storage benchmark.
+For a one-pass first-read experiment, skip warmup deliberately and report that
+protocol separately from steady-state read runs.
+
+## Execution protocol
+
+The smallest smoke profile uses one client, brief warmup, and a 10-second
+measurement; it checks runner behavior only and makes no performance claim.
+The normal profile starts with 30 seconds warmup, 60 seconds measurement, and
+at least three independent repetitions per mode/case. Keep durations configurable
+within approved resource budgets; insufficient runs remain exploratory.
+
+For each repetition:
+
+1. Capture environment/build manifests, validate budgets, and create the fixture.
+2. Load, vacuum/analyze, and checkpoint the identical starting dataset.
+3. Verify tablespace placement, expected row contents, and routing.
+4. Apply the declared cache preparation, then run untimed warmup when applicable.
+5. Capture starting counters, launch bounded monitors, and run timed pgbench.
+6. Capture ending counters and transaction logs before an explicitly timed final
+   checkpoint; capture another snapshot afterward.
+7. Verify row/accounting invariants, stop the fixture, and finalize results.
+
+Use an explicit checkpoint policy, initially `checkpoint_timeout=30s` and
+`max_wal_size=256MB`, identically in all modes and included in disk preflight.
+These are starting values, not a hard WAL-space cap. Sustained-write reports
+require observed checkpoint/page-write activity during measurement; extend
+measurement within budget or mark the run too short. Report any checkpoint
+already in progress when the final checkpoint begins.
+
+For read runs, hold warmup and measurement data selection constant. For write
+runs, keep warmup identical and record post-warmup counts. Alternate or seed-
+randomize mode order across repetitions to reduce thermal/cache order bias.
+Record actual order and host load; never run variants concurrently.
+
+Service routing evidence includes selected relation/index tablespace OIDs,
+positive relevant `pg_spd_smgr_stats()` deltas, and absence of md data files for
+the selected service relations. Counters report attempts/requested blocks,
+not proof that every operation succeeded. They are cumulative across processes
+and reset on restart: take snapshots rather than assuming a reset function.
+Warm-buffer read runs may legitimately show no read callback delta; verify
+external data through an untimed buffer-miss probe before cache preparation.
+
+Do not call filesystem-based SQL size functions in service mode; they are
+explicitly rejected. Use analyzed catalog estimates, store-aware logical sizes
+when available, and separately labeled physical allocation from owned paths.
+Do not present allocated bytes as logical EOF or count unrelated files as data.
+
+## Measurements and result format
+
+Persist raw stdout/stderr and source samples before deriving summaries.
+Use monotonic timing for phases and timestamps for correlating logs.
+
+| Area | Required measurements |
+| --- | --- |
+| Transactions | Successful transactions, elapsed time, TPS, errors/retries, latency p50/p95/p99 |
+| PostgreSQL | Settings, database/buffer/I/O statistics, WAL bytes, checkpoint count/time, smgr snapshots where available |
+| Resources | PostgreSQL process-group CPU/RSS, service CPU/RSS, pgbench CPU/RSS, host memory pressure/load |
+| Storage | Owned allocated bytes, filesystem free space, device I/O/latency when accessible; note unrelated device traffic |
+| Completion | Final checkpoint duration, total transaction-plus-checkpoint time, post-run correctness checks |
+
+The PostgreSQL process accounting includes backends and background processes,
+not just the postmaster. Report service CPU separately and combined with
+PostgreSQL, with the CPU-percentage convention stated. Report pgbench/monitor
+cost separately. Summed process RSS double-counts shared mappings; label it,
+and prefer proportional/cgroup accounting when already available without
+changing host policy. Do not claim device I/O from shared-buffer misses alone.
+
+Use unaggregated pgbench transaction logs for latency percentiles in the
+initial small runs; record logging configuration identically in every mode.
+Bound disk usage before starting and place result logs away from tested storage
+when available. Sampling must be explicit, preserve the sampling rate, and
+mark percentiles as estimates. Do not average per-worker or per-run percentiles.
+Report each repetition and median/range of run-level metrics; preserve raw logs
+for any pooled calculation. Failed/omitted latency samples must not disappear
+from error counts.
+
+Start with existing SQL counters, pgbench logs, and low-frequency Linux process
+sampling. Optional `pidstat`, `iostat`, tracing, or privileged tools must be
+detected explicitly, not installed or enabled automatically. Mark unavailable
+optional metrics; fail when a required metric cannot be collected.
+
+The probes above expose aggregate connect/Hello and round-trip timings only.
+Separating transport setup from Hello, IPC wait, queue wait, execution, copying,
+and barrier time remains future instrumentation. Use bounded counters/histograms
+and measure instrumentation overhead when adding that breakdown. Do not infer
+it by subtracting unrelated end-to-end percentile measurements.
+
+Proposed output under a git-ignored run directory inside `.pgrx/`:
+
+```text
+bench-results/<run-id>/
+  manifest.json
+  results.csv
+  <mode>/<workload>/<clients>/<repetition>/
+    result.json
+    postgres.log
+    service.log
+    pgbench.stdout
+    pgbench.stderr
+    transactions.*
+    stats-before.json
+    stats-after.json
+    stats-after-checkpoint.json
+    resources.csv
+```
+
+Keep live IPC/socket paths short and separate from nested result paths.
+The default work root can also be inside `.pgrx/`, but accept separate explicit
+roots to control placement. Never check generated datasets or results into git.
+
+`manifest.json` has a schema version and records parent/submodule SHAs and dirty
+state, binary identities/profiles, Rust/PostgreSQL/service versions, OS/kernel,
+CPU/RAM, filesystem/device placement, resolved settings/limits, scripts/seeds,
+phase durations, repetitions/order, cache policy, and collector availability.
+Redact connection secrets; benchmarks need only private local credentials.
+
+Each `result.json` includes its manifest/case identity, status
+(`ok`, `failed`, `blocked`, or `incomplete`), phase timings, transaction
+counts/latencies, counter deltas, final-checkpoint metrics, correctness outcome,
+and explicit failure/missing-metric reasons. Unknown metrics are null with a
+reason, never zero. `results.csv` contains one row per repetition, including
+unsuccessful cases; publish comparisons only between matching successful cases.
+
+## Failure handling and delivery gates
+
+SQL errors, transport timeouts, service fencing/replacement, capacity exhaustion,
+unexpected child exit, failed correctness checks, or missing required samples
+make the case unsuccessful. Stop the measurement, preserve evidence, and return
+nonzero for an unsuccessful requested suite. Never silently retry, fall back
+to md, shorten the run, or report a partial run as successful. A failing
+repetition remains visible even if a later explicitly requested rerun succeeds.
+
+Deliver in stages:
+
+1. **Runner smoke:** owned lifecycle, manifests, pgbench execution, raw logs,
+   result/error records, and cleanup tests. Demonstrate setup failure and
+   interrupted-run retention without orphan processes.
+2. **File comparison:** capacity configuration/preflight, all current modes,
+   cache profiles, 1/2/4-client matrix, write/checkpoint accounting, and
+   correctness/routing checks. Publish reproducible commands and initial data,
+   not a promised speedup.
+3. **Attribution:** controlled direct-engine versus IPC microbenchmarks using
+   identical request sizes and flush policies, plus optional timing counters.
+4. **SPDK:** rerun the same applicable workloads and recovery gates, label
+   file-backed bdev versus real hardware, and include reactor polling CPU.
+
+CI should run only a small opt-in smoke case with bounded resources, no timing
+thresholds, and no device privileges. Performance comparisons belong on a
+recorded, sufficiently quiet host; regression thresholds require an established
+variance baseline, not a single noisy CI run.

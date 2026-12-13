@@ -1,0 +1,197 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use tempfile::TempDir;
+
+struct Run {
+    child: Child,
+    root: Option<TempDir>,
+}
+
+impl Run {
+    fn new(modes: &str, seconds: &str, service: &Path) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let log = fs::File::create(root.path().join("runner.log"))?;
+        let child = Command::new(env!("CARGO_BIN_EXE_pg_spd_bench"))
+            .arg("--pg-config")
+            .arg(
+                env::var_os("PG_SPD_BENCH_TEST_PG_CONFIG")
+                    .context("select the installed patched pg_config")?,
+            )
+            .arg("--service")
+            .arg(service)
+            .arg("--output")
+            .arg(root.path().join("results"))
+            .arg("--work-root")
+            .arg(root.path().join("work"))
+            .args([
+                "--modes",
+                modes,
+                "--seconds",
+                seconds,
+                "--warmup",
+                "1",
+                "--clients",
+                "2",
+            ])
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log))
+            .spawn()?;
+        Ok(Self {
+            child,
+            root: Some(root),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.root.as_ref().expect("owned test root").path()
+    }
+
+    fn result(&self, mode: &str) -> PathBuf {
+        self.path()
+            .join("results")
+            .join(mode)
+            .join("select-only-2-1")
+    }
+
+    fn wait(&mut self) -> Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(status);
+            }
+            ensure!(Instant::now() < deadline, "benchmark child timed out");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn retained_fixture(&self) -> Result<()> {
+        let result: Value =
+            serde_json::from_slice(&fs::read(self.result("file-service").join("result.json"))?)?;
+        ensure!(
+            result["status"] == "failed",
+            "failed case was reported as successful"
+        );
+        let fixture = Path::new(
+            result["fixture_path"]
+                .as_str()
+                .context("missing retained fixture path")?,
+        );
+        ensure!(
+            fixture.starts_with(self.path().join("work")),
+            "fixture escaped test root"
+        );
+        ensure!(fixture.is_dir(), "failed fixture was not retained");
+        ensure!(
+            !fixture.join("data/postmaster.pid").exists(),
+            "PostgreSQL was left running"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let outcome = (|| -> Result<()> {
+            if self.child.try_wait()?.is_none() {
+                ensure!(
+                    unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) } == 0,
+                    "could not interrupt runner: {}",
+                    std::io::Error::last_os_error()
+                );
+                self.wait()?;
+            }
+            let work = self.path().join("work");
+            if work.is_dir() {
+                for entry in fs::read_dir(work)? {
+                    ensure!(
+                        !entry?.path().join("data/postmaster.pid").exists(),
+                        "live fixture retained"
+                    );
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            let path = self.root.take().expect("owned test root").keep();
+            eprintln!(
+                "benchmark test cleanup: {error:#}; keeping {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires installed patched PostgreSQL, extension, and pg_spd_io; run just bench-lifecycle-test"]
+fn owned_success_setup_failure_and_interruption() -> Result<()> {
+    let service = Path::new(env!("CARGO_BIN_EXE_pg_spd_bench")).with_file_name("pg_spd_io");
+    let mut success = Run::new("md,file-service", "1", &service)?;
+    ensure!(
+        success.wait()?.success(),
+        "smoke benchmark failed; see {}",
+        success.path().display()
+    );
+    for mode in ["md", "file-service"] {
+        let result: Value =
+            serde_json::from_slice(&fs::read(success.result(mode).join("result.json"))?)?;
+        ensure!(
+            result["status"] == "ok" && result["fixture_path"].is_null(),
+            "success cleanup/result mismatch"
+        );
+        ensure!(
+            result["transactions"]["successful"]
+                .as_u64()
+                .context("missing transaction count")?
+                > 0,
+            "no transactions"
+        );
+    }
+    ensure!(
+        fs::read_dir(success.path().join("work"))?.next().is_none(),
+        "successful fixture leaked"
+    );
+
+    let mut failure = Run::new("file-service,md", "1", Path::new("/bin/false"))?;
+    ensure!(
+        !failure.wait()?.success(),
+        "service initialization failure was hidden"
+    );
+    failure.retained_fixture()?;
+    ensure!(
+        !failure.path().join("results/md").exists(),
+        "suite continued provisioning after failure"
+    );
+
+    let mut interrupted = Run::new("file-service", "30", &service)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !interrupted
+        .result("file-service")
+        .join("stats-before.json")
+        .exists()
+    {
+        ensure!(
+            interrupted.child.try_wait()?.is_none(),
+            "runner exited before measurement"
+        );
+        ensure!(Instant::now() < deadline, "measurement did not start");
+        thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(
+        unsafe { libc::kill(interrupted.child.id() as i32, libc::SIGINT) } == 0,
+        "could not interrupt runner"
+    );
+    ensure!(
+        !interrupted.wait()?.success(),
+        "interrupted run was reported as successful"
+    );
+    interrupted.retained_fixture()?;
+    Ok(())
+}

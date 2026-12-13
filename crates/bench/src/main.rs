@@ -1,0 +1,616 @@
+mod fixture;
+mod probes;
+mod process;
+mod results;
+
+use std::{
+    env,
+    ffi::CString,
+    fs::{self, File},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Parser, ValueEnum};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use signal_hook::consts::{SIGINT, SIGTERM};
+
+use fixture::Fixture;
+use results::{Transactions, write_json};
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+enum Mode {
+    Md,
+    MdPreload,
+    MdAdapter,
+    FileService,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Md => "md",
+            Self::MdPreload => "md-preload",
+            Self::MdAdapter => "md-adapter",
+            Self::FileService => "file-service",
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "pg_spd_bench",
+    version,
+    about = "Bounded scale-1 pgbench select-only smoke runner",
+    after_help = "Uses installed binaries; does not build/install. Debug builds are smoke evidence only."
+)]
+struct Cli {
+    #[arg(
+        long,
+        help = "pg_config path (default: $PGRX_HOME/pg19/bin/pg_config, or .pgrx/pg19/bin/pg_config)"
+    )]
+    pg_config: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Service executable (default: pg_spd_io beside this runner)"
+    )]
+    service: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "New result directory (default: $PGRX_HOME/bench-results/<run-id>)"
+    )]
+    output: Option<PathBuf>,
+    #[arg(long, help = "Temporary fixture parent (default: $PGRX_HOME or .pgrx)")]
+    work_root: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        default_value = "md,file-service"
+    )]
+    modes: Vec<Mode>,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=4))]
+    clients: u32,
+    #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=60))]
+    seconds: u64,
+    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u64).range(..=30))]
+    warmup: u64,
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=5))]
+    repetitions: u32,
+    #[arg(long, default_value_t = 42, value_parser = clap::value_parser!(u64).range(..=i64::MAX as u64))]
+    seed: u64,
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(..=256),
+        help = "Untimed-phase samples of file-service setup and round-trips (0 disables)"
+    )]
+    attribution_samples: u32,
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u32).range(1..=64),
+        help = "Point reads per transaction; values above 1 use an explicit read-only SQL group"
+    )]
+    queries_per_transaction: u32,
+}
+
+#[derive(Debug)]
+struct Options {
+    pg_config: PathBuf,
+    service: PathBuf,
+    output: PathBuf,
+    work_root: PathBuf,
+    modes: Vec<Mode>,
+    clients: u32,
+    seconds: u64,
+    warmup: u64,
+    repetitions: u32,
+    seed: u64,
+    attribution_samples: u32,
+    queries_per_transaction: u32,
+}
+
+impl Cli {
+    fn resolve(self) -> Result<Options> {
+        for (index, mode) in self.modes.iter().enumerate() {
+            ensure!(
+                !self.modes[..index].contains(mode),
+                "duplicate mode {}",
+                mode.name()
+            );
+        }
+        let home = PathBuf::from(env::var_os("PGRX_HOME").unwrap_or_else(|| ".pgrx".into()));
+        let output = match self.output {
+            Some(output) => output,
+            None => {
+                let id = format!(
+                    "{}-{}",
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+                    std::process::id()
+                );
+                home.join("bench-results").join(id)
+            }
+        };
+        Ok(Options {
+            pg_config: self
+                .pg_config
+                .unwrap_or_else(|| home.join("pg19/bin/pg_config")),
+            service: match self.service {
+                Some(service) => service,
+                None => env::current_exe()?.with_file_name("pg_spd_io"),
+            },
+            output,
+            work_root: self.work_root.unwrap_or(home),
+            modes: self.modes,
+            clients: self.clients,
+            seconds: self.seconds,
+            warmup: self.warmup,
+            repetitions: self.repetitions,
+            seed: self.seed,
+            attribution_samples: self.attribution_samples,
+            queries_per_transaction: self.queries_per_transaction,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Case {
+    mode: Mode,
+    repetition: u32,
+    queries_per_transaction: u32,
+    status: String,
+    error: Option<String>,
+    fixture_path: Option<PathBuf>,
+    transaction_wall_seconds: Option<f64>,
+    checkpoint_seconds: Option<f64>,
+    transaction_plus_checkpoint_seconds: Option<f64>,
+    transactions: Option<Transactions>,
+    point_reads_per_second: Option<f64>,
+}
+
+impl Case {
+    fn new(mode: Mode, repetition: u32, queries_per_transaction: u32) -> Self {
+        Self {
+            mode,
+            repetition,
+            queries_per_transaction,
+            status: "incomplete".into(),
+            error: None,
+            fixture_path: None,
+            transaction_wall_seconds: None,
+            checkpoint_seconds: None,
+            transaction_plus_checkpoint_seconds: None,
+            transactions: None,
+            point_reads_per_second: None,
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match Cli::parse().resolve().and_then(run) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pg_spd_bench: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(mut options: Options) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, stop.clone())?;
+    signal_hook::flag::register(SIGTERM, stop.clone())?;
+    fs::create_dir_all(&options.work_root)?;
+    options.work_root = options.work_root.canonicalize()?;
+    if let Some(parent) = options.output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(&options.output).context("output directory must be new")?;
+    options.output = options.output.canonicalize()?;
+    let manifest = json!({
+        "schema_version": 1, "status": "incomplete",
+        "workload": if options.queries_per_transaction == 1 { "pgbench-select-only" } else { "grouped-point-reads" },
+        "queries_per_transaction": options.queries_per_transaction,
+        "scale": 1, "protocol": "prepared",
+        "clients": options.clients, "jobs": 1, "seed": options.seed,
+        "seconds": options.seconds, "warmup_seconds": options.warmup,
+        "attribution_samples": options.attribution_samples,
+        "repetitions": options.repetitions, "modes": options.modes,
+        "order": "listed modes on odd repetitions, reversed on even repetitions",
+        "cache_policy": "4 MiB shared buffers; declared warmup; OS/device caches uncontrolled",
+        "runner_debug_assertions": cfg!(debug_assertions),
+        "limits": { "service_bytes": 64 * 1024 * 1024, "journal_records": 4096,
+            "service_clients": 8, "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
+        "unavailable_metrics": {
+            "cpu_rss": "resource sampling is not implemented in the smoke milestone",
+            "ipc_queue_barrier_latencies": "detailed timing instrumentation is not implemented"
+        }
+    });
+    write_json(&options.output.join("manifest.json"), &manifest)?;
+    let outcome = suite(&mut options, &stop, manifest);
+    if let Err(error) = &outcome {
+        write_json(
+            &options.output.join("failure.json"),
+            &json!({"error": format!("{error:#}")}),
+        )?;
+    }
+    eprintln!("Benchmark artifacts: {}", options.output.display());
+    outcome
+}
+
+fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Result<()> {
+    let setup = (|| {
+        let required = 512 * 1024 * 1024
+            + options.modes.len() as u64 * u64::from(options.repetitions) * process::LOG_LIMIT;
+        preflight(&options.work_root, required)?;
+        preflight(&options.output, required)?;
+        options.pg_config = options
+            .pg_config
+            .canonicalize()
+            .context("pg_config is missing; run just init")?;
+        let bin = PathBuf::from(process::text(
+            Command::new(&options.pg_config).arg("--bindir"),
+        )?);
+        if options.modes.contains(&Mode::FileService) {
+            options.service = options
+                .service
+                .canonicalize()
+                .context("service binary is missing; build pg_spd_io")?;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let git = |directory: &Path, args: &[&str]| {
+            process::text(Command::new("git").arg("-C").arg(directory).args(args))
+        };
+        manifest["build"] = json!({
+            "parent_revision": git(&root, &["rev-parse", "HEAD"])?,
+            "parent_dirty": git(&root, &["status", "--porcelain"])?,
+            "postgres_revision": git(&root.join("postgres"), &["rev-parse", "HEAD"])?,
+            "postgres_dirty": git(&root.join("postgres"), &["status", "--porcelain"])?,
+            "pg_config": options.pg_config,
+            "postgres_version": process::text(Command::new(&options.pg_config).arg("--version"))?,
+            "configure": process::text(Command::new(&options.pg_config).arg("--configure"))?,
+            "pgbench_version": process::text(Command::new(bin.join("pgbench")).arg("--version"))?,
+            "service": options.service,
+            "postgres_binary_hash": git(&root, &["hash-object", "--no-filters", bin.join("postgres").to_str().context("binary path")?])?,
+            "runner_binary_hash": git(&root, &["hash-object", "--no-filters", env::current_exe()?.to_str().context("runner path")?])?,
+        });
+        if options.modes.contains(&Mode::FileService) {
+            manifest["build"]["service_binary_hash"] = json!(git(
+                &root,
+                &[
+                    "hash-object",
+                    "--no-filters",
+                    options.service.to_str().context("service path")?
+                ]
+            )?);
+        }
+        manifest["environment"] = json!({
+            "kernel": process::text(Command::new("uname").arg("-srvm"))?,
+            "memory": fs::read_to_string("/proc/meminfo")?,
+            "cpu": fs::read_to_string("/proc/cpuinfo")?,
+            "work_root": options.work_root, "result_root": options.output,
+            "placement": "operator-selected filesystem paths; device traffic/cache state not isolated",
+        });
+        Ok(bin)
+    })();
+    let bin = match setup {
+        Ok(bin) => bin,
+        Err(error) => {
+            manifest["status"] = json!("failed");
+            manifest["error"] = json!(format!("{error:#}"));
+            write_json(&options.output.join("manifest.json"), &manifest)?;
+            return Err(error);
+        }
+    };
+    write_json(&options.output.join("manifest.json"), &manifest)?;
+    let mut csv = File::create(options.output.join("results.csv"))?;
+    writeln!(
+        csv,
+        "mode,repetition,status,successful_transactions,tps,p50_ms,p95_ms,p99_ms,transaction_wall_seconds,checkpoint_seconds,queries_per_transaction,point_reads_per_second"
+    )?;
+    for repetition in 1..=options.repetitions {
+        let mut modes = options.modes.clone();
+        if repetition % 2 == 0 {
+            modes.reverse();
+        }
+        for mode in modes {
+            let directory = options
+                .output
+                .join(mode.name())
+                .join(format!("select-only-{}-{repetition}", options.clients));
+            fs::create_dir_all(&directory)?;
+            let mut case = Case::new(mode, repetition, options.queries_per_transaction);
+            write_json(&directory.join("result.json"), &case)?;
+            let outcome = execute_case(options, &bin, &directory, stop, &mut case);
+            case.status = if outcome.is_ok() { "ok" } else { "failed" }.into();
+            case.error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+            write_json(&directory.join("result.json"), &case)?;
+            let metrics = case.transactions.as_ref();
+            writeln!(
+                csv,
+                "{},{},{},{},{},{},{},{},{},{},{},{}",
+                mode.name(),
+                repetition,
+                case.status,
+                metrics
+                    .map(|m| m.successful.to_string())
+                    .unwrap_or_default(),
+                metrics.map(|m| m.tps.to_string()).unwrap_or_default(),
+                metrics.map(|m| m.p50_ms.to_string()).unwrap_or_default(),
+                metrics.map(|m| m.p95_ms.to_string()).unwrap_or_default(),
+                metrics.map(|m| m.p99_ms.to_string()).unwrap_or_default(),
+                case.transaction_wall_seconds
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                case.checkpoint_seconds
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                case.queries_per_transaction,
+                case.point_reads_per_second
+                    .map(|v| v.to_string())
+                    .unwrap_or_default()
+            )?;
+            csv.flush()?;
+            eprintln!(
+                "{} repetition {repetition}: {}{}",
+                mode.name(),
+                case.status,
+                case.error
+                    .as_ref()
+                    .map(|e| format!(": {e}"))
+                    .unwrap_or_default()
+            );
+            if stop.load(Ordering::Relaxed) {
+                manifest["status"] = json!("incomplete");
+                write_json(&options.output.join("manifest.json"), &manifest)?;
+                bail!("benchmark interrupted; remaining cases were not started");
+            }
+            if outcome.is_err() {
+                manifest["status"] = json!("failed");
+                write_json(&options.output.join("manifest.json"), &manifest)?;
+                return outcome.context("remaining cases were not started after a failed case");
+            }
+        }
+    }
+    manifest["status"] = json!("ok");
+    write_json(&options.output.join("manifest.json"), &manifest)?;
+    Ok(())
+}
+
+fn execute_case(
+    options: &Options,
+    bin: &Path,
+    directory: &Path,
+    stop: &AtomicBool,
+    case: &mut Case,
+) -> Result<()> {
+    let mut fixture = Fixture::new(options, directory, bin, case.mode)?;
+    case.fixture_path = Some(fixture.path().to_owned());
+    write_json(&directory.join("result.json"), &case)?;
+    let outcome = (|| {
+        fixture.provision(options, stop)?;
+        let script = directory.join("workload.sql");
+        if options.queries_per_transaction > 1 {
+            fs::write(
+                &script,
+                grouped_point_reads(options.queries_per_transaction),
+            )?;
+        }
+        if options.warmup > 0 {
+            process::run(
+                benchmark(&fixture, options, &script)
+                    .arg("-T")
+                    .arg(options.warmup.to_string()),
+                directory,
+                "warmup",
+                Duration::from_secs(options.warmup + 15),
+                stop,
+            )?;
+        }
+        write_json(&directory.join("stats-before.json"), &fixture.snapshot()?)?;
+        let started = Instant::now();
+        process::run(
+            benchmark(&fixture, options, &script)
+                .arg("-T")
+                .arg(options.seconds.to_string())
+                .arg("-l")
+                .arg("--log-prefix")
+                .arg(directory.join("transactions")),
+            directory,
+            "pgbench",
+            Duration::from_secs(options.seconds + 15),
+            stop,
+        )?;
+        case.transaction_wall_seconds = Some(started.elapsed().as_secs_f64());
+        write_json(&directory.join("stats-after.json"), &fixture.snapshot()?)?;
+        let mut client = fixture.connect()?;
+        let checkpoint = Instant::now();
+        client.batch_execute("CHECKPOINT")?;
+        let checkpoint_seconds = checkpoint.elapsed().as_secs_f64();
+        drop(client);
+        case.checkpoint_seconds = Some(checkpoint_seconds);
+        case.transaction_plus_checkpoint_seconds =
+            Some(case.transaction_wall_seconds.expect("transaction timing") + checkpoint_seconds);
+        write_json(
+            &directory.join("stats-after-checkpoint.json"),
+            &fixture.snapshot()?,
+        )?;
+        fixture.verify()?;
+        let transactions = results::transactions(directory)?;
+        case.point_reads_per_second =
+            Some(transactions.tps * f64::from(options.queries_per_transaction));
+        case.transactions = Some(transactions);
+        if options.attribution_samples > 0 {
+            if case.mode == Mode::FileService {
+                probes::run(&fixture, directory, options.attribution_samples, stop)?;
+            } else {
+                write_json(
+                    &directory.join("attribution.json"),
+                    &json!({"status": "not-applicable", "reason": "requires file-service mode"}),
+                )?;
+            }
+        }
+        Ok(())
+    })();
+    let cleanup = fixture.finish(outcome.is_err());
+    match (outcome, cleanup) {
+        (Ok(()), Ok(_)) => {
+            case.fixture_path = None;
+            Ok(())
+        }
+        (Err(error), Ok(_)) => Err(error),
+        (outcome, Err(cleanup)) => {
+            // Drop retries owned shutdown and retains data if it still cannot finish.
+            bail!("case outcome: {outcome:?}; cleanup failed: {cleanup:#}")
+        }
+    }
+}
+
+fn grouped_point_reads(queries: u32) -> String {
+    let mut script = String::from("BEGIN;\n");
+    for _ in 0..queries {
+        script.push_str(
+            "\\set aid random(1,100000)\nSELECT abalance FROM pgbench_accounts WHERE aid = :aid;\n",
+        );
+    }
+    script.push_str("COMMIT;\n");
+    script
+}
+
+fn benchmark(fixture: &Fixture, options: &Options, script: &Path) -> Command {
+    let mut command = fixture.pgbench();
+    command
+        .args([
+            "-n",
+            "-j",
+            "1",
+            "-M",
+            "prepared",
+            "--exit-on-abort",
+            "--max-tries=1",
+        ])
+        .arg("-c")
+        .arg(options.clients.to_string())
+        .arg("--random-seed")
+        .arg(options.seed.to_string());
+    if options.queries_per_transaction == 1 {
+        command.arg("-S");
+    } else {
+        command.arg("-f").arg(script);
+    }
+    command
+}
+
+fn preflight(path: &Path, required: u64) -> Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    ensure!(
+        unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } == 0,
+        "statvfs: {}",
+        std::io::Error::last_os_error()
+    );
+    let stat = unsafe { stat.assume_init() };
+    ensure!(
+        u128::from(stat.f_bavail) * u128::from(stat.f_frsize) >= u128::from(required),
+        "insufficient disk reserve: need {required} bytes"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Options> {
+        Cli::try_parse_from(std::iter::once("pg_spd_bench").chain(args.iter().copied()))?.resolve()
+    }
+
+    #[test]
+    fn resource_limits_reject_unsafe_or_duplicate_requests() {
+        for args in [
+            vec!["--clients", "8"],
+            vec!["--seconds", "0"],
+            vec!["--warmup", "31"],
+            vec!["--repetitions", "6"],
+            vec!["--modes", "md,md"],
+            vec!["--modes", "spdk-service"],
+            vec!["--seed", "9223372036854775808"],
+            vec!["--attribution-samples", "257"],
+            vec!["--queries-per-transaction", "0"],
+            vec!["--queries-per-transaction", "65"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn grouped_reads_share_one_transaction_and_have_fresh_keys() {
+        let script = grouped_point_reads(3);
+        assert!(script.starts_with("BEGIN;\n") && script.ends_with("COMMIT;\n"));
+        assert_eq!(script.matches("BEGIN;").count(), 1);
+        assert_eq!(script.matches("COMMIT;").count(), 1);
+        assert_eq!(script.matches("\\set aid random(1,100000)").count(), 3);
+        assert_eq!(script.matches("SELECT abalance").count(), 3);
+    }
+
+    #[test]
+    fn clap_preserves_mode_order_paths_and_boundary_values() -> Result<()> {
+        let options = parse(&[
+            "--modes",
+            "file-service,md-adapter,md-preload,md",
+            "--pg-config",
+            "/custom pg/bin/pg_config",
+            "--service",
+            "/custom pg/pg_spd_io",
+            "--output",
+            "/custom results/run",
+            "--work-root",
+            "/custom work",
+            "--clients",
+            "4",
+            "--seconds",
+            "60",
+            "--warmup",
+            "0",
+            "--repetitions",
+            "5",
+            "--seed",
+            "9223372036854775807",
+        ])?;
+        assert_eq!(
+            options.modes,
+            [
+                Mode::FileService,
+                Mode::MdAdapter,
+                Mode::MdPreload,
+                Mode::Md
+            ]
+        );
+        assert_eq!(options.pg_config, Path::new("/custom pg/bin/pg_config"));
+        assert_eq!(options.service, Path::new("/custom pg/pg_spd_io"));
+        assert_eq!(options.output, Path::new("/custom results/run"));
+        assert_eq!(options.work_root, Path::new("/custom work"));
+        assert_eq!(
+            (
+                options.clients,
+                options.seconds,
+                options.warmup,
+                options.repetitions,
+                options.seed
+            ),
+            (4, 60, 0, 5, i64::MAX as u64)
+        );
+        Ok(())
+    }
+}

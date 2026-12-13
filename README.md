@@ -22,6 +22,15 @@ The service uses a single-threaded Tokio coordinator and at most two blocking
 file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
 operations and durability publication remain ordered.
 
+The [benchmark infrastructure design](docs/benchmark-infrastructure.md) defines
+the comparison modes, workloads, safety limits, and result format. Its first
+milestone is runnable: after `just install`, use `just bench-smoke` for short
+md/preload/adapter/file-service select-only comparisons with JSON/CSV results.
+These debug-build smoke runs are not performance claims.
+`just bench-attribution` adds repeated md/service comparisons and setup/IPC/read
+probes; `just bench-attribution 32` groups 32 point reads per transaction to
+diagnose transaction-scoped setup costs.
+
 ## Setup
 
 Use the rustup-managed tools rather than a different system Cargo:
@@ -74,8 +83,8 @@ The development build enables PostgreSQL injection points and installs its
 just check
 ```
 
-`just check` runs formatting, Clippy, `just storage-test`, `just test`, and
-`just smgr-test`:
+`just check` runs formatting, Clippy, `just storage-test`, `just bench-test`,
+`just test`, and `just smgr-test`:
 
 - `just storage-test` validates the independent byte-object contract, file
   backend, shared page-store engine, protocol/client, and standalone service.
@@ -90,6 +99,10 @@ just check
   extension preloaded. It checks that changing routing or completion mode within
   a session is rejected, and that redo truncation of an already-shorter fork
   performs no storage I/O. These tests run inside rolled-back transactions.
+- `just bench-test` checks benchmark argument limits, transaction-log parsing,
+  percentile calculation, and timeout/interruption handling. The opt-in
+  `just bench-lifecycle-test` also starts real owned PostgreSQL/service fixtures
+  and verifies successful runs, setup failure, and interrupted-run cleanup.
 - `just smgr-test` installs the extension and runs the Rust integration harness
   in `crates/e2e`. It owns a disposable cluster and verifies opt-in table/index
   routing, ordinary/temp bypass, checkpoint writes, cold reads with sync and
