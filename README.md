@@ -30,6 +30,8 @@ These debug-build smoke runs are not performance claims.
 `just bench-attribution` adds repeated md/service comparisons and setup/IPC/read
 probes; `just bench-attribution 32` groups 32 point reads per transaction to
 diagnose transaction-scoped setup costs.
+Use `--workload seq-scan --profile-io-every 64` for [scan throughput,
+read batch sizes, and service concurrency](docs/benchmark-infrastructure.md#sequential-scans-and-batching).
 
 ## Setup
 

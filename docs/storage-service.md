@@ -364,6 +364,8 @@ Optional benchmark profiling uses fixed-size histograms, not per-request logs.
 `serve --profile-every N --profile-output NEW_FILE` samples read/write request
 IDs divisible by N (1-1,000,000). SIGUSR1 starts and SIGUSR2 stops one admission
 window; selected jobs still finish and contribute after the stop signal.
+The same window counts read admissions by page count and records peak
+outstanding and submitted read requests independently of timing sampling.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter

@@ -3,7 +3,7 @@
 ## Status and objective
 
 The first runner milestone is implemented in `crates/bench`. It performs bounded,
-scale-1 pgbench select-only comparisons with isolated PostgreSQL/service fixtures,
+pgbench point-read and heap-scan comparisons with isolated PostgreSQL/service fixtures,
 raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
 It is a smoke harness, not a published performance result. The remaining
 sections describe the target infrastructure; limitations of the initial runner
@@ -183,6 +183,13 @@ The runner records:
   Already selected jobs are recorded even if they finish after SIGUSR2. Transport
   receive/validation and shared-memory queueing before admission are excluded.
   File jobs include synchronization for writes; this is not isolated device I/O.
+  In schema 2, `reads` counts **all** validated read requests admitted during
+  the window, not just timed samples. `requests_by_page_count` groups them
+  by requested pages. `peak_outstanding` is the maximum queued plus submitted
+  reads observed on read admission; `peak_submitted` is the maximum submitted
+  but not yet reaped observed on read dispatch. Both include other live reads
+  (including earlier admissions) at the observation point. Neither includes
+  transport backlog, counts control operations, or measures device queue depth.
   Attempted/failed/unfinished counts and per-stage sample counts expose partial
   completions. The JSON is written only after quiescent service shutdown.
 - `resources.json`: 250 ms `/proc` samples of only the owned PostgreSQL process
@@ -232,10 +239,153 @@ units of SQL work; use point-read throughput and retain both labels. Grouping
 also changes transaction/statement overhead, so it is a controlled diagnostic,
 not proof that all improvement comes from one implementation detail.
 
+### Sequential scans and batching
+
+```sh
+target/release/pg_spd_bench --workload seq-scan --modes md,file-service \
+    --clients 1 --warmup 2 --seconds 10 --repetitions 3 \
+    --profile-io-every 64 --ipc-root /dev/shm
+```
+
+Repeat with `--clients 4` to compare backend concurrency. Each transaction is
+one `SELECT sum(abalance) FROM pgbench_accounts`; the heap (scale 1 by default),
+indexes, `io_method=sync`, nonparallel plan and durability settings are matched.
+The runner saves and checks the `EXPLAIN (FORMAT JSON)` plan and requires the
+heap to exceed `shared_buffers`. Heap size is `pg_class.relpages` immediately
+after `VACUUM (ANALYZE)` times the server block size; the data is read-only
+thereafter. The service does not implement filesystem-based `pg_relation_size`.
+
+In `result.json`, `scan.logical_mib_per_second` is heap MiB times successful
+scans/sec, **not** bytes read from the service or device. Latencies are per
+whole scan. CPU ms per logical MiB divides sampled PostgreSQL or service CPU
+by successful scans times heap MiB; unavailable groups/sampling are null.
+For both modes `bulkread_operations` and `bulkread_bytes` are measurement-window
+deltas from `pg_stat_io` for client-backend relation bulk reads. Routed modes
+also report actual `readv`/`startreadv` calls and blocks. Compare these with
+service admissions and pages/request in `service-profile.json`; do not infer
+request count from SQL scans. Multiple clients can share PostgreSQL buffers
+and synchronized scans. OS/device caches are uncontrolled. `--workload
+point-read` remains the default; grouped point reads cannot be combined with
+`seq-scan`.
+
+The 4 MiB default can constrain PostgreSQL's per-backend pin budget enough
+to allow only one page per read, even when `io_combine_limit` is larger.
+To test combining, use `--scan-buffers-mib 8` and compare
+`--scan-combine-pages 1` versus `--scan-combine-pages 16` **at that same buffer
+size**. Both controls are scan-only; they accept 4-12 MiB at scale 1 (4-24 MiB
+with `--scan-scale 2`) and 1-16 PostgreSQL blocks respectively.
+The combine setting is an upper bound, not an observed batch
+size. Compare read bytes per successful scan as well as pages/request; changing
+buffer size alone changes how much work reaches storage.
+
+#### Measured batching on the scale-1 scan
+
+On the assertion-enabled PG19 build with release Rust binaries, the heap was
+1,640 pages (12.81 MiB). Each number below is the median of three independent
+10-second measurements, after 2 seconds of warmup, with timing sampled every
+64 requests and IPC metadata on tmpfs. Throughput is logical heap MiB/s.
+
+| Buffers / clients / combine limit | md MiB/s | Service MiB/s | Service scan p95 (ms) | Pages/read RPC | Read RPCs/scan |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 MiB / 1 / 16 | 1,841 | 140 | 113.4 | 1.00 | 1,165 |
+| 4 MiB / 4 / 16 | 2,386 | 421 | 143.9 | 1.00 | 316 |
+| 8 MiB / 1 / 1 | 2,266 | 256 | 53.6 | 1.00 | 651 |
+| 8 MiB / 1 / 16 | 2,451 | 781 | 18.2 | 4.72 | 137 |
+
+Why didn't the 4 MiB fixture combine reads? The [backend's fair-share pin
+limit](../postgres/src/backend/storage/buffer/bufmgr.c) was `512 / 76 = 6`
+(integer division), below its conservative eight-pin reservation.
+The [read stream](../postgres/src/backend/storage/aio/read_stream.c) still
+allows one pin to make progress. At 8 MiB the budget is `1024 / 76 - 8 = 5`;
+five was the largest observed request despite the 16-page limit. The service
+did not split larger callbacks: across the three combined runs, 250,962
+`startreadv` calls carrying 1,183,737 pages matched the wire counts.
+
+At **fixed 8 MiB**, actual service reads were 5.09 vs 5.07 MiB/scan, yet
+combining was 3.05x faster at peak outstanding depth **one**. PostgreSQL CPU
+fell from 2.17 to 0.81 ms/logical MiB; service CPU from 1.79 to 0.46.
+At 4 MiB, adding clients sometimes took admitted depth to two but submitted
+depth never exceeded one; service read volume fell from 9.10 to 2.47 MiB/scan.
+Do not interpret the higher four-client logical throughput as parallel device
+I/O. These are profiled, OS-cache-uncontrolled scans, not point lookups or
+device-cold results. The following comparison tests larger batches with enough
+pin headroom and a heap that still exceeds shared buffers.
+
+#### Exercising full 16-page reads
+
+Use the same scale-2 fixture for both arms. With 16 MiB of shared buffers,
+the pin budget permits 16-page requests (`2048 / 76 - 8 = 18`).
+Check the wire histogram, not just the pin calculation:
+
+```sh
+for pages in 1 16; do
+    target/release/pg_spd_bench --workload seq-scan --scan-scale 2 \
+        --scan-buffers-mib 16 --scan-combine-pages "$pages" --scan-restart-before-warmup \
+        --clients 1 --modes md,file-service --warmup 20 --seconds 10 \
+        --repetitions 3 --profile-io-every 64 --ipc-root /dev/shm
+done
+```
+
+The optional restart is a clean shutdown/start of only the owned PostgreSQL
+instance, **after** load verification and **before** the declared warmup. It
+removes shared-buffer contents left by provisioning without changing the
+service incarnation or evicting OS/device caches. Compare actual read MiB/scan
+even with this preparation. With only 2 seconds of warmup, the one-page and
+combined service arms read 11.39 vs 9.88 MiB/scan without a restart, and
+14.71 vs 9.93 after restart. The slower arm was still warming during
+measurement. Do not use either short-warmup throughput ratio to isolate batching.
+
+With the 20-second warmup above, the 3,279-page (25.62 MiB) heap produced
+nearly equal service bytes per scan. Medians of three profiled 10-second
+measurements, release Rust and assertion-enabled PG19:
+
+| Combine limit | md logical MiB/s | Service logical MiB/s | Service p95 ms | Service MiB read/scan | RPCs/scan | Pages/RPC |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 page | 2,231 | 277 | 97.0 | 9.91 | 1,268 | 1.00 |
+| 16 pages | 2,528 | 1,021 | 27.7 | 9.88 | 87 | 14.54 |
+
+Across the combined runs, 88.4% of 104,111 RPCs carried exactly 16 pages.
+Both arms peaked at one outstanding and one submitted read. Batching improved
+logical scan throughput 3.69x without overlapping requests; service CPU fell
+from 1.69 to 0.23 ms/logical MiB. This is not a storage-device bandwidth result.
+
+#### Overlap at fixed batch size
+
+Separately, to isolate overlapping warm read RPCs from SQL, buffer hits and
+synchronized scans, run the opt-in fixed-work service diagnostic:
+
+```sh
+cargo test --release --locked -p pg_spd_io --test service \
+    read_overlap::fixed_work_16_page_reads -- --exact --ignored --nocapture
+```
+
+Each cell starts its own file service. One or two persistent typed clients
+read the same two disjoint, prewarmed 128 KiB ranges (in one relation fork
+or in two separate relation forks). They perform 16,384 reads in total and
+check the returned bytes. The measurement excludes setup and teardown; there
+is no SQL or device-cache reset. Each `read_overlap` JSON row records verified
+payload MiB/s and the service's observed peak queued-plus-submitted and
+submitted-but-not-reaped reads. Case order reverses on alternate repetitions.
+This tests overlapping **independent clients**, not PostgreSQL async scans.
+
+| Disjoint ranges | 1 client, payload MiB/s | 2 clients, payload MiB/s | Speedup | 2-client peak outstanding / submitted |
+| --- | ---: | ---: | ---: | --- |
+| Same fork | 1,402 | 1,697 | 1.21x | 2 / 1 |
+| Different forks | 1,414 | 1,747 | 1.24x | 2 / 2 |
+
+These are medians of three fixed-work release runs per cell. Overlap helped
+even when both reads could not enter the file workers together. Conversely,
+seeing two submitted jobs did not double throughput. Neither result predicts
+what a PostgreSQL backend would gain from pipelining, or how a slower device
+would behave. A useful next comparison is the cost of staging/copying a 128 KiB
+reply on the SQL path before changing the async or same-fork ordering contract.
+
+### Runner limits and outputs
+
 Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,
-1-5 repetitions, a fixed scale-1 permanent dataset, and 64 MiB of output per
+1-5 repetitions, a permanent scale-1 dataset (or scale 2 for scans only), and 64 MiB of output per
 case. Disk preflight reserves space for the fixture and bounded case logs.
-PostgreSQL uses 4 MiB shared buffers, one pgbench worker, prepared queries,
+PostgreSQL defaults to 4 MiB shared buffers and uses one pgbench worker, prepared queries,
 no parallel query or autovacuum, and the durability/checkpoint settings below.
 Mode order reverses on alternate repetitions. All modes use fresh data.
 Failed fixtures are stopped and retained; successful fixtures are removed.
@@ -249,13 +399,14 @@ TPS is pgbench's value excluding initial connection time; transaction wall time
 also includes child startup/exit detection. Checkpoint timing excludes opening
 the control connection, and transaction-plus-checkpoint time sums those two
 phases without statistics-collection time.
-Case directories currently use `<mode>/select-only-<clients>-<repetition>/`.
+Case directories use `<mode>/select-only-<clients>-<repetition>/` or
+`<mode>/seq-scan-<clients>-<repetition>/`.
 CSV has one row per attempted case; `result.json` includes failure reasons and
 retained fixture paths. A suite manifest starts as incomplete, and failures
 produce a nonzero exit. SIGINT/SIGTERM requests owned cleanup.
 
-Not implemented yet: write/scan workloads, capacity configuration, cache-profile
-selection, physical-allocation tracking, query-plan capture, general SQL counter
+Not implemented yet: write workloads, storage capacity configuration, cache-profile
+selection, physical-allocation tracking, point-read query-plan capture, general SQL counter
 deltas, and detailed lifecycle-barrier timing.
 Missing resource/timing instrumentation is explicitly marked in the manifest.
 SQL statistics are asynchronous snapshots, not exact per-request measurements.
@@ -375,9 +526,10 @@ Start SQL runs with 1, 2, and 4 clients, reserving service slots for background
 activity. Eight pgbench clients are not automatically a supported configuration.
 Disable parallel query in the initial comparison to avoid hidden client demand.
 
-Initial read-only cases can use pgbench scale 1, subject to measured capacity
-validation. Scale 1 is not a guarantee that a sustained write run fits.
-Before larger or sustained-write benchmarks, add explicit, bounded service
+The read-only runner supports scale 1 and a fresh scale-2 scan fixture under
+these unchanged limits. Provisioning and content/placement checks must succeed
+before timing. Neither size guarantees that a sustained write run fits.
+Before exceeding these validated read-only sizes or running sustained writes, add explicit, bounded service
 capacity/journal configuration, preserve defaults, and validate exact settings
 on reopen. Do not silently enlarge compiled-in limits or shrink the workload.
 If the requested case cannot fit, mark it blocked before timing.
@@ -406,7 +558,7 @@ hide writes.
 | Workload | Driver | What it measures |
 | --- | --- | --- |
 | Point reads | pgbench select-only (`-S`) | Indexed lookup and transaction overhead |
-| Read scan | Fixed custom SQL over a recorded row range | Sequential page reads and batching |
+| Read scan | Serial aggregate over the full accounts heap (scale 1 or 2) | Sequential page reads and batching |
 | Updates | pgbench simple-update (`-N`) | Existing-row updates, WAL, and checkpoint interaction |
 | Mixed | pgbench built-in default workload | Multi-table updates, insert growth, and lock contention |
 | Bulk load | Timed initialization/COPY as its own case | Extension, allocation, and lifecycle cost |

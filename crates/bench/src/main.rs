@@ -28,6 +28,14 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use fixture::Fixture;
 use results::{Transactions, write_json};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Workload {
+    PointRead,
+    SeqScan,
+}
+
+const SCAN_SQL: &str = "SELECT sum(abalance) FROM pgbench_accounts;";
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 enum Mode {
@@ -52,7 +60,7 @@ impl Mode {
 #[command(
     name = "pg_spd_bench",
     version,
-    about = "Bounded scale-1 pgbench select-only smoke runner",
+    about = "Bounded pgbench point-read and sequential-scan runner",
     after_help = "Uses installed binaries; does not build/install. Debug builds are smoke evidence only."
 )]
 struct Cli {
@@ -102,6 +110,22 @@ struct Cli {
         help = "Untimed-phase samples of file-service setup and round-trips (0 disables)"
     )]
     attribution_samples: u32,
+    #[arg(long, value_enum, default_value = "point-read")]
+    workload: Workload,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=2),
+        help = "pgbench scale for sequential scans (default 1; maximum 2)")]
+    scan_scale: Option<u32>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(4..=24),
+        help = "Heap scan shared buffers in MiB (default 4; maximum 12 per scale unit)")]
+    scan_buffers_mib: Option<u32>,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16),
+        help = "Heap scan io_combine_limit in PostgreSQL blocks (default: server setting)")]
+    scan_combine_pages: Option<u32>,
+    #[arg(
+        long,
+        help = "Restart only fixture PostgreSQL after load verification, before scan warmup"
+    )]
+    scan_restart_before_warmup: bool,
     #[arg(
         long,
         default_value_t = 1,
@@ -128,12 +152,35 @@ struct Options {
     repetitions: u32,
     seed: u64,
     attribution_samples: u32,
+    workload: Workload,
+    scale: u32,
+    shared_buffers_mib: u32,
+    scan_combine_pages: Option<u32>,
+    scan_restart_before_warmup: bool,
     queries_per_transaction: u32,
     profile_io_every: u32,
 }
 
 impl Cli {
     fn resolve(self) -> Result<Options> {
+        ensure!(
+            self.workload == Workload::SeqScan
+                || (self.scan_scale.is_none()
+                    && self.scan_buffers_mib.is_none()
+                    && self.scan_combine_pages.is_none()
+                    && !self.scan_restart_before_warmup),
+            "scan controls require --workload seq-scan"
+        );
+        let scale = self.scan_scale.unwrap_or(1);
+        let shared_buffers_mib = self.scan_buffers_mib.unwrap_or(4);
+        ensure!(
+            shared_buffers_mib <= 12 * scale,
+            "scan buffers must not exceed 12 MiB per pgbench scale unit"
+        );
+        ensure!(
+            self.workload != Workload::SeqScan || self.queries_per_transaction == 1,
+            "seq-scan runs one full heap scan per transaction; grouped point reads are not applicable"
+        );
         for (index, mode) in self.modes.iter().enumerate() {
             ensure!(
                 !self.modes[..index].contains(mode),
@@ -171,6 +218,11 @@ impl Cli {
             repetitions: self.repetitions,
             seed: self.seed,
             attribution_samples: self.attribution_samples,
+            workload: self.workload,
+            scale,
+            shared_buffers_mib,
+            scan_combine_pages: self.scan_combine_pages,
+            scan_restart_before_warmup: self.scan_restart_before_warmup,
             queries_per_transaction: self.queries_per_transaction,
             profile_io_every: self.profile_io_every,
         })
@@ -191,6 +243,7 @@ struct Case {
     transaction_plus_checkpoint_seconds: Option<f64>,
     transactions: Option<Transactions>,
     point_reads_per_second: Option<f64>,
+    scan: Option<results::ScanMetrics>,
 }
 
 impl Case {
@@ -208,6 +261,7 @@ impl Case {
             transaction_plus_checkpoint_seconds: None,
             transactions: None,
             point_reads_per_second: None,
+            scan: None,
         }
     }
 }
@@ -239,16 +293,22 @@ fn run(mut options: Options) -> Result<()> {
     options.output = options.output.canonicalize()?;
     let manifest = json!({
         "schema_version": 1, "status": "incomplete",
-        "workload": if options.queries_per_transaction == 1 { "pgbench-select-only" } else { "grouped-point-reads" },
+        "workload": match (options.workload, options.queries_per_transaction) {
+            (Workload::SeqScan, _) => "seq-scan",
+            (Workload::PointRead, 1) => "pgbench-select-only",
+            _ => "grouped-point-reads",
+        },
         "queries_per_transaction": options.queries_per_transaction,
-        "scale": 1, "protocol": "prepared",
+        "scale": options.scale, "protocol": "prepared",
         "clients": options.clients, "jobs": 1, "seed": options.seed,
         "seconds": options.seconds, "warmup_seconds": options.warmup,
         "attribution_samples": options.attribution_samples,
         "profile_io_every": options.profile_io_every,
         "repetitions": options.repetitions, "modes": options.modes,
         "order": "listed modes on odd repetitions, reversed on even repetitions",
-        "cache_policy": "4 MiB shared buffers; declared warmup; OS/device caches uncontrolled",
+        "cache_policy": format!("{} MiB shared buffers; declared warmup; OS/device caches uncontrolled", options.shared_buffers_mib),
+        "shared_buffers_mib": options.shared_buffers_mib, "scan_combine_pages_override": options.scan_combine_pages,
+        "scan_restart_before_warmup": options.scan_restart_before_warmup,
         "service_client_lifetime": "lazy PostgreSQL process lifetime; standalone diagnostic clients are short-lived",
         "runner_debug_assertions": cfg!(debug_assertions),
         "limits": { "service_bytes": 64 * 1024 * 1024, "journal_records": 4096,
@@ -358,7 +418,7 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
     let mut csv = File::create(options.output.join("results.csv"))?;
     writeln!(
         csv,
-        "mode,repetition,status,successful_transactions,tps,p50_ms,p95_ms,p99_ms,transaction_wall_seconds,checkpoint_seconds,queries_per_transaction,point_reads_per_second"
+        "mode,repetition,status,successful_transactions,tps,p50_ms,p95_ms,p99_ms,transaction_wall_seconds,checkpoint_seconds,queries_per_transaction,point_reads_per_second,logical_scan_mib_per_second"
     )?;
     for repetition in 1..=options.repetitions {
         let mut modes = options.modes.clone();
@@ -366,10 +426,14 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
             modes.reverse();
         }
         for mode in modes {
+            let prefix = match options.workload {
+                Workload::SeqScan => "seq-scan",
+                Workload::PointRead => "select-only",
+            };
             let directory = options
                 .output
                 .join(mode.name())
-                .join(format!("select-only-{}-{repetition}", options.clients));
+                .join(format!("{prefix}-{}-{repetition}", options.clients));
             fs::create_dir_all(&directory)?;
             let mut case = Case::new(mode, repetition, options.queries_per_transaction);
             write_json(&directory.join("result.json"), &case)?;
@@ -380,7 +444,7 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
             let metrics = case.transactions.as_ref();
             writeln!(
                 csv,
-                "{},{},{},{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 mode.name(),
                 repetition,
                 case.status,
@@ -400,6 +464,10 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
                 case.queries_per_transaction,
                 case.point_reads_per_second
                     .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                case.scan
+                    .as_ref()
+                    .map(|scan| scan.logical_mib_per_second.to_string())
                     .unwrap_or_default()
             )?;
             csv.flush()?;
@@ -443,12 +511,21 @@ fn execute_case(
     let outcome = (|| {
         fixture.provision(options, stop)?;
         let script = directory.join("workload.sql");
-        if options.queries_per_transaction > 1 {
-            fs::write(
-                &script,
-                grouped_point_reads(options.queries_per_transaction),
-            )?;
-        }
+        let scan = match options.workload {
+            Workload::SeqScan => {
+                fs::write(&script, SCAN_SQL)?;
+                Some(fixture.scan_geometry()?)
+            }
+            Workload::PointRead => {
+                if options.queries_per_transaction > 1 {
+                    fs::write(
+                        &script,
+                        grouped_point_reads(options.queries_per_transaction),
+                    )?;
+                }
+                None
+            }
+        };
         if options.warmup > 0 {
             process::run(
                 benchmark(&fixture, options, &script)
@@ -509,14 +586,17 @@ fn execute_case(
         let sampled = if let Some(resources) = resources {
             resources
                 .finish(run.is_ok() && stopped.is_ok())
-                .and_then(|report| write_json(&directory.join("resources.json"), &report))
+                .and_then(|report| {
+                    write_json(&directory.join("resources.json"), &report)?;
+                    Ok(Some(report))
+                })
         } else {
-            Ok(())
+            Ok(None)
         };
         if let Err(error) = &sampled {
             eprintln!("benchmark resource sampling: {error:#}");
         }
-        run.and(stopped).and(sampled)?;
+        let resources = run.and(stopped).and(sampled)?;
         let after = fixture.snapshot()?;
         write_json(&directory.join("stats-after.json"), &after)?;
         if options.profile_io_every > 0 && case.mode == Mode::FileService {
@@ -537,10 +617,20 @@ fn execute_case(
             &directory.join("stats-after-checkpoint.json"),
             &fixture.snapshot()?,
         )?;
-        fixture.verify()?;
+        fixture.verify(options.scale)?;
         let transactions = results::transactions(directory)?;
-        case.point_reads_per_second =
-            Some(transactions.tps * f64::from(options.queries_per_transaction));
+        if let Some(geometry) = scan {
+            case.scan = Some(geometry.metrics(
+                case.mode,
+                &transactions,
+                &before,
+                &after,
+                resources.as_ref(),
+            )?);
+        } else {
+            case.point_reads_per_second =
+                Some(transactions.tps * f64::from(options.queries_per_transaction));
+        }
         case.transactions = Some(transactions);
         if options.attribution_samples > 0 {
             if case.mode == Mode::FileService {
@@ -596,7 +686,7 @@ fn benchmark(fixture: &Fixture, options: &Options, script: &Path) -> Command {
         .arg(options.clients.to_string())
         .arg("--random-seed")
         .arg(options.seed.to_string());
-    if options.queries_per_transaction == 1 {
+    if options.workload == Workload::PointRead && options.queries_per_transaction == 1 {
         command.arg("-S");
     } else {
         command.arg("-f").arg(script);
@@ -641,9 +731,32 @@ mod tests {
             vec!["--attribution-samples", "257"],
             vec!["--queries-per-transaction", "0"],
             vec!["--queries-per-transaction", "65"],
+            vec!["--workload", "seq-scan", "--queries-per-transaction", "2"],
+            vec!["--scan-buffers-mib", "8"],
+            vec!["--scan-restart-before-warmup"],
+            vec!["--scan-scale", "2"],
+            vec!["--workload", "seq-scan", "--scan-scale", "3"],
+            vec!["--scan-combine-pages", "1"],
+            vec!["--workload", "seq-scan", "--scan-buffers-mib", "13"],
+            vec!["--workload", "seq-scan", "--scan-combine-pages", "0"],
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn larger_scan_requires_explicit_scale_for_pin_headroom() -> Result<()> {
+        let options = parse(&[
+            "--workload",
+            "seq-scan",
+            "--scan-scale",
+            "2",
+            "--scan-buffers-mib",
+            "16",
+        ])?;
+        assert_eq!((options.scale, options.shared_buffers_mib), (2, 16));
+        assert!(parse(&["--workload", "seq-scan", "--scan-buffers-mib", "16"]).is_err());
+        Ok(())
     }
 
     #[test]

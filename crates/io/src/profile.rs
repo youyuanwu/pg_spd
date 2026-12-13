@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     io,
     sync::{
         Arc, Mutex,
@@ -18,6 +19,14 @@ pub struct Profile {
     pub started: Arc<AtomicBool>,
     pub stopped: Arc<AtomicBool>,
     data: Mutex<ProfileData<{ SERVER_STAGES.len() }>>,
+    reads: Mutex<ReadShape>,
+}
+
+#[derive(Default)]
+struct ReadShape {
+    by_page_count: BTreeMap<u32, u64>,
+    peak_outstanding: usize,
+    peak_submitted: usize,
 }
 
 impl Profile {
@@ -33,14 +42,36 @@ impl Profile {
             started: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             data: Mutex::new(ProfileData::default()),
+            reads: Mutex::default(),
         })
     }
 
+    pub(crate) fn window_open(&self) -> bool {
+        self.started.load(Ordering::Relaxed) && !self.stopped.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn samples(&self, header: Header) -> bool {
-        self.started.load(Ordering::Relaxed)
-            && !self.stopped.load(Ordering::Relaxed)
-            && matches!(header.operation, Operation::Read | Operation::Write)
+        matches!(header.operation, Operation::Read | Operation::Write)
             && header.request_id.is_multiple_of(self.every)
+    }
+
+    pub(crate) fn admit_read(&self, pages: u32, outstanding: usize) -> io::Result<()> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        *reads.by_page_count.entry(pages).or_default() += 1;
+        reads.peak_outstanding = reads.peak_outstanding.max(outstanding);
+        Ok(())
+    }
+
+    pub(crate) fn submit_read(&self, submitted: usize) -> io::Result<()> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        reads.peak_submitted = reads.peak_submitted.max(submitted);
+        Ok(())
     }
 
     fn operation(header: Header) -> usize {
@@ -97,8 +128,21 @@ impl Profile {
                 "stages": stages,
             }));
         }
+        let reads = self
+            .reads
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let requests: u64 = reads.by_page_count.values().sum();
+        let pages: u64 = reads
+            .by_page_count
+            .iter()
+            .map(|(pages, n)| u64::from(*pages) * n)
+            .sum();
         Ok(json!({
-            "schema_version": 1, "sample_every": self.every,
+            "schema_version": 2, "sample_every": self.every,
+            "reads": { "requests": requests, "pages": pages, "requests_by_page_count": reads.by_page_count,
+                "pages_per_request": (requests > 0).then(|| pages as f64 / requests as f64),
+                "peak_outstanding": reads.peak_outstanding, "peak_submitted": reads.peak_submitted },
             "started": self.started.load(Ordering::Relaxed),
             "stopped": self.stopped.load(Ordering::Relaxed),
             "scope": "validated page requests admitted between one SIGUSR1/SIGUSR2 window; accepted jobs may complete after the stop signal",

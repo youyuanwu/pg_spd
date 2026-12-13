@@ -272,17 +272,35 @@ impl Coordinator {
         self.queue.len() + self.active.len() + usize::from(self.lifecycle.is_some())
     }
 
+    fn submitted_reads(&self) -> usize {
+        self.active
+            .values()
+            .filter(|job| job.header.operation == Operation::Read)
+            .count()
+    }
+
     fn enqueue_validated(&mut self, request: shm::Request, frame: Frame) -> io::Result<()> {
-        let admitted = if let Some(profile) = self
+        let profile = self
             .profile
             .as_ref()
-            .filter(|profile| profile.samples(frame.header))
+            .filter(|profile| profile.window_open());
+        if frame.header.operation == Operation::Read
+            && let Some(profile) = profile
         {
-            profile.begin(frame.header)?;
-            Some(Instant::now())
-        } else {
-            None
-        };
+            let queued = self
+                .queue
+                .iter()
+                .filter(|q| q.frame.header.operation == Operation::Read)
+                .count();
+            profile.admit_read(frame.header.count, self.submitted_reads() + queued + 1)?;
+        }
+        let admitted =
+            if let Some(profile) = profile.filter(|profile| profile.samples(frame.header)) {
+                profile.begin(frame.header)?;
+                Some(Instant::now())
+            } else {
+                None
+            };
         self.queue.push_back(Queued {
             request,
             frame,
@@ -402,6 +420,11 @@ impl Coordinator {
                             }),
                         },
                     );
+                    if header.operation == Operation::Read
+                        && let Some(profile) = self.profile.as_ref().filter(|p| p.window_open())
+                    {
+                        profile.submit_read(self.submitted_reads())?;
+                    }
                 }
                 Err(error) => {
                     let response = failure(header, &error, store.is_fenced());

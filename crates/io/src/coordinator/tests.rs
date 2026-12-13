@@ -94,6 +94,15 @@ fn enqueue(
     if matches!(operation, Operation::Read | Operation::Write) {
         header.count = 1;
     }
+    enqueue_header(owner, client, header, payload)
+}
+
+fn enqueue_header(
+    owner: &mut Coordinator,
+    client: &shm::Client,
+    mut header: Header,
+    payload: &[u8],
+) -> io::Result<shm::Pending> {
     header.payload_len = payload.len() as u32;
     header.validate_request()?;
     let mut buffer = vec![0; MAX_HEADER_BYTES + payload.len()];
@@ -169,6 +178,8 @@ fn sampled_jobs_keep_window_membership_and_nonoverlapping_stage_totals() -> io::
             assert_eq!(status(pending)?, Status::Ok);
         }
         let report = profile.report()?;
+        assert_eq!(report["reads"]["requests"], 1);
+        assert_eq!(report["reads"]["peak_outstanding"], 2);
         let read = &report["operations"]["read"];
         assert_eq!(read["attempted"], 1);
         assert_eq!(read["unfinished"], 0);
@@ -184,6 +195,51 @@ fn sampled_jobs_keep_window_membership_and_nonoverlapping_stage_totals() -> io::
             .sum();
         assert_eq!(sum, stages["total"]["total_ns"]);
         assert!(stages["file_job"]["total_ns"].as_u64().expect("file time") >= 20_000_000);
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
+fn disjoint_same_fork_reads_queue_but_only_one_is_submitted() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        owner
+            .store
+            .as_mut()
+            .expect("store")
+            .zero_extend(MAIN, 1, 2)
+            .await?;
+        let profile = Arc::new(Profile::new(2)?);
+        profile.started.store(true, Ordering::Relaxed);
+        owner.profile = Some(profile.clone());
+        let a = shm::Client::open(directory.ipc())?;
+        let b = shm::Client::open(directory.ipc())?;
+        let first = enqueue(&mut owner, &a, 1, Operation::Read, MAIN, &[])?;
+        owner.schedule()?;
+        let mut header = Header::request(Operation::Read, IDENTITY, 2);
+        header.request_id = 2;
+        header.relation = Some(MAIN);
+        header.block = 1;
+        header.count = 2;
+        let second = enqueue_header(&mut owner, &b, header, &[])?;
+        owner.schedule()?;
+        assert_eq!(owner.active.len(), 1);
+        assert_eq!(owner.queue.len(), 1);
+        finish_one(&mut owner).await?;
+        assert_eq!(completion(&first)?.count, 1);
+        owner.schedule()?;
+        finish_one(&mut owner).await?;
+        assert_eq!(completion(&second)?.count, 2);
+        let report = profile.report()?;
+        assert_eq!(
+            report["reads"]["requests_by_page_count"],
+            serde_json::json!({"1":1,"2":1})
+        );
+        assert_eq!(report["reads"]["pages_per_request"], 1.5);
+        assert_eq!(report["reads"]["peak_outstanding"], 2);
+        assert_eq!(report["reads"]["peak_submitted"], 1);
+        assert_eq!(report["operations"]["read"]["attempted"], 1);
         owner.run(Arc::new(AtomicBool::new(true))).await
     })
 }

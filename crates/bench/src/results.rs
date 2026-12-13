@@ -6,6 +6,130 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::Mode;
+
+pub struct ScanGeometry {
+    pub heap_pages: u32,
+    pub block_bytes: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ScanMetrics {
+    heap_pages: u32,
+    block_bytes: u32,
+    pub logical_mib_per_second: f64,
+    postgres_cpu_ms_per_logical_mib: Option<f64>,
+    service_cpu_ms_per_logical_mib: Option<f64>,
+    bulkread_operations: u64,
+    bulkread_bytes: u64,
+    readv: Option<CallbackCounts>,
+    startreadv: Option<CallbackCounts>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CallbackCounts {
+    calls: u64,
+    blocks: u64,
+}
+
+impl ScanGeometry {
+    pub fn heap_bytes(&self) -> u64 {
+        u64::from(self.heap_pages) * u64::from(self.block_bytes)
+    }
+
+    pub fn metrics(
+        &self,
+        mode: Mode,
+        tx: &Transactions,
+        before: &Value,
+        after: &Value,
+        resources: Option<&Value>,
+    ) -> Result<ScanMetrics> {
+        let mib_per_scan = self.heap_bytes() as f64 / (1024.0 * 1024.0);
+        let cpu = |group: &str| -> Result<Option<f64>> {
+            resources
+                .map(|r| {
+                    let seconds = r["groups"][group]["cpu_seconds"]
+                        .as_f64()
+                        .with_context(|| format!("missing CPU seconds for {group}"))?;
+                    Ok(seconds * 1000.0 / (tx.successful as f64 * mib_per_scan))
+                })
+                .transpose()
+        };
+        let counters =
+            |section: &str, filters: &[(&str, &str)], keys: [&str; 2]| -> Result<(u64, u64)> {
+                let row = |snapshot: &Value| -> Result<(u64, u64)> {
+                    let rows = snapshot[section]
+                        .as_array()
+                        .with_context(|| format!("missing {section} rows"))?;
+                    let mut matches = rows
+                        .iter()
+                        .filter(|r| filters.iter().all(|(k, v)| r[*k] == *v));
+                    let row = matches
+                        .next()
+                        .with_context(|| format!("missing {section} {filters:?}"))?;
+                    ensure!(matches.next().is_none(), "duplicate {section} {filters:?}");
+                    let get = |key: &str| {
+                        row[key]
+                            .as_u64()
+                            .with_context(|| format!("invalid {section}.{key}"))
+                    };
+                    Ok((get(keys[0])?, get(keys[1])?))
+                };
+                let (a, b) = row(before)?;
+                let (c, d) = row(after)?;
+                Ok((
+                    c.checked_sub(a).context("scan counter decreased")?,
+                    d.checked_sub(b).context("scan counter decreased")?,
+                ))
+            };
+        let callback = |op| -> Result<Option<CallbackCounts>> {
+            if !matches!(mode, Mode::MdAdapter | Mode::FileService) {
+                return Ok(None);
+            }
+            let (calls, blocks) = counters("smgr", &[("operation", op)], ["calls", "blocks"])?;
+            Ok(Some(CallbackCounts { calls, blocks }))
+        };
+        let (bulkread_operations, bulkread_bytes) = counters(
+            "io",
+            &[
+                ("backend_type", "client backend"),
+                ("object", "relation"),
+                ("context", "bulkread"),
+            ],
+            ["reads", "read_bytes"],
+        )?;
+        ensure!(
+            bulkread_operations > 0 && bulkread_bytes > 0,
+            "no PostgreSQL bulk reads observed during scan"
+        );
+        let readv = callback("readv")?;
+        let startreadv = callback("startreadv")?;
+        if let (Some(readv), Some(startreadv)) = (&readv, &startreadv) {
+            ensure!(
+                readv.blocks > 0 || startreadv.blocks > 0,
+                "no routed blocks read during scan"
+            );
+        }
+        Ok(ScanMetrics {
+            heap_pages: self.heap_pages,
+            block_bytes: self.block_bytes,
+            logical_mib_per_second: mib_per_scan * tx.tps,
+            postgres_cpu_ms_per_logical_mib: cpu("postgres")?,
+            service_cpu_ms_per_logical_mib: if mode == Mode::FileService {
+                cpu("service")?
+            } else {
+                None
+            },
+            bulkread_operations,
+            bulkread_bytes,
+            readv,
+            startreadv,
+        })
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Transactions {
@@ -112,6 +236,51 @@ fn field<'a>(summary: &'a str, prefix: &str) -> Result<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scan_rates_distinguish_logical_work_from_observed_io() -> Result<()> {
+        let geometry = ScanGeometry {
+            heap_pages: 2048,
+            block_bytes: 8192,
+        };
+        let tx = Transactions {
+            successful: 4,
+            failed: 0,
+            tps: 2.0,
+            p50_ms: 0.0,
+            p95_ms: 0.0,
+            p99_ms: 0.0,
+        };
+        let snapshot = |n| {
+            json!({
+                "io":[{"backend_type":"client backend","object":"relation","context":"bulkread","reads":n,"read_bytes":n*16384}],
+                "smgr":[{"operation":"startreadv","calls":n,"blocks":n*2},{"operation":"readv","calls":0,"blocks":0}],
+            })
+        };
+        let before = snapshot(10);
+        let after = snapshot(20);
+        let resources =
+            json!({"groups":{"postgres":{"cpu_seconds":1.6},"service":{"cpu_seconds":0.8}}});
+        let scan = geometry.metrics(Mode::FileService, &tx, &before, &after, Some(&resources))?;
+        assert_eq!(scan.logical_mib_per_second, 32.0);
+        assert_eq!(scan.postgres_cpu_ms_per_logical_mib, Some(25.0));
+        assert_eq!(scan.service_cpu_ms_per_logical_mib, Some(12.5));
+        assert_eq!(
+            (scan.bulkread_operations, scan.bulkread_bytes),
+            (10, 163840)
+        );
+        let callback = scan.startreadv.expect("routed reads");
+        assert_eq!((callback.calls, callback.blocks), (10, 20));
+        let md = geometry.metrics(Mode::Md, &tx, &before, &after, None)?;
+        assert!(md.startreadv.is_none() && md.postgres_cpu_ms_per_logical_mib.is_none());
+        assert!(
+            geometry
+                .metrics(Mode::Md, &tx, &after, &before, None)
+                .is_err()
+        );
+        Ok(())
+    }
 
     fn fixture(directory: &Path) -> Result<()> {
         fs::write(

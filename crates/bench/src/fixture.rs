@@ -15,11 +15,14 @@ use iceoryx2::{
     prelude::{CallbackProgression, ipc},
 };
 use pg_spd_protocol::shm;
-use postgres::{Client, Config, NoTls};
+use postgres::{Client, Config, NoTls, SimpleQueryMessage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::{Mode, Options, process, results::write_json};
+use crate::{
+    Mode, Options, SCAN_SQL, Workload, process,
+    results::{ScanGeometry, write_json},
+};
 
 pub struct Fixture {
     root: Option<TempDir>,
@@ -29,6 +32,7 @@ pub struct Fixture {
     postgres: Option<Child>,
     service: Option<Child>,
     pub mode: Mode,
+    workload: Workload,
     profile_io_every: u32,
 }
 
@@ -58,6 +62,7 @@ impl Fixture {
             postgres: None,
             service: None,
             mode,
+            workload: options.workload,
             profile_io_every: options.profile_io_every,
         };
         for name in ["socket", "tablespace", "store"] {
@@ -117,7 +122,7 @@ impl Fixture {
             unix_socket_directories = {}\n\
             port = 54339\n\
             io_method = 'sync'\n\
-            shared_buffers = '4MB'\n\
+            shared_buffers = '{}MB'\n\
             work_mem = '1MB'\n\
             maintenance_work_mem = '16MB'\n\
             max_connections = 12\n\
@@ -133,8 +138,12 @@ impl Fixture {
             log_checkpoints = on\n\
             shared_preload_libraries = {}\n",
             quote(self.path().join("socket").to_str().context("socket path")?),
+            options.shared_buffers_mib,
             quote(if self.mode == Mode::Md { "" } else { "pg_spd" })
         )?;
+        if let Some(pages) = options.scan_combine_pages {
+            writeln!(config, "io_combine_limit = {pages}")?;
+        }
         drop(config);
         self.start_pg(stop)?;
         let mut client = self.connect()?;
@@ -214,7 +223,7 @@ impl Fixture {
             self.pgbench().args([
                 "-i",
                 "-s",
-                "1",
+                &options.scale.to_string(),
                 "-I",
                 "tgp",
                 "--tablespace=bench_target",
@@ -234,7 +243,12 @@ impl Fixture {
         ] {
             client.batch_execute(sql)?;
         }
-        self.verify()?;
+        drop(client);
+        self.verify(options.scale)?;
+        if options.scan_restart_before_warmup {
+            self.stop_pg()?;
+            self.start_pg(stop)?;
+        }
         Ok(())
     }
 
@@ -426,11 +440,62 @@ impl Fixture {
         Ok(Value::Object(snapshot))
     }
 
-    pub fn verify(&self) -> Result<()> {
+    pub fn scan_geometry(&self) -> Result<ScanGeometry> {
         let mut client = self.connect()?;
-        let valid: bool = client.query_one(
-            "SELECT count(*)=100000 AND sum(aid)=5000050000 AND sum(abalance)=0 FROM pgbench_accounts", &[],
-        )?.get(0);
+        // pg_relation_size walks md files and is intentionally unsupported in service mode.
+        // VACUUM (ANALYZE) just recorded relpages; no workload changes the heap.
+        let row = client.query_one(
+            "SELECT relpages, current_setting('block_size')::int, \
+             pg_size_bytes(current_setting('shared_buffers')) \
+             FROM pg_class WHERE oid = 'pgbench_accounts'::regclass",
+            &[],
+        )?;
+        let geometry = ScanGeometry {
+            heap_pages: row.try_get::<_, i32>(0)?.try_into()?,
+            block_bytes: row.try_get::<_, i32>(1)?.try_into()?,
+        };
+        let shared_bytes: u64 = row.try_get::<_, i64>(2)?.try_into()?;
+        ensure!(
+            geometry.heap_bytes() > shared_bytes,
+            "scan heap must exceed shared_buffers"
+        );
+        let messages = client.simple_query(&format!("EXPLAIN (FORMAT JSON) {SCAN_SQL}"))?;
+        let raw = messages
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0),
+                _ => None,
+            })
+            .context("missing scan plan")?;
+        let plan: Value = serde_json::from_str(raw)?;
+        write_json(
+            &self.output.join("scan-plan.json"),
+            &json!({
+                "plan": plan, "heap_pages_after_vacuum": geometry.heap_pages,
+                "block_bytes": geometry.block_bytes, "shared_buffer_bytes": shared_bytes,
+            }),
+        )?;
+        let root = &plan[0]["Plan"];
+        let child = &root["Plans"][0];
+        ensure!(
+            root["Node Type"] == "Aggregate"
+                && child["Node Type"] == "Seq Scan"
+                && child["Relation Name"] == "pgbench_accounts"
+                && child["Parallel Aware"] == false,
+            "expected a serial aggregate over a sequential scan of pgbench_accounts; see scan-plan.json"
+        );
+        Ok(geometry)
+    }
+
+    pub fn verify(&self, scale: u32) -> Result<()> {
+        let mut client = self.connect()?;
+        let accounts = 100_000 * i64::from(scale);
+        let valid: bool = client
+            .query_one(
+                "SELECT count(*)=$1 AND sum(aid)=$2 AND sum(abalance)=0 FROM pgbench_accounts",
+                &[&accounts, &(accounts * (accounts + 1) / 2)],
+            )?
+            .get(0);
         ensure!(valid, "pgbench account contents changed or are incomplete");
         let rows = client.query(
             "SELECT c.relname, c.reltablespace = t.oid, pg_relation_filepath(c.oid) \
@@ -512,6 +577,14 @@ impl Fixture {
                 report["status"] == "ok" && report["started"] == true && report["stopped"] == true,
                 "service profile window/output is incomplete"
             );
+            if self.workload == Workload::SeqScan {
+                ensure!(
+                    report["reads"]["requests"].as_u64().context(
+                        "missing service read admissions; use a matching pg_spd_io binary"
+                    )? > 0,
+                    "no reads admitted during profiled scan"
+                );
+            }
         }
         if self.mode == Mode::FileService {
             let ipc_directory = self.ipc_path();
