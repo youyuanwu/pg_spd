@@ -349,6 +349,18 @@ reads/writes and runs at most two file jobs using `spawn_blocking`. There is no
 Each file job receives only owned buffers and reference-counted file/store-lock
 handles, never IPC loans or PostgreSQL resources.
 
+Optional benchmark profiling uses fixed-size histograms, not per-request logs.
+`serve --profile-every N --profile-output NEW_FILE` samples read/write request
+IDs divisible by N (1-1,000,000). SIGUSR1 starts and SIGUSR2 stops one admission
+window; selected jobs still finish and contribute after the stop signal.
+The report is written on quiescent shutdown. Without the flags, profiling and
+these signal handlers are disabled. PostgreSQL's restart-only
+`pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter
+records returned exchange stages outside iceoryx2 library frames. Sampling
+adds clocks/counter updates, not new wait sets, IPC ports, or storage work.
+Keep it off for ordinary runs and compare matched profiling-off/on runs.
+See [profiling units and limitations](benchmark-infrastructure.md#optional-steady-state-profiling).
+
 Reads and writes to different relation forks can overlap. All page I/O within
 one fork is ordered by its in-flight ticket. Create, extend/zero-extend,
 truncate, drop, sync, Hello/Ping, and existence/size lookups are global scheduling

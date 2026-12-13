@@ -130,8 +130,8 @@ total with the uninstrumented reused-node phase to assess timing overhead.
 These stages do not include node creation or teardown. Hello includes first-use
 IPC connection work, the full round-trip/response validation, and standalone
 `EventWait` preparation; it is not isolated service dispatch or PostgreSQL
-wait-set allocation. PostgreSQL wait and server queue/execution breakdowns
-remain uninstrumented.
+wait-set allocation. These connection probes do not measure steady-state
+PostgreSQL wait or server execution; use the optional page profiling below.
 
 `connection_details` breaks notification setup into event-service open,
 listener creation, and notifier creation. Hello details measure wait preparation,
@@ -141,6 +141,72 @@ Details are nested within their parent stage, not additional costs to add to
 the connection total. Client-port creation remains one upstream call; its internal
 allocation/registration phases are not separately measured. Timers run only in
 the separate instrumented probe, never during timed SQL.
+
+### Optional steady-state profiling
+
+After installing/building matching release binaries, add
+`--profile-io-every 64` to the benchmark command. The range is 0-1,000,000;
+0 (default) disables both page profiling and CPU/RSS collection. Sampling
+selects read/write exchanges whose request ID is divisible by the interval.
+No per-request logs are written and histogram memory is fixed.
+
+```sh
+target/release/pg_spd_bench --modes md,file-service --seconds 10 --warmup 2 \
+    --repetitions 3 --profile-io-every 64 --ipc-root /dev/shm
+```
+
+The runner records:
+
+- `client-profile.json`: PostgreSQL shared-counter deltas between the before/after
+  measurement snapshots. Stages cover transport total, wait preparation, encoding,
+  owner checks, request loan/send, notification, polling/decoding, and actual
+  PostgreSQL host waiting (including its interrupt/descriptor checks).
+  Connection creation, typed-client validation/copy-out, adapter scatter, and
+  later SQL/page validation are outside these exchange timings. Concurrent background
+  page I/O is included. Attempted, returned, and failed counter deltas plus
+  unreturned counts at both boundaries expose errors and unwinding/in-flight
+  work. A completion-counter delta can include the full duration of an exchange
+  started before the first snapshot, so returned samples can exceed attempts
+  in that window. The underlying `pg_spd_io_profile()` counters are cumulative.
+- `service-profile.json`: sampled page jobs admitted after validation in a
+  one-shot profiling window. The runner sends SIGUSR1 to its own service after
+  warmup and SIGUSR2 after measurement. Queue, preparation, blocking-worker queue,
+  owned file-job execution, completion/reply attempt, and total are recorded.
+  Already selected jobs are recorded even if they finish after SIGUSR2. Transport
+  receive/validation and shared-memory queueing before admission are excluded.
+  File jobs include synchronization for writes; this is not isolated device I/O.
+  Attempted/failed/unfinished counts and per-stage sample counts expose partial
+  completions. The JSON is written only after quiescent service shutdown.
+- `resources.json`: 250 ms `/proc` samples of only the owned PostgreSQL process
+  tree, service process (including its threads), pgbench, and runner. CPU is
+  sampled user+system time; 100% means one core. Short-lived processes and CPU
+  between the last observation and exit can be missed. RSS is summed process
+  RSS, not unique memory; shared mappings are double-counted. Raw samples,
+  observed-process counts, transient exits and lineage changes are retained.
+  At most 512 snapshots and 1,024 observed process identities are allowed;
+  sampling failures fail the case rather than producing fabricated metrics.
+
+The PostgreSQL fixture sets restart-only `pg_spd.profile_io_every` to the same
+interval. Standalone service users can opt in with
+`--profile-every N --profile-output NEW_FILE`; send the one-shot start/stop
+signals only to that service's own PID. Without these flags, signals are not
+registered and service profiling is disabled.
+
+Histograms have 56 power-of-two microsecond buckets. Means use actual summed
+nanoseconds; p50/p95/p99 are **bucket upper bounds**, not exact percentiles.
+Subtract counters/buckets before calculating window percentiles, never subtract
+percentiles. Client waiting overlaps server execution, so client/server stages
+must not be added together. Returned transport errors/non-OK service statuses
+and server storage failures have different meanings; these counters do not
+replace pgbench error counts.
+
+Compare identical profiling-off/on runs to measure observer overhead.
+Request-ID sampling can alias periodic workloads; compare another interval if
+the results depend on selection.
+CPU flamegraphs and off-CPU tracing are complementary, not automatically collected.
+On restricted shared hosts, do not change perf policy or acquire privileges
+automatically. Use separately authorized profiling with debug-symbol builds,
+and do not substitute those binaries into an unchanged benchmark comparison.
 
 For a transaction-lifetime diagnostic, run `just bench-attribution 32`, or set
 `--queries-per-transaction 1..64` explicitly. The default 1 preserves pgbench's
@@ -181,8 +247,8 @@ retained fixture paths. A suite manifest starts as incomplete, and failures
 produce a nonzero exit. SIGINT/SIGTERM requests owned cleanup.
 
 Not implemented yet: write/scan workloads, capacity configuration, cache-profile
-selection, process CPU/RSS sampling, physical-allocation tracking, query-plan
-capture, derived SQL counter deltas, and detailed IPC/queue/barrier timing.
+selection, physical-allocation tracking, query-plan capture, general SQL counter
+deltas, and detailed lifecycle-barrier timing.
 Missing resource/timing instrumentation is explicitly marked in the manifest.
 SQL statistics are asynchronous snapshots, not exact per-request measurements.
 Do not use the initial runner to claim sustained-write or device-cold performance.
@@ -440,11 +506,11 @@ sampling. Optional `pidstat`, `iostat`, tracing, or privileged tools must be
 detected explicitly, not installed or enabled automatically. Mark unavailable
 optional metrics; fail when a required metric cannot be collected.
 
-The probes above expose connection stages and aggregate round-trip timings.
-Separating PostgreSQL wait preparation, IPC wait, queue wait, execution, copying,
-and barrier time remains future instrumentation. Use bounded counters/histograms
-and measure instrumentation overhead when adding that breakdown. Do not infer
-it by subtracting unrelated end-to-end percentile measurements.
+The standalone probes expose connection stages and aggregate round-trip timings.
+Optional page profiling adds actual PostgreSQL wait and service worker stages.
+Isolating adapter copying, syscalls/device execution, and lifecycle barriers
+remains future instrumentation. Measure observer overhead and do not infer
+component times by subtracting unrelated end-to-end percentile measurements.
 
 Proposed output under a git-ignored run directory inside `.pgrx/`:
 

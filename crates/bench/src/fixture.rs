@@ -29,6 +29,7 @@ pub struct Fixture {
     postgres: Option<Child>,
     service: Option<Child>,
     pub mode: Mode,
+    profile_io_every: u32,
 }
 
 impl Fixture {
@@ -57,6 +58,7 @@ impl Fixture {
             postgres: None,
             service: None,
             mode,
+            profile_io_every: options.profile_io_every,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -179,6 +181,12 @@ impl Fixture {
                     )?
                     .get(0);
                 client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
+                if options.profile_io_every > 0 {
+                    client.batch_execute(&format!(
+                        "ALTER SYSTEM SET pg_spd.profile_io_every = {}",
+                        options.profile_io_every
+                    ))?;
+                }
                 client.batch_execute(&format!(
                     "ALTER SYSTEM SET pg_spd.ipc_directory = {directory}"
                 ))?;
@@ -254,6 +262,39 @@ impl Fixture {
         command
     }
 
+    pub fn process_ids(&self) -> Result<(u32, Option<u32>)> {
+        Ok((
+            self.postgres
+                .as_ref()
+                .context("PostgreSQL is not running")?
+                .id(),
+            self.service.as_ref().map(Child::id),
+        ))
+    }
+
+    pub fn signal_profile(&self, start: bool) -> Result<()> {
+        ensure!(
+            self.profile_io_every > 0 && self.mode == Mode::FileService,
+            "service profiling is disabled"
+        );
+        let pid = self
+            .service
+            .as_ref()
+            .context("service is not running")?
+            .id();
+        ensure!(
+            unsafe {
+                libc::kill(
+                    pid as i32,
+                    if start { libc::SIGUSR1 } else { libc::SIGUSR2 },
+                )
+            } == 0,
+            "service profiling signal: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(())
+    }
+
     fn start_pg(&mut self, stop: &AtomicBool) -> Result<()> {
         let log = OpenOptions::new()
             .create(true)
@@ -309,19 +350,25 @@ impl Fixture {
             stop,
         )?;
         let log = File::create(self.output.join("service.log"))?;
-        self.service = Some(
-            Command::new(&options.service)
-                .arg("serve")
-                .arg(self.path().join("store"))
-                .arg(self.ipc_path())
-                .arg(identity)
-                .arg("--max-clients")
-                .arg(pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS.to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log.try_clone()?))
-                .stderr(Stdio::from(log))
-                .spawn()?,
-        );
+        let mut command = Command::new(&options.service);
+        command
+            .arg("serve")
+            .arg(self.path().join("store"))
+            .arg(self.ipc_path())
+            .arg(identity)
+            .arg("--max-clients")
+            .arg(pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log));
+        if options.profile_io_every > 0 {
+            command
+                .arg("--profile-every")
+                .arg(options.profile_io_every.to_string())
+                .arg("--profile-output")
+                .arg(self.output.join("service-profile.json"));
+        }
+        self.service = Some(command.spawn()?);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             ensure!(!stop.load(Ordering::Relaxed), "benchmark interrupted");
@@ -370,6 +417,12 @@ impl Fixture {
             serde_json::from_str(&raw)?
         };
         snapshot.insert("smgr".into(), smgr);
+        if self.mode == Mode::FileService && self.profile_io_every > 0 {
+            let raw: String = client
+                .query_one("SELECT json_agg(s)::text FROM pg_spd_io_profile() s", &[])?
+                .get(0);
+            snapshot.insert("io_profile".into(), serde_json::from_str(&raw)?);
+        }
         Ok(Value::Object(snapshot))
     }
 
@@ -451,6 +504,14 @@ impl Fixture {
             let status = process::wait(child, Duration::from_secs(10))?;
             self.service = None;
             ensure!(status.success(), "service shutdown failed: {status}");
+        }
+        if !preserve && self.mode == Mode::FileService && self.profile_io_every > 0 {
+            let report: Value =
+                serde_json::from_slice(&fs::read(self.output.join("service-profile.json"))?)?;
+            ensure!(
+                report["status"] == "ok" && report["started"] == true && report["stopped"] == true,
+                "service profile window/output is incomplete"
+            );
         }
         if self.mode == Mode::FileService {
             let ipc_directory = self.ipc_path();

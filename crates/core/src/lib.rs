@@ -15,6 +15,7 @@ static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 static SERVICE: GucSetting<bool> = GucSetting::<bool>::new(false);
 static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
+static PROFILE_IO_EVERY: GucSetting<i32> = GucSetting::<i32>::new(0);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -76,6 +77,16 @@ pub extern "C-unwind" fn _PG_init() {
     {
         error!("pg_spd service mode requires an absolute pg_spd.ipc_directory");
     }
+    GucRegistry::define_int_guc(
+        c"pg_spd.profile_io_every",
+        c"Sample every Nth read/write exchange for benchmark diagnostics (0 disables).",
+        c"Adds timing overhead; histogram percentiles are bucket upper bounds.",
+        &PROFILE_IO_EVERY,
+        0,
+        1_000_000,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
     smgr::install();
 }
 
@@ -106,6 +117,43 @@ fn pg_spd_smgr_stats() -> TableIterator<
             count(snapshot.checkpointer_calls),
             count(snapshot.startup_calls),
         ));
+    }
+    TableIterator::new(rows)
+}
+
+#[pg_extern]
+#[allow(
+    clippy::type_complexity,
+    reason = "pgrx requires explicit SQL column names and types"
+)]
+fn pg_spd_io_profile() -> TableIterator<
+    'static,
+    (
+        name!(operation, String),
+        name!(stage, String),
+        name!(attempted, i64),
+        name!(failed, i64),
+        name!(samples, i64),
+        name!(total_ns, i64),
+        name!(buckets, Vec<i64>),
+    ),
+> {
+    let data = smgr::io_profile();
+    let count = |value| i64::try_from(value).expect("pg_spd profile exceeded SQL bigint");
+    let mut rows = Vec::new();
+    for (operation, name) in ["read", "write"].iter().enumerate() {
+        for (stage, label) in pg_spd_protocol::profile::CLIENT_STAGES.iter().enumerate() {
+            let histogram = &data.stages[operation][stage];
+            rows.push((
+                (*name).to_owned(),
+                (*label).to_owned(),
+                count(data.attempted[operation]),
+                count(data.failed[operation]),
+                count(histogram.samples),
+                count(histogram.total_ns),
+                histogram.buckets.iter().copied().map(count).collect(),
+            ));
+        }
     }
     TableIterator::new(rows)
 }

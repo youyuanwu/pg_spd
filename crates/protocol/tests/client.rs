@@ -96,6 +96,92 @@ fn with_peer(
 }
 
 #[test]
+fn sampled_host_observer_runs_after_pending_release_without_changing_response() -> io::Result<()> {
+    struct SampleWait {
+        observed: mpsc::SyncSender<()>,
+        checked: mpsc::Receiver<()>,
+    }
+    impl shm::Wait for SampleWait {
+        fn sample_exchange(&mut self, header: Header) -> bool {
+            header.operation == Operation::Read
+        }
+        fn record_exchange(
+            &mut self,
+            header: Header,
+            timings: &shm::ExchangeTimings,
+            elapsed: Duration,
+            failed: bool,
+        ) {
+            assert_eq!(header.operation, Operation::Read);
+            assert!(!failed);
+            assert!(
+                timings.wait_preparation
+                    + timings.encoding
+                    + timings.owner_check
+                    + timings.request_loan
+                    + timings.request_send
+                    + timings.notification
+                    + timings.response_poll
+                    + timings.response_wait
+                    <= elapsed
+            );
+            self.observed.send(()).expect("observer signal");
+            self.checked
+                .recv_timeout(TIMEOUT)
+                .expect("pending-release check");
+        }
+        fn wait(
+            &mut self,
+            notifications: shm::Notifications<'_>,
+            timeout: Duration,
+        ) -> io::Result<()> {
+            notifications.wait(timeout)
+        }
+    }
+    let (observed, observation) = mpsc::sync_channel(1);
+    let (checked, check) = mpsc::sync_channel(1);
+    with_peer(
+        move |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let frame = decode_message(request.payload())?;
+            server.respond(
+                &request,
+                &Frame {
+                    header: frame.header.response(Status::Ok, 1, 8192),
+                    payload: vec![37; 8192],
+                },
+            )?;
+            observation
+                .recv_timeout(TIMEOUT)
+                .map_err(io::Error::other)?;
+            assert!(
+                !request.is_connected(),
+                "observer held the pending response"
+            );
+            checked.send(()).map_err(io::Error::other)?;
+            Ok(())
+        },
+        move |root| {
+            let mut client = Client::connect_with_wait(
+                root,
+                IDENTITY,
+                1,
+                TIMEOUT,
+                SampleWait {
+                    observed,
+                    checked: check,
+                },
+            )?;
+            let mut page = [0; 8192];
+            client.read_pages(RELATION, 0, &mut page)?;
+            assert_eq!(page, [37; 8192]);
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn mismatched_completions_fence_the_client() -> io::Result<()> {
     with_peer(
         |server| {

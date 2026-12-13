@@ -65,6 +65,17 @@ pub fn run(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<()> {
+    run_observed(command, directory, name, timeout, stop, |_| Ok(()))
+}
+
+pub fn run_observed(
+    command: &mut Command,
+    directory: &Path,
+    name: &str,
+    timeout: Duration,
+    stop: &AtomicBool,
+    mut observe: impl FnMut(u32) -> Result<()>,
+) -> Result<()> {
     let mut child = spawn(command, directory, name)?;
     let deadline = Instant::now() + timeout;
     let outcome = (|| {
@@ -75,6 +86,7 @@ pub fn run(
                 "case output exceeded the {} MiB limit",
                 LOG_LIMIT / 1024 / 1024
             );
+            observe(child.id())?;
             if let Some(status) = child.try_wait()? {
                 ensure!(
                     status.success(),
@@ -111,6 +123,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("timed out"));
+        Ok(())
+    }
+
+    #[test]
+    fn observer_failure_is_reported_and_child_is_reaped() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let error = run_observed(
+            Command::new("sleep").arg("30"),
+            directory.path(),
+            "observer",
+            Duration::from_secs(30),
+            &AtomicBool::new(false),
+            |_| bail!("injected resource sampler failure"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("sampler failure"));
         Ok(())
     }
 

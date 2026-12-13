@@ -885,6 +885,7 @@ fn service_backed_relations_preserve_lifecycle_and_wal_recovery() -> Result<()> 
         )?
         .get(0);
     let mut service = Service::new(cluster_id.parse()?)?;
+    client.batch_execute("ALTER SYSTEM SET pg_spd.profile_io_every = 1")?;
     enable_service(&cluster, &mut client, &service)?;
     drop(client);
     cluster.stop("fast")?;

@@ -9,9 +9,9 @@ use std::{
 };
 
 use pg_spd_protocol::{
-    StoreIdentity,
+    Header, Operation, StoreIdentity,
     client::Client,
-    shm::{Notifications, Wait},
+    shm::{ExchangeTimings, Notifications, Wait},
 };
 use pgrx::prelude::*;
 
@@ -106,6 +106,50 @@ pub(crate) struct PgWait {
 }
 
 impl Wait for PgWait {
+    fn sample_exchange(&mut self, header: Header) -> bool {
+        let every = crate::PROFILE_IO_EVERY.get() as u64;
+        let operation = match header.operation {
+            Operation::Read => 0,
+            Operation::Write => 1,
+            _ => return false,
+        };
+        if every != 0 && header.request_id.is_multiple_of(every) {
+            crate::smgr::begin_io_sample(operation);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_exchange(
+        &mut self,
+        header: Header,
+        timings: &ExchangeTimings,
+        elapsed: Duration,
+        failed: bool,
+    ) {
+        let operation = match header.operation {
+            Operation::Read => 0,
+            Operation::Write => 1,
+            _ => unreachable!("sampled page operation"),
+        };
+        crate::smgr::record_io_sample(
+            operation,
+            [
+                Some(elapsed),
+                Some(timings.wait_preparation),
+                Some(timings.encoding),
+                Some(timings.owner_check),
+                Some(timings.request_loan),
+                Some(timings.request_send),
+                Some(timings.notification),
+                Some(timings.response_poll),
+                Some(timings.response_wait),
+            ],
+            failed,
+        );
+    }
+
     fn check_interrupts(&mut self) -> io::Result<()> {
         // Holdoffs and critical sections defer cancellation until the callback drains.
         pgrx::check_for_interrupts();

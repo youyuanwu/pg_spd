@@ -281,6 +281,20 @@ pub trait Wait {
         Ok(())
     }
 
+    fn sample_exchange(&mut self, _header: Header) -> bool {
+        false
+    }
+
+    /// Called after transport loans are released, outside iceoryx2 library frames.
+    fn record_exchange(
+        &mut self,
+        _header: Header,
+        _timings: &ExchangeTimings,
+        _elapsed: Duration,
+        _failed: bool,
+    ) {
+    }
+
     fn wait(&mut self, notifications: Notifications<'_>, timeout: Duration) -> io::Result<()>;
 }
 
@@ -686,6 +700,34 @@ impl Client {
     }
 
     pub(crate) fn exchange_using(
+        &self,
+        header: Header,
+        payload: &[u8],
+        deadline: Instant,
+        wait: &mut impl Wait,
+        timings: Option<&mut ExchangeTimings>,
+    ) -> io::Result<Frame> {
+        let sampled = timings.is_none() && wait.sample_exchange(header);
+        let mut host_timings = sampled.then(ExchangeTimings::default);
+        let started = sampled.then(Instant::now);
+        let result = self.exchange_inner(
+            header,
+            payload,
+            deadline,
+            wait,
+            timings.or(host_timings.as_mut()),
+        );
+        if let Some((timings, started)) = host_timings.zip(started) {
+            let failed = match &result {
+                Ok(frame) => frame.header.status != crate::Status::Ok,
+                Err(_) => true,
+            };
+            wait.record_exchange(header, &timings, started.elapsed(), failed);
+        }
+        result
+    }
+
+    fn exchange_inner(
         &self,
         header: Header,
         payload: &[u8],

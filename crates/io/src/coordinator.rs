@@ -21,7 +21,7 @@ use tokio::{
     time::MissedTickBehavior,
 };
 
-use crate::{FILE_WORKERS, dispatch, dispatch_control, failure};
+use crate::{FILE_WORKERS, dispatch, dispatch_control, failure, profile::Profile};
 
 #[cfg(test)]
 mod tests;
@@ -29,12 +29,26 @@ mod tests;
 struct Queued {
     request: shm::Request,
     frame: Frame,
+    admitted: Option<Instant>,
+}
+
+struct JobResult {
+    result: io::Result<Vec<u8>>,
+    started: Option<Instant>,
+    finished: Option<Instant>,
+}
+
+struct JobTiming {
+    admitted: Instant,
+    selected: Instant,
+    submitted: Instant,
 }
 
 struct Active {
     request: shm::Request,
     header: Header,
     ticket: IoTicket,
+    timing: Option<JobTiming>,
 }
 
 struct Lifecycle {
@@ -48,10 +62,11 @@ pub(super) struct Coordinator {
     transport: shm::Server,
     queue: VecDeque<Queued>,
     active: HashMap<Id, Active>,
-    jobs: JoinSet<io::Result<Vec<u8>>>,
+    jobs: JoinSet<JobResult>,
     lifecycle: Option<Lifecycle>,
     housekeeping: Option<JoinHandle<io::Result<shm::CleanupReport>>>,
     limit: usize,
+    pub(super) profile: Option<Arc<Profile>>,
     #[cfg(test)]
     pub io_hook: Option<Arc<dyn Fn(Header) + Send + Sync>>,
     #[cfg(test)]
@@ -69,6 +84,7 @@ impl Coordinator {
             jobs: JoinSet::new(),
             lifecycle: None,
             housekeeping: None,
+            profile: None,
             #[cfg(test)]
             io_hook: None,
             #[cfg(test)]
@@ -183,7 +199,7 @@ impl Coordinator {
                     if let Some(error) = error {
                         self.respond(&request, &error);
                     } else {
-                        self.queue.push_back(Queued { request, frame });
+                        self.enqueue_validated(request, frame)?;
                     }
                 }
             }
@@ -256,6 +272,25 @@ impl Coordinator {
         self.queue.len() + self.active.len() + usize::from(self.lifecycle.is_some())
     }
 
+    fn enqueue_validated(&mut self, request: shm::Request, frame: Frame) -> io::Result<()> {
+        let admitted = if let Some(profile) = self
+            .profile
+            .as_ref()
+            .filter(|profile| profile.samples(frame.header))
+        {
+            profile.begin(frame.header)?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        self.queue.push_back(Queued {
+            request,
+            frame,
+            admitted,
+        });
+        Ok(())
+    }
+
     fn schedule(&mut self) -> io::Result<()> {
         if self.lifecycle.is_some() {
             return Ok(());
@@ -271,6 +306,13 @@ impl Coordinator {
                         "store requires controlled shutdown and recovery",
                     ),
                 );
+                if let Some(admitted) = queued.admitted {
+                    self.profile.as_ref().expect("enabled profile").finish(
+                        queued.frame.header,
+                        [None, None, None, None, None, Some(admitted.elapsed())],
+                        true,
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -295,6 +337,7 @@ impl Coordinator {
             };
             let queued = self.queue.remove(index).expect("queued request");
             let header = queued.frame.header;
+            let selected = queued.admitted.map(|_| Instant::now());
             if !matches!(header.operation, Operation::Read | Operation::Write) {
                 if let Some(response) = dispatch_control(store, header) {
                     self.respond(&queued.request, &response);
@@ -329,14 +372,22 @@ impl Coordinator {
                 operation,
             ) {
                 Ok((ticket, io)) => {
+                    let submitted = queued.admitted.map(|_| Instant::now());
+                    let sampled = queued.admitted.is_some();
                     #[cfg(test)]
                     let hook = self.io_hook.clone();
                     let task = self.jobs.spawn_blocking(move || {
+                        let started = sampled.then(Instant::now);
                         #[cfg(test)]
                         if let Some(hook) = hook {
                             hook(header);
                         }
-                        io.execute()
+                        let result = io.execute();
+                        JobResult {
+                            result,
+                            started,
+                            finished: sampled.then(Instant::now),
+                        }
                     });
                     self.active.insert(
                         task.id(),
@@ -344,29 +395,50 @@ impl Coordinator {
                             ticket,
                             header,
                             request: queued.request,
+                            timing: queued.admitted.map(|admitted| JobTiming {
+                                admitted,
+                                selected: selected.expect("sampled selection"),
+                                submitted: submitted.expect("sampled submission"),
+                            }),
                         },
                     );
                 }
                 Err(error) => {
                     let response = failure(header, &error, store.is_fenced());
                     self.respond(&queued.request, &response);
+                    if let Some(admitted) = queued.admitted {
+                        let end = Instant::now();
+                        self.profile.as_ref().expect("enabled profile").finish(
+                            header,
+                            [
+                                Some(selected.expect("sampled selection") - admitted),
+                                Some(end - selected.expect("sampled selection")),
+                                None,
+                                None,
+                                None,
+                                Some(end - admitted),
+                            ],
+                            true,
+                        )?;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn finish_io(
-        &mut self,
-        result: Result<(Id, io::Result<Vec<u8>>), JoinError>,
-    ) -> io::Result<()> {
-        let (id, result) = match result {
+    fn finish_io(&mut self, result: Result<(Id, JobResult), JoinError>) -> io::Result<()> {
+        let (id, job) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.store.as_mut().expect("I/O store").fence();
                 (
                     error.id(),
-                    Err(io::Error::other(format!("file worker failed: {error}"))),
+                    JobResult {
+                        result: Err(io::Error::other(format!("file worker failed: {error}"))),
+                        started: None,
+                        finished: None,
+                    },
                 )
             }
         };
@@ -375,7 +447,7 @@ impl Coordinator {
             .remove(&id)
             .ok_or_else(|| io::Error::other("untracked file completion"))?;
         let store = self.store.as_mut().expect("I/O store");
-        let result = store.complete_io(active.ticket, result);
+        let result = store.complete_io(active.ticket, job.result);
         let response = match result {
             Ok(payload) => {
                 let count = if active.header.operation == Operation::Read {
@@ -391,6 +463,23 @@ impl Coordinator {
             Err(error) => failure(active.header, &error, store.is_fenced()),
         };
         self.respond(&active.request, &response);
+        if let Some(timing) = active.timing {
+            let end = Instant::now();
+            self.profile.as_ref().expect("enabled profile").finish(
+                active.header,
+                [
+                    Some(timing.selected - timing.admitted),
+                    Some(timing.submitted - timing.selected),
+                    job.started.map(|started| started - timing.submitted),
+                    job.started
+                        .zip(job.finished)
+                        .map(|(started, finished)| finished - started),
+                    job.finished.map(|finished| end - finished),
+                    Some(end - timing.admitted),
+                ],
+                response.header.status != Status::Ok,
+            )?;
+        }
         Ok(())
     }
 

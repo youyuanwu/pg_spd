@@ -61,6 +61,11 @@ Relation close must not discard a client needed by another cached redo size.
 Failed exchanges/unwinding release the client and fence storage; there is no
 automatic reconnect/replay. Idle connected processes retain service admission
 slots, so configure bounded service capacity with background/diagnostic headroom.
+Optional `pg_spd.profile_io_every` sampling updates fixed-size shared histograms
+after transport loans are released, outside iceoryx2 library frames. It adds no
+PostgreSQL allocation or resource-owner attachment to critical callbacks.
+Its snapshot function exposes cumulative counters; benchmark windows subtract
+counter/bucket snapshots, not percentiles.
 Unlink uses `PgTryBuilder` to
 handle native PostgreSQL ERRORs and Rust panics after destructors run.
 `PgTryBuilder` clears handled PostgreSQL error state; the callback then restores

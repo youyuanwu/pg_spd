@@ -1,6 +1,7 @@
 mod fixture;
 mod probes;
 mod process;
+mod profile;
 mod results;
 
 use std::{
@@ -108,6 +109,9 @@ struct Cli {
         help = "Point reads per transaction; values above 1 use an explicit read-only SQL group"
     )]
     queries_per_transaction: u32,
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(..=1_000_000),
+        help = "Sample every Nth page exchange and collect measurement CPU/RSS (0 disables; e.g. 64)")]
+    profile_io_every: u32,
 }
 
 #[derive(Debug)]
@@ -125,6 +129,7 @@ struct Options {
     seed: u64,
     attribution_samples: u32,
     queries_per_transaction: u32,
+    profile_io_every: u32,
 }
 
 impl Cli {
@@ -167,6 +172,7 @@ impl Cli {
             seed: self.seed,
             attribution_samples: self.attribution_samples,
             queries_per_transaction: self.queries_per_transaction,
+            profile_io_every: self.profile_io_every,
         })
     }
 }
@@ -239,6 +245,7 @@ fn run(mut options: Options) -> Result<()> {
         "clients": options.clients, "jobs": 1, "seed": options.seed,
         "seconds": options.seconds, "warmup_seconds": options.warmup,
         "attribution_samples": options.attribution_samples,
+        "profile_io_every": options.profile_io_every,
         "repetitions": options.repetitions, "modes": options.modes,
         "order": "listed modes on odd repetitions, reversed on even repetitions",
         "cache_policy": "4 MiB shared buffers; declared warmup; OS/device caches uncontrolled",
@@ -248,8 +255,9 @@ fn run(mut options: Options) -> Result<()> {
             "service_clients": pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
             "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
         "unavailable_metrics": {
-            "cpu_rss": "resource sampling is not implemented in the smoke milestone",
-            "ipc_queue_barrier_latencies": "per-request queue/barrier and PostgreSQL wait timing is not implemented; optional standalone connection-stage probes are available"
+            "cpu_rss": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled /proc accounting; summed RSS double-counts shared mappings" },
+            "ipc_queue_barrier_latencies": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled page exchanges and file jobs; lifecycle barrier execution is not separately profiled" },
+            "flamegraph": "not collected; no privileged profiling or shared host policy changes"
         }
     });
     write_json(&options.output.join("manifest.json"), &manifest)?;
@@ -452,22 +460,71 @@ fn execute_case(
                 stop,
             )?;
         }
-        write_json(&directory.join("stats-before.json"), &fixture.snapshot()?)?;
+        let before = fixture.snapshot()?;
+        write_json(&directory.join("stats-before.json"), &before)?;
+        let mut resources = if options.profile_io_every > 0 {
+            let (postgres, service) = fixture.process_ids()?;
+            if case.mode == Mode::FileService {
+                fixture.signal_profile(true)?;
+            }
+            Some(profile::Resources::new(postgres, service)?)
+        } else {
+            None
+        };
         let started = Instant::now();
-        process::run(
-            benchmark(&fixture, options, &script)
-                .arg("-T")
-                .arg(options.seconds.to_string())
-                .arg("-l")
-                .arg("--log-prefix")
-                .arg(directory.join("transactions")),
-            directory,
-            "pgbench",
-            Duration::from_secs(options.seconds + 15),
-            stop,
-        )?;
+        let mut command = benchmark(&fixture, options, &script);
+        command
+            .arg("-T")
+            .arg(options.seconds.to_string())
+            .arg("-l")
+            .arg("--log-prefix")
+            .arg(directory.join("transactions"));
+        let run = if let Some(resources) = &mut resources {
+            process::run_observed(
+                &mut command,
+                directory,
+                "pgbench",
+                Duration::from_secs(options.seconds + 15),
+                stop,
+                |pid| resources.observe(pid),
+            )
+        } else {
+            process::run(
+                &mut command,
+                directory,
+                "pgbench",
+                Duration::from_secs(options.seconds + 15),
+                stop,
+            )
+        };
         case.transaction_wall_seconds = Some(started.elapsed().as_secs_f64());
-        write_json(&directory.join("stats-after.json"), &fixture.snapshot()?)?;
+        let stopped = if options.profile_io_every > 0 && case.mode == Mode::FileService {
+            fixture.signal_profile(false)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &stopped {
+            eprintln!("benchmark profile stop: {error:#}");
+        }
+        let sampled = if let Some(resources) = resources {
+            resources
+                .finish(run.is_ok() && stopped.is_ok())
+                .and_then(|report| write_json(&directory.join("resources.json"), &report))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = &sampled {
+            eprintln!("benchmark resource sampling: {error:#}");
+        }
+        run.and(stopped).and(sampled)?;
+        let after = fixture.snapshot()?;
+        write_json(&directory.join("stats-after.json"), &after)?;
+        if options.profile_io_every > 0 && case.mode == Mode::FileService {
+            write_json(
+                &directory.join("client-profile.json"),
+                &profile::client_window(&before, &after)?,
+            )?;
+        }
         let mut client = fixture.connect()?;
         let checkpoint = Instant::now();
         client.batch_execute("CHECKPOINT")?;

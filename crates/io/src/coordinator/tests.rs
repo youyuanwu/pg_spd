@@ -107,7 +107,7 @@ fn enqueue(
         std::thread::sleep(Duration::from_millis(1));
     };
     let frame = decode_message(request.payload())?;
-    owner.queue.push_back(Queued { request, frame });
+    owner.enqueue_validated(request, frame)?;
     Ok(pending)
 }
 
@@ -131,6 +131,61 @@ fn completion(pending: &shm::Pending) -> io::Result<Header> {
 
 fn status(pending: &shm::Pending) -> io::Result<Status> {
     Ok(completion(pending)?.status)
+}
+
+#[test]
+fn sampled_jobs_keep_window_membership_and_nonoverlapping_stage_totals() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let profile = Arc::new(crate::profile::Profile::new(1)?);
+        owner.profile = Some(profile.clone());
+        let gate = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![gate.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |header| {
+            if header.client_id == 2 {
+                started.send(()).expect("sampled worker started");
+                gate.wait();
+            }
+        }));
+        let clients = (0..3)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = enqueue(&mut owner, &clients[0], 1, Operation::Read, MAIN, &[])?;
+        profile.started.store(true, Ordering::Relaxed);
+        let second = enqueue(&mut owner, &clients[1], 2, Operation::Read, OTHER, &[])?;
+        profile.stopped.store(true, Ordering::Relaxed);
+        let third = enqueue(&mut owner, &clients[2], 3, Operation::Read, THIRD, &[])?;
+        owner.schedule()?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        std::thread::sleep(Duration::from_millis(20));
+        release.0[0].release();
+        while !owner.jobs.is_empty() || !owner.queue.is_empty() {
+            finish_one(&mut owner).await?;
+            owner.schedule()?;
+        }
+        for pending in [&first, &second, &third] {
+            assert_eq!(status(pending)?, Status::Ok);
+        }
+        let report = profile.report()?;
+        let read = &report["operations"]["read"];
+        assert_eq!(read["attempted"], 1);
+        assert_eq!(read["unfinished"], 0);
+        assert_eq!(read["failed"], 0);
+        let stages = read["stages"].as_object().expect("profile stages");
+        for stage in stages.values() {
+            assert_eq!(stage["samples"], 1);
+        }
+        let sum: u64 = stages
+            .iter()
+            .filter(|(name, _)| name.as_str() != "total")
+            .map(|(_, stage)| stage["total_ns"].as_u64().expect("stage time"))
+            .sum();
+        assert_eq!(sum, stages["total"]["total_ns"]);
+        assert!(stages["file_job"]["total_ns"].as_u64().expect("file time") >= 20_000_000);
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
 }
 
 #[test]

@@ -1,15 +1,18 @@
 use std::{
     env,
+    fs::File,
     io::{self, ErrorKind},
     path::PathBuf,
     process::ExitCode,
     sync::{Arc, atomic::AtomicBool},
 };
 
-use pg_spd_io::{Server, ServerOptions, file_options, file_runtime, store_config};
+use pg_spd_io::{
+    Server, ServerOptions, file_options, file_runtime, profile::Profile, store_config,
+};
 use pg_spd_protocol::shm;
 use pg_spd_storage::{file::FileBackend, store::PageStore};
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 
 fn main() -> ExitCode {
     match file_runtime().and_then(|runtime| runtime.block_on(run())) {
@@ -26,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--max-clients N] (1..128 clients, default 8; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--max-clients N] [--profile-every N --profile-output NEW_FILE] (1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -41,17 +44,39 @@ async fn run() -> io::Result<()> {
         .and_then(|value| value.to_str().and_then(|value| value.parse::<u64>().ok()))
         .ok_or_else(usage)?;
     let mut options = ServerOptions::default();
-    if let Some(flag) = args.next() {
-        if command != "serve" || flag != "--max-clients" {
+    let mut profile_every = 0;
+    let mut profile_output = None;
+    let mut seen_max = false;
+    let mut seen_profile = false;
+    while let Some(flag) = args.next() {
+        if command != "serve" {
             return Err(usage());
         }
-        options.max_clients = args
-            .next()
-            .and_then(|value| value.to_str().and_then(|value| value.parse::<usize>().ok()))
-            .filter(|value| (1..=shm::MAX_CLIENTS).contains(value))
-            .ok_or_else(usage)?;
+        match flag.to_str() {
+            Some("--max-clients") if !seen_max => {
+                seen_max = true;
+                options.max_clients = args
+                    .next()
+                    .and_then(|value| value.to_str().and_then(|value| value.parse::<usize>().ok()))
+                    .filter(|value| (1..=shm::MAX_CLIENTS).contains(value))
+                    .ok_or_else(usage)?;
+            }
+            Some("--profile-every") if !seen_profile => {
+                seen_profile = true;
+                profile_every = args
+                    .next()
+                    .and_then(|value| value.to_str().and_then(|value| value.parse::<u32>().ok()))
+                    .filter(|value| (1..=1_000_000).contains(value))
+                    .ok_or_else(usage)?;
+            }
+            Some("--profile-output") if profile_output.is_none() => {
+                profile_output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
+            }
+            _ => return Err(usage()),
+        }
     }
-    if args.next().is_some() || (command != "init" && command != "serve") {
+    if (command != "init" && command != "serve") || (profile_every != 0) != profile_output.is_some()
+    {
         return Err(usage());
     }
     let backend = FileBackend::open(store, file_options())?;
@@ -67,13 +92,39 @@ async fn run() -> io::Result<()> {
             let stop = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(SIGINT, stop.clone())?;
             signal_hook::flag::register(SIGTERM, stop.clone())?;
-            let server = Server::bind(store, &ipc_directory, options)?;
+            let profiling = profile_output
+                .map(|path| -> io::Result<_> {
+                    Ok((
+                        Arc::new(Profile::new(profile_every)?),
+                        File::create_new(path)?,
+                    ))
+                })
+                .transpose()?;
+            let mut server = Server::bind(store, &ipc_directory, options)?;
+            if let Some((profile, _)) = &profiling {
+                signal_hook::flag::register(SIGUSR1, profile.started.clone())?;
+                signal_hook::flag::register(SIGUSR2, profile.stopped.clone())?;
+                server = server.with_profile(profile.clone());
+            }
             println!(
                 "pg_spd_io: shared-memory service ready {} (max_clients={})",
                 ipc_directory.display(),
                 options.max_clients,
             );
-            server.run_async(stop).await
+            let outcome = server.run_async(stop).await;
+            if let Some((profile, mut output)) = profiling {
+                let mut report = profile.report()?;
+                report["status"] = serde_json::json!(if outcome.is_ok() { "ok" } else { "failed" });
+                if let Err(error) = serde_json::to_writer_pretty(&mut output, &report) {
+                    if let Err(service_error) = &outcome {
+                        eprintln!(
+                            "pg_spd_io: service failed before profile output: {service_error}"
+                        );
+                    }
+                    return Err(io::Error::other(error));
+                }
+            }
+            outcome
         }
     }
 }

@@ -49,6 +49,8 @@ impl Run {
                 "2",
                 "--attribution-samples",
                 "2",
+                "--profile-io-every",
+                "32",
             ])
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
@@ -184,6 +186,66 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
                 > 0,
             "no transactions"
         );
+        let resources: Value =
+            serde_json::from_slice(&fs::read(success.result(mode).join("resources.json"))?)?;
+        ensure!(resources["status"] == "ok", "resource sampling failed");
+        ensure!(
+            resources["groups"]["postgres"]["processes_observed"]
+                .as_u64()
+                .context("process count")?
+                > 1,
+            "PostgreSQL descendants were not sampled"
+        );
+        for group in ["postgres", "pgbench", "runner"] {
+            let cpu = resources["groups"][group]["cpu_percent_one_core"]
+                .as_f64()
+                .context("CPU percentage")?;
+            ensure!(cpu.is_finite() && cpu >= 0.0, "invalid CPU metric");
+        }
+    }
+    let profile: Value = serde_json::from_slice(&fs::read(
+        success.result("file-service").join("client-profile.json"),
+    )?)?;
+    ensure!(
+        profile["operations"]["read"]["stages"]["exchange_total"]["samples"]
+            .as_u64()
+            .context("client samples")?
+            > 0,
+        "PostgreSQL exchanges were not sampled"
+    );
+    ensure!(
+        profile["operations"]["read"]["unreturned_after"] == 0,
+        "client samples were lost"
+    );
+    let profile: Value = serde_json::from_slice(&fs::read(
+        success.result("file-service").join("service-profile.json"),
+    )?)?;
+    ensure!(
+        profile["started"] == true && profile["stopped"] == true && profile["status"] == "ok",
+        "service profiling window failed"
+    );
+    let read = &profile["operations"]["read"];
+    ensure!(
+        read["attempted"].as_u64().context("server samples")? > 0 && read["unfinished"] == 0,
+        "service samples were lost"
+    );
+    for stage in read["stages"]
+        .as_object()
+        .context("server stages")?
+        .values()
+    {
+        let count = stage["samples"].as_u64().context("stage count")?;
+        ensure!(
+            count == read["attempted"].as_u64().context("attempt count")?,
+            "missing server stage"
+        );
+        let bins: u64 = stage["buckets"]
+            .as_array()
+            .context("histogram bins")?
+            .iter()
+            .map(|bin| bin.as_u64().expect("histogram count"))
+            .sum();
+        ensure!(bins == count, "histogram count mismatch");
     }
     let attribution: Value = serde_json::from_slice(&fs::read(
         success.result("file-service").join("attribution.json"),

@@ -11,6 +11,7 @@ use pg_spd_storage::{
 };
 
 mod coordinator;
+pub mod profile;
 
 const FILE_WORKERS: usize = 2;
 
@@ -56,6 +57,7 @@ pub struct Server {
     store: PageStore<FileBackend>,
     transport: shm::Server,
     limit: usize,
+    profile: Option<Arc<profile::Profile>>,
 }
 
 impl Server {
@@ -68,7 +70,13 @@ impl Server {
             store,
             transport: shm::Server::create(ipc_directory, options.max_clients)?,
             limit: options.max_clients,
+            profile: None,
         })
+    }
+
+    pub fn with_profile(mut self, profile: Arc<profile::Profile>) -> Self {
+        self.profile = Some(profile);
+        self
     }
 
     pub fn run(self, stop: Arc<AtomicBool>) -> io::Result<()> {
@@ -76,9 +84,9 @@ impl Server {
     }
 
     pub async fn run_async(self, stop: Arc<AtomicBool>) -> io::Result<()> {
-        coordinator::Coordinator::new(self.store, self.transport, self.limit)
-            .run(stop)
-            .await
+        let mut coordinator = coordinator::Coordinator::new(self.store, self.transport, self.limit);
+        coordinator.profile = self.profile;
+        coordinator.run(stop).await
     }
 }
 

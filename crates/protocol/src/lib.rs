@@ -327,6 +327,8 @@ pub fn encode_message<'a>(
     Ok(output)
 }
 
+pub mod profile;
+
 pub struct Frame {
     pub header: Header,
     pub payload: Vec<u8>,

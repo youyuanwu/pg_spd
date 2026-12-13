@@ -1,5 +1,6 @@
 //! Native smgr callbacks, md delegation, and PostgreSQL-shared diagnostics/fences.
 
+use pg_spd_protocol::profile::{CLIENT_STAGES, ProfileData};
 use std::ffi::{CStr, c_int, c_void};
 
 use pgrx::{
@@ -69,10 +70,16 @@ struct Counter {
     startup_calls: pg_sys::pg_atomic_uint64,
 }
 
+struct SharedIoProfile(ProfileData<{ CLIENT_STAGES.len() }>);
+
+// Fixed-size integer fields only, with no process-local pointers.
+unsafe impl pgrx::shmem::PGRXSharedMemory for SharedIoProfile {}
+
 struct SharedState {
     counters: [Counter; OPERATION_NAMES.len()],
     incarnation: PgSpinLock<(bool, u128)>,
     failed: pg_sys::pg_atomic_uint32,
+    io_profile: PgSpinLock<SharedIoProfile>,
 }
 
 pub(super) struct CounterSnapshot {
@@ -127,6 +134,7 @@ unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
             counters: std::array::from_fn(|_| Counter::default()),
             incarnation: PgSpinLock::new((false, 0)),
             failed: pg_sys::pg_atomic_uint32::default(),
+            io_profile: PgSpinLock::new(SharedIoProfile(ProfileData::default())),
         });
         pg_sys::pg_atomic_init_u32(&raw mut (*shared).failed, 0);
         for counter in &mut (*shared).counters {
@@ -136,6 +144,25 @@ unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
             pg_sys::pg_atomic_init_u64(&raw mut counter.startup_calls, 0);
         }
     }
+}
+
+pub(super) fn begin_io_sample(operation: usize) {
+    unsafe { &(*state()).io_profile }.lock().0.begin(operation);
+}
+
+pub(super) fn record_io_sample(
+    operation: usize,
+    durations: [Option<std::time::Duration>; CLIENT_STAGES.len()],
+    failed: bool,
+) {
+    unsafe { &(*state()).io_profile }
+        .lock()
+        .0
+        .finish(operation, durations, failed);
+}
+
+pub(super) fn io_profile() -> ProfileData<{ CLIENT_STAGES.len() }> {
+    unsafe { &(*state()).io_profile }.lock().0
 }
 
 fn count(operation: Operation, blocks: BlockNumber) {
