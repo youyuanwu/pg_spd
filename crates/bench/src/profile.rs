@@ -19,6 +19,7 @@ struct ProfileRow {
     samples: u64,
     total_ns: u64,
     buckets: Vec<u64>,
+    check_calls: Option<u64>,
 }
 
 fn bucket_count(buckets: &[u64]) -> Result<u64> {
@@ -42,6 +43,11 @@ fn profile_rows(snapshot: &Value) -> Result<BTreeMap<(String, String), ProfileRo
             "unknown profile operation/stage"
         );
         ensure!(row.buckets.len() == BUCKETS, "unexpected histogram size");
+        ensure!(
+            row.check_calls.is_some()
+                == pg_spd_protocol::profile::OWNER_STAGES.contains(&row.stage.as_str()),
+            "unexpected owner-check count shape"
+        );
         ensure!(
             bucket_count(&row.buckets)? == row.samples
                 && row.samples <= row.attempted
@@ -117,14 +123,31 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
                 unreturned_before = before.attempted - before.samples;
                 unreturned_after = after.attempted - after.samples;
             }
-            stages.insert(stage.into(), json!({
+            let mut output = json!({
                 "samples": histogram.samples, "total_ns": histogram.total_ns,
                 "mean_us": (histogram.samples > 0).then(|| histogram.total_ns as f64 / histogram.samples as f64 / 1000.0),
                 "p50_upper_us": histogram.percentile_upper_us(50),
                 "p95_upper_us": histogram.percentile_upper_us(95),
                 "p99_upper_us": histogram.percentile_upper_us(99),
                 "buckets": histogram.buckets.to_vec(),
-            }));
+            });
+            if let Some((before_calls, after_calls)) = before.check_calls.zip(after.check_calls) {
+                let calls = after_calls
+                    .checked_sub(before_calls)
+                    .context("profile check calls decreased")?;
+                ensure!(
+                    calls > 0 || histogram.total_ns == 0,
+                    "time without an owner check"
+                );
+                ensure!(
+                    calls == 0 || histogram.samples > 0,
+                    "checks without a returned sample"
+                );
+                output["check_calls"] = json!(calls);
+                output["mean_per_call_us"] =
+                    json!((calls > 0).then(|| histogram.total_ns as f64 / calls as f64 / 1000.0));
+            }
+            stages.insert(stage.into(), output);
         }
         let (attempted, failed) = counts.context("missing profile counts")?;
         let unreturned_change = i64::try_from(unreturned_after)?
@@ -141,7 +164,7 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
         );
     }
     Ok(json!({
-        "schema_version": 1, "operations": operations,
+        "schema_version": 2, "operations": operations,
         "scope": "shared PostgreSQL completion-counter deltas between measurement snapshots; full durations of exchanges started before the first snapshot can be included, as can concurrent background page I/O",
         "timing": "transport exchanges with actual PgWait; excludes connection creation, typed-client validation/copy-out and adapter scatter, and does not classify later SQL/page validation errors",
         "percentiles": "power-of-two microsecond histogram upper bounds; do not subtract percentile values",
@@ -400,14 +423,17 @@ mod tests {
         for operation in ["read", "write"] {
             for stage in CLIENT_STAGES {
                 let (nanos, bucket) = match stage {
-                    "exchange_total" => (14000, 4),
+                    "exchange_total" => (17000, 5),
                     "host_wait" => (7000, 3),
                     _ => (1000, 0),
                 };
                 let mut buckets = vec![0; BUCKETS];
                 buckets[bucket] = returned;
                 rows.push(json!({"operation": operation, "stage": stage, "attempted": attempted, "failed": 0,
-                    "samples": returned, "total_ns": returned * nanos, "buckets": buckets}));
+                    "samples": returned, "total_ns": returned * nanos, "buckets": buckets,
+                    "check_calls": pg_spd_protocol::profile::OWNER_STAGES.contains(&stage).then_some(
+                        if stage.starts_with("pending_") { 2 * returned } else { returned }
+                    )}));
             }
         }
         json!({"io_profile": rows})
@@ -429,6 +455,10 @@ mod tests {
             8
         );
         assert!(client_window(&snapshot(5, 5), &snapshot(2, 2)).is_err());
+        let pending = &report["operations"]["read"]["stages"]["pending_owner_token"];
+        assert_eq!(pending["check_calls"], 6);
+        assert_eq!(pending["mean_us"], 1.0);
+        assert_eq!(pending["mean_per_call_us"], 0.5);
         Ok(())
     }
 

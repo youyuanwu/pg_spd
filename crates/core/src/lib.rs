@@ -136,9 +136,11 @@ fn pg_spd_io_profile() -> TableIterator<
         name!(samples, i64),
         name!(total_ns, i64),
         name!(buckets, Vec<i64>),
+        name!(check_calls, Option<i64>),
     ),
 > {
-    let data = smgr::io_profile();
+    let profile = smgr::io_profile();
+    let data = &profile.data;
     let count = |value| i64::try_from(value).expect("pg_spd profile exceeded SQL bigint");
     let mut rows = Vec::new();
     for (operation, name) in ["read", "write"].iter().enumerate() {
@@ -152,6 +154,10 @@ fn pg_spd_io_profile() -> TableIterator<
                 count(histogram.samples),
                 count(histogram.total_ns),
                 histogram.buckets.iter().copied().map(count).collect(),
+                pg_spd_protocol::profile::OWNER_STAGES
+                    .iter()
+                    .position(|name| name == label)
+                    .map(|index| count(profile.owner_calls[operation][index])),
             ));
         }
     }

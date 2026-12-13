@@ -1,6 +1,6 @@
 //! Native smgr callbacks, md delegation, and PostgreSQL-shared diagnostics/fences.
 
-use pg_spd_protocol::profile::{CLIENT_STAGES, ProfileData};
+use pg_spd_protocol::profile::{CLIENT_STAGES, OWNER_STAGES, ProfileData};
 use std::ffi::{CStr, c_int, c_void};
 
 use pgrx::{
@@ -70,7 +70,11 @@ struct Counter {
     startup_calls: pg_sys::pg_atomic_uint64,
 }
 
-struct SharedIoProfile(ProfileData<{ CLIENT_STAGES.len() }>);
+#[derive(Clone, Copy, Default)]
+pub(super) struct SharedIoProfile {
+    pub data: ProfileData<{ CLIENT_STAGES.len() }>,
+    pub owner_calls: [[u64; OWNER_STAGES.len()]; 2],
+}
 
 // Fixed-size integer fields only, with no process-local pointers.
 unsafe impl pgrx::shmem::PGRXSharedMemory for SharedIoProfile {}
@@ -134,7 +138,7 @@ unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
             counters: std::array::from_fn(|_| Counter::default()),
             incarnation: PgSpinLock::new((false, 0)),
             failed: pg_sys::pg_atomic_uint32::default(),
-            io_profile: PgSpinLock::new(SharedIoProfile(ProfileData::default())),
+            io_profile: PgSpinLock::new(SharedIoProfile::default()),
         });
         pg_sys::pg_atomic_init_u32(&raw mut (*shared).failed, 0);
         for counter in &mut (*shared).counters {
@@ -147,22 +151,29 @@ unsafe extern "C-unwind" fn init_shared(_arg: *mut c_void) {
 }
 
 pub(super) fn begin_io_sample(operation: usize) {
-    unsafe { &(*state()).io_profile }.lock().0.begin(operation);
+    unsafe { &(*state()).io_profile }
+        .lock()
+        .data
+        .begin(operation);
 }
 
 pub(super) fn record_io_sample(
     operation: usize,
     durations: [Option<std::time::Duration>; CLIENT_STAGES.len()],
+    owner_calls: [u64; OWNER_STAGES.len()],
     failed: bool,
 ) {
-    unsafe { &(*state()).io_profile }
-        .lock()
-        .0
-        .finish(operation, durations, failed);
+    let mut profile = unsafe { &(*state()).io_profile }.lock();
+    profile.data.finish(operation, durations, failed);
+    for (count, increment) in profile.owner_calls[operation].iter_mut().zip(owner_calls) {
+        *count = count
+            .checked_add(increment)
+            .expect("profile call count overflow");
+    }
 }
 
-pub(super) fn io_profile() -> ProfileData<{ CLIENT_STAGES.len() }> {
-    unsafe { &(*state()).io_profile }.lock().0
+pub(super) fn io_profile() -> SharedIoProfile {
+    *unsafe { &(*state()).io_profile }.lock()
 }
 
 fn count(operation: Operation, blocks: BlockNumber) {

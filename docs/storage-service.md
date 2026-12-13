@@ -63,12 +63,23 @@ not a storage failure; genuine permission/internal failures are still surfaced.
 Cleanup never force-removes live nodes or resets an incompatible service.
 
 Clients construct a monitor for the original owner's node token using the pinned
-iceoryx2 CAL monitoring API. Each send/wait check reads that live token directly
+iceoryx2 CAL monitoring API. Each request probes that live token before sending
 instead of enumerating nodes and deserializing their configuration files.
 The exact server-incarnation check remains separate and mandatory; another
 server in the same process is not the original owner. No liveness result is
 cached across requests. Recheck the node-monitor naming/configuration when
 upgrading the pinned iceoryx2 version.
+
+On an empty response poll, verify the registered server ID and pending connection.
+Only the **first** such poll may omit a second token probe: the request must still
+be connected, less than one 100 ms liveness interval must have elapsed since the
+pre-send probe began, and the request deadline must extend beyond that interval.
+The first wait is bounded by the remainder of that same interval, not another
+100 ms. After any wake with no response, including a spurious wake, probe the
+token and ID again before waiting. A ready reply is still checked for the bound
+origin, and disconnection still allows a final response drain. This changes
+when death immediately after submission can be noticed, not which owner may
+execute a request or how long the client may wait between probes.
 
 For performance experiments, put this transient IPC directory on a RAM-backed
 filesystem, separate from the persistent store. On Linux, `mktemp -d

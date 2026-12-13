@@ -153,7 +153,7 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
                 ),
                 ("hello_wait_preparation", timings.exchange.wait_preparation),
                 ("hello_encoding", timings.exchange.encoding),
-                ("hello_owner_check", timings.exchange.owner_check),
+                ("hello_owner_check", timings.exchange.owner_check_time()),
                 ("hello_request_loan", timings.exchange.request_loan),
                 ("hello_request_send", timings.exchange.request_send),
                 ("hello_notification", timings.exchange.notification),

@@ -59,15 +59,50 @@ pub struct NotificationTimings {
 }
 
 #[derive(Default)]
+pub struct CheckTiming {
+    pub elapsed: Duration,
+    pub calls: u64,
+}
+
+fn time_check<T>(
+    timing: Option<&mut CheckTiming>,
+    check: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    timed(
+        timing.map(|t| {
+            t.calls += 1;
+            &mut t.elapsed
+        }),
+        check,
+    )
+}
+
+#[derive(Default)]
+pub struct OwnerChecks {
+    pub token: CheckTiming,
+    pub server_id: CheckTiming,
+}
+
+#[derive(Default)]
 pub struct ExchangeTimings {
     pub wait_preparation: Duration,
     pub encoding: Duration,
-    pub owner_check: Duration,
+    pub pre_send: OwnerChecks,
+    pub pending: OwnerChecks,
     pub request_loan: Duration,
     pub request_send: Duration,
     pub notification: Duration,
     pub response_poll: Duration,
     pub response_wait: Duration,
+}
+
+impl ExchangeTimings {
+    pub fn owner_check_time(&self) -> Duration {
+        self.pre_send.token.elapsed
+            + self.pre_send.server_id.elapsed
+            + self.pending.token.elapsed
+            + self.pending.server_id.elapsed
+    }
 }
 
 pub(crate) fn timed<T>(
@@ -632,30 +667,39 @@ impl Client {
         })
     }
 
-    fn check_server(&self) -> io::Result<()> {
-        if self
-            .server_monitor
-            .state()
-            .map_err(|error| ipc_error("inspect IPC owner monitor", error))?
-            != MonitorState::Alive
-        {
-            return Err(io::Error::new(
-                ErrorKind::NotConnected,
-                "original IPC storage owner stopped",
-            ));
-        }
-        let mut found = false;
-        self.factory.dynamic_config().list_servers(|details| {
-            found |= details.server_id == self.server_id;
-            CallbackProgression::Continue
-        });
-        if !found {
-            return Err(io::Error::new(
-                ErrorKind::NotConnected,
-                "IPC storage owner changed",
-            ));
-        }
-        Ok(())
+    fn check_server(&self, mut timings: Option<&mut OwnerChecks>) -> io::Result<()> {
+        time_check(timings.as_deref_mut().map(|t| &mut t.token), || {
+            if self
+                .server_monitor
+                .state()
+                .map_err(|error| ipc_error("inspect IPC owner monitor", error))?
+                != MonitorState::Alive
+            {
+                return Err(io::Error::new(
+                    ErrorKind::NotConnected,
+                    "original IPC storage owner stopped",
+                ));
+            }
+            Ok(())
+        })?;
+        self.check_server_id(timings.map(|t| &mut t.server_id))
+    }
+
+    fn check_server_id(&self, timing: Option<&mut CheckTiming>) -> io::Result<()> {
+        time_check(timing, || {
+            let mut found = false;
+            self.factory.dynamic_config().list_servers(|details| {
+                found |= details.server_id == self.server_id;
+                CallbackProgression::Continue
+            });
+            if !found {
+                return Err(io::Error::new(
+                    ErrorKind::NotConnected,
+                    "IPC storage owner changed",
+                ));
+            }
+            Ok(())
+        })
     }
 
     pub fn send_raw(&self, bytes: &[u8]) -> io::Result<Pending> {
@@ -665,7 +709,7 @@ impl Client {
                 "IPC request exceeds the message limit",
             ));
         }
-        self.check_server()?;
+        self.check_server(None)?;
         let mut request = self
             .port
             .loan_slice(bytes.len())
@@ -756,10 +800,9 @@ impl Client {
                 "invalid IPC payload length",
             ));
         }
-        timed(
-            timings.as_deref_mut().map(|value| &mut value.owner_check),
-            || self.check_server(),
-        )?;
+        // This bound belongs to this submission only. Never reuse liveness across requests.
+        let mut first_recheck = Some(Instant::now() + WAKE_INTERVAL);
+        self.check_server(timings.as_deref_mut().map(|t| &mut t.pre_send))?;
         let mut request = timed(
             timings.as_deref_mut().map(|value| &mut value.request_loan),
             || {
@@ -807,10 +850,16 @@ impl Client {
             if let Some(response) = response {
                 return Ok(response);
             }
-            let server_state = timed(
-                timings.as_deref_mut().map(|value| &mut value.owner_check),
-                || self.check_server(),
-            );
+            // The first empty poll follows a fresh pre-send probe. Keep the ID and
+            // connection checks, but don't reopen the token files back-to-back.
+            let first_wait_until = first_recheck
+                .take()
+                .filter(|due| deadline > *due && Instant::now() < *due && pending.is_connected());
+            let server_state = if first_wait_until.is_some() {
+                self.check_server_id(timings.as_deref_mut().map(|t| &mut t.pending.server_id))
+            } else {
+                self.check_server(timings.as_deref_mut().map(|t| &mut t.pending))
+            };
             if server_state.is_err() || !pending.is_connected() {
                 // A final response can arrive between checking the queue and disconnection.
                 if let Some(response) = timed(
@@ -827,10 +876,14 @@ impl Client {
             timed(
                 timings.as_deref_mut().map(|value| &mut value.response_wait),
                 || {
-                    wait.wait(
-                        Notifications(&self.wake),
-                        remaining(deadline)?.min(WAKE_INTERVAL),
-                    )
+                    let mut timeout = remaining(deadline)?.min(WAKE_INTERVAL);
+                    if let Some(due) = first_wait_until {
+                        timeout = timeout.min(due.saturating_duration_since(Instant::now()));
+                    }
+                    if !timeout.is_zero() {
+                        wait.wait(Notifications(&self.wake), timeout)?;
+                    }
+                    Ok(())
                 },
             )?;
         }

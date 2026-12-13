@@ -217,6 +217,13 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
         profile["operations"]["read"]["unreturned_after"] == 0,
         "client samples were lost"
     );
+    let read = &profile["operations"]["read"];
+    for stage in ["pre_send_owner_token", "pre_send_server_id"] {
+        ensure!(
+            read["stages"][stage]["check_calls"] == read["returned"],
+            "expected one {stage} check for each successful read"
+        );
+    }
     let profile: Value = serde_json::from_slice(&fs::read(
         success.result("file-service").join("service-profile.json"),
     )?)?;

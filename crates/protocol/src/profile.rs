@@ -1,11 +1,20 @@
 use std::time::Duration;
 
 pub const BUCKETS: usize = 56;
-pub const CLIENT_STAGES: [&str; 9] = [
+pub const OWNER_STAGES: [&str; 4] = [
+    "pre_send_owner_token",
+    "pre_send_server_id",
+    "pending_owner_token",
+    "pending_server_id",
+];
+pub const CLIENT_STAGES: [&str; 12] = [
     "exchange_total",
     "wait_preparation",
     "encoding",
-    "owner_check",
+    OWNER_STAGES[0],
+    OWNER_STAGES[1],
+    OWNER_STAGES[2],
+    OWNER_STAGES[3],
     "request_loan",
     "request_send",
     "notification",

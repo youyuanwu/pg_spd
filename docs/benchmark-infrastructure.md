@@ -168,6 +168,14 @@ The runner records:
   work. A completion-counter delta can include the full duration of an exchange
   started before the first snapshot, so returned samples can exceed attempts
   in that window. The underlying `pg_spd_io_profile()` counters are cumulative.
+  Client profile schema 2 replaces `owner_check` with four disjoint stages:
+  `pre_send_owner_token`, `pre_send_server_id`, `pending_owner_token` and
+  `pending_server_id`. Each stage reports `check_calls` and `mean_per_call_us`
+  (null for zero calls); `mean_us` and the histogram still describe **cumulative
+  time per sampled exchange**, including exchanges with zero calls. A wait-loop
+  check may repeat; an unsuccessful token check does not perform an ID lookup.
+  Compare the sum of these four **totals** with the old aggregate, not their
+  percentiles. Standalone Hello attribution retains its cumulative owner-check field.
 - `service-profile.json`: sampled page jobs admitted after validation in a
   one-shot profiling window. The runner sends SIGUSR1 to its own service after
   warmup and SIGUSR2 after measurement. Queue, preparation, blocking-worker queue,

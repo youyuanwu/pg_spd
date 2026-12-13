@@ -100,10 +100,15 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
     struct SampleWait {
         observed: mpsc::SyncSender<()>,
         checked: mpsc::Receiver<()>,
+        release: mpsc::SyncSender<()>,
+        replied: mpsc::Receiver<()>,
+        reading: bool,
+        waits: usize,
     }
     impl shm::Wait for SampleWait {
         fn sample_exchange(&mut self, header: Header) -> bool {
-            header.operation == Operation::Read
+            self.reading = header.operation == Operation::Read;
+            self.reading
         }
         fn record_exchange(
             &mut self,
@@ -114,10 +119,15 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
         ) {
             assert_eq!(header.operation, Operation::Read);
             assert!(!failed);
+            assert_eq!(self.waits, 2);
+            assert_eq!(timings.pre_send.token.calls, 1);
+            assert_eq!(timings.pre_send.server_id.calls, 1);
+            assert_eq!(timings.pending.server_id.calls, 2);
+            assert_eq!(timings.pending.token.calls, 1);
             assert!(
                 timings.wait_preparation
                     + timings.encoding
-                    + timings.owner_check
+                    + timings.owner_check_time()
                     + timings.request_loan
                     + timings.request_send
                     + timings.notification
@@ -135,16 +145,30 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
             notifications: shm::Notifications<'_>,
             timeout: Duration,
         ) -> io::Result<()> {
-            notifications.wait(timeout)
+            if !self.reading {
+                return notifications.wait(timeout);
+            }
+            assert!(timeout <= Duration::from_millis(100));
+            self.waits += 1;
+            if self.waits == 2 {
+                self.release.send(()).map_err(io::Error::other)?;
+                self.replied
+                    .recv_timeout(TIMEOUT)
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
         }
     }
     let (observed, observation) = mpsc::sync_channel(1);
     let (checked, check) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    let (reply, replied) = mpsc::sync_channel(1);
     with_peer(
         move |server| {
             hello(server)?;
             let request = receive(server)?;
             let frame = decode_message(request.payload())?;
+            released.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
             server.respond(
                 &request,
                 &Frame {
@@ -152,6 +176,7 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
                     payload: vec![37; 8192],
                 },
             )?;
+            reply.send(()).map_err(io::Error::other)?;
             observation
                 .recv_timeout(TIMEOUT)
                 .map_err(io::Error::other)?;
@@ -171,6 +196,10 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
                 SampleWait {
                     observed,
                     checked: check,
+                    release,
+                    replied,
+                    reading: false,
+                    waits: 0,
                 },
             )?;
             let mut page = [0; 8192];
@@ -179,6 +208,49 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
             Ok(())
         },
     )
+}
+
+#[test]
+fn short_deadline_keeps_both_checks_before_the_first_wait() -> io::Result<()> {
+    struct FirstWait {
+        counts: Option<(u64, u64)>,
+    }
+    impl shm::Wait for FirstWait {
+        fn sample_exchange(&mut self, _: Header) -> bool {
+            true
+        }
+        fn wait(&mut self, _: shm::Notifications<'_>, _: Duration) -> io::Result<()> {
+            Err(io::Error::other("reached first wait"))
+        }
+        fn record_exchange(
+            &mut self,
+            _: Header,
+            timings: &shm::ExchangeTimings,
+            _: Duration,
+            failed: bool,
+        ) {
+            assert!(failed);
+            self.counts = Some((timings.pending.token.calls, timings.pending.server_id.calls));
+        }
+    }
+    let directory = TestDirectory::new()?;
+    let _server = shm::Server::create(directory.ipc(), 1)?;
+    let client = shm::Client::open(directory.ipc())?;
+    let mut wait = FirstWait { counts: None };
+    let mut header = Header::request(Operation::Ping, IDENTITY, 17);
+    header.request_id = 1;
+    let error = client
+        .exchange_with_wait(
+            header,
+            &[],
+            Instant::now() + Duration::from_millis(100),
+            &mut wait,
+        )
+        .err()
+        .expect("injected first wait failure");
+    assert_eq!(error.to_string(), "reached first wait");
+    assert_eq!(wait.counts, Some((1, 1)));
+    Ok(())
 }
 
 #[test]
@@ -453,7 +525,7 @@ fn profiled_connections_measure_hello_and_release_their_admission_slot() -> io::
                 assert!(
                     hello.wait_preparation
                         + hello.encoding
-                        + hello.owner_check
+                        + hello.owner_check_time()
                         + hello.request_loan
                         + hello.request_send
                         + hello.notification
