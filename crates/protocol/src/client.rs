@@ -28,6 +28,15 @@ impl Client<shm::EventWait> {
     ) -> io::Result<Self> {
         Self::connect_with_wait(path, identity, client_id, timeout, shm::EventWait)
     }
+
+    pub fn connect_with_node(
+        node: &shm::ClientNode,
+        identity: StoreIdentity,
+        client_id: u64,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        Self::connect_with_node_and_wait(node, identity, client_id, timeout, shm::EventWait)
+    }
 }
 
 impl<W: shm::Wait> Client<W> {
@@ -35,10 +44,47 @@ impl<W: shm::Wait> Client<W> {
         self.transport.server_incarnation()
     }
 
+    /// Retain the local node without retaining a client or service registration.
+    pub fn node(&self) -> shm::ClientNode {
+        self.transport.node()
+    }
+
     /// Setup still performs synchronous IPC metadata/filesystem operations.
     /// Interrupt hooks run before and after setup and throughout each exchange.
     pub fn connect_with_wait(
         path: impl AsRef<Path>,
+        identity: StoreIdentity,
+        client_id: u64,
+        timeout: Duration,
+        wait: W,
+    ) -> io::Result<Self> {
+        Self::connect_using(
+            || shm::Client::open(path),
+            identity,
+            client_id,
+            timeout,
+            wait,
+        )
+    }
+
+    pub fn connect_with_node_and_wait(
+        node: &shm::ClientNode,
+        identity: StoreIdentity,
+        client_id: u64,
+        timeout: Duration,
+        wait: W,
+    ) -> io::Result<Self> {
+        Self::connect_using(
+            || shm::Client::open_with_node(node),
+            identity,
+            client_id,
+            timeout,
+            wait,
+        )
+    }
+
+    fn connect_using(
+        open: impl FnOnce() -> io::Result<shm::Client>,
         identity: StoreIdentity,
         client_id: u64,
         timeout: Duration,
@@ -56,7 +102,7 @@ impl<W: shm::Wait> Client<W> {
             .checked_add(timeout)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "timeout overflow"))?;
         let mut client = Self {
-            transport: shm::Client::open(path)?,
+            transport: open()?,
             identity,
             client_id,
             next_request: 1,

@@ -95,6 +95,8 @@ After the timed SQL, final checkpoint, and verification, the service cases also
 record 32 samples per phase in `attribution.json`:
 
 - Fresh client setup including `Hello`, and client teardown measured separately.
+- Connection/Hello and teardown with only a bare local node reused. Node creation
+  is outside these samples; ports, service registrations, and waits are not kept.
 - `Ping` using one persistent client.
 - Logical EOF lookup using that client.
 - An 8 KiB read of the same page after an untimed read.

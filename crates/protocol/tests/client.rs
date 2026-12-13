@@ -3,7 +3,9 @@
 mod support;
 
 use std::{
+    fs,
     io::{self, ErrorKind},
+    os::unix::fs::PermissionsExt,
     path::Path,
     sync::{
         Arc,
@@ -318,11 +320,64 @@ fn host_wait_errors_and_unwinding_release_loans_without_replay() -> io::Result<(
 }
 
 #[test]
+fn idle_nodes_release_all_service_and_client_admission_slots() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let _server = shm::Server::create(directory.ipc(), 1)?;
+    let mut idle = Vec::new();
+    for _ in 0..shm::MAX_CLIENTS * 2 {
+        let node = shm::ClientNode::new(directory.ipc())?;
+        drop(shm::Client::open_with_node(&node)?);
+        idle.push(node);
+    }
+    let active = shm::Client::open_with_node(&idle[0])?;
+    assert_eq!(
+        shm::Client::open_with_node(&idle[1])
+            .map(drop)
+            .expect_err("live limit")
+            .kind(),
+        ErrorKind::WouldBlock
+    );
+    drop(active);
+    drop(shm::Client::open_with_node(&idle[1])?);
+    Ok(())
+}
+
+#[test]
+fn reused_nodes_recheck_namespace_privacy_and_directory_identity() -> io::Result<()> {
+    let directory = TestDirectory::new()?;
+    let _server = shm::Server::create(directory.ipc(), 1)?;
+    let node = shm::ClientNode::new(directory.ipc())?;
+    fs::set_permissions(directory.ipc(), fs::Permissions::from_mode(0o755))?;
+    let permissions = shm::Client::open_with_node(&node).map(drop);
+    fs::set_permissions(directory.ipc(), fs::Permissions::from_mode(0o700))?;
+    assert_eq!(
+        permissions.expect_err("private IPC directory").kind(),
+        ErrorKind::PermissionDenied
+    );
+
+    let saved = directory.path().join("saved-ipc");
+    fs::rename(directory.ipc(), &saved)?;
+    let replacement = (|| {
+        fs::create_dir(directory.ipc())?;
+        fs::set_permissions(directory.ipc(), fs::Permissions::from_mode(0o700))?;
+        shm::Client::open_with_node(&node).map(drop)
+    })();
+    fs::rename(&saved, directory.ipc())?;
+    assert_eq!(
+        replacement.expect_err("directory identity").kind(),
+        ErrorKind::NotConnected
+    );
+    drop(shm::Client::open_with_node(&node)?);
+    Ok(())
+}
+
+#[test]
 fn replacement_owner_in_the_same_process_never_receives_an_old_clients_mutation() -> io::Result<()>
 {
     let directory = TestDirectory::new()?;
     let server = shm::Server::create(directory.ipc(), 1)?;
-    let client = shm::Client::open(directory.ipc())?;
+    let node = shm::ClientNode::new(directory.ipc())?;
+    let client = shm::Client::open_with_node(&node)?;
     drop(server);
     let replacement = shm::Server::create(directory.ipc(), 1)?;
     let mut header = Header::request(Operation::Create, IDENTITY, 9);

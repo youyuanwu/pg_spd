@@ -645,11 +645,13 @@ fn client_process_fixture() -> io::Result<()> {
 #[test]
 fn killed_client_resources_are_reclaimed_and_durable_data_remains() -> io::Result<()> {
     let mut service = Service::new()?;
+    let node = shm::ClientNode::new(&service.ipc)?;
     for mode in ["write", "response"] {
         for number in 0..(shm::MAX_CLIENTS as u32 + 2) {
             let mut process = ClientProcess::start(&service.ipc, mode, number)?;
             process.kill()?;
-            let mut client = service.client(200 + u64::from(number))?;
+            let mut client =
+                Client::connect_with_node(&node, IDENTITY, 200 + u64::from(number), TIMEOUT)?;
             let mut page = [0; PAGE];
             client.read_pages(
                 RelationId {
@@ -677,6 +679,7 @@ fn accepted_loan_survives_killed_requester_and_dead_node_cleanup() -> io::Result
     ))?;
     block_on(store.create(MAIN, OperationMode::Normal))?;
     let transport = shm::Server::create(&ipc, 1)?;
+    let node = shm::ClientNode::new(&ipc)?;
     let mut process = ClientProcess::start(&ipc, "pending", 0)?;
     let deadline = Instant::now() + TIMEOUT;
     let request = loop {
@@ -688,9 +691,15 @@ fn accepted_loan_survives_killed_requester_and_dead_node_cleanup() -> io::Result
         transport.wait()?;
     };
     process.kill()?;
+    let admitted = shm::Client::open_with_node(&node)?;
+    assert!(
+        transport.receive()?.is_none(),
+        "admission cleanup sent a request"
+    );
     transport.cleanup_dead_nodes()?;
     let frame = decode_message(request.payload())?;
     assert_eq!(frame.payload, [31; PAGE]);
+    drop(admitted);
     block_on(store.extend(MAIN, frame.header.block, &frame.payload))?;
     let mut page = [0; PAGE];
     block_on(store.read_pages(MAIN, 0, &mut page))?;

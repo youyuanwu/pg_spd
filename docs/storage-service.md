@@ -183,6 +183,18 @@ only by providing stronger durability, never by omitting persistence.
 
 Clients are created only after fork. Each backend retains at most one client
 during an active transaction; startup retains one during WAL replay.
+The bare local IPC node is reused until backend exit, but client ports, service
+registrations, notifications, and PostgreSQL wait sets are still released at
+transaction end. An idle node holds no client/event/service-node admission slot;
+its metadata/monitor resources are bounded by the number of PostgreSQL processes
+that have used external storage, rather than by the eight active-client slots.
+Namespace permissions and directory identity are revalidated on each connection.
+On resource-admission pressure, one scoped nonwaiting dead-node cleanup and
+admission retry are allowed before any request is sent. Requests themselves are
+never replayed. Implicit iceoryx2 service-open cleanup is disabled: otherwise
+opening request/event services would enumerate node details and could perform
+blocking cleanup on every connection. Fresh-node initialization, explicit
+admission cleanup, and the server's periodic housekeeping own that work.
 The first noncritical exchange prepares its notification wait set before
 submission. PostgreSQL's pre-truncation size lookup therefore prepares the
 client/wait resources that the critical truncate callback reuses. An unprepared

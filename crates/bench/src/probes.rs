@@ -76,6 +76,28 @@ pub fn run(fixture: &Fixture, output: &Path, samples: u32, stop: &AtomicBool) ->
         report["phases"]["teardown"] = distribution(teardown)?;
         write_json(&path, &report)?;
 
+        let node = pg_spd_protocol::shm::ClientNode::new(&endpoint)?;
+        let mut setup = Vec::new();
+        let mut teardown = Vec::new();
+        for _ in 0..samples {
+            check(stop, deadline)?;
+            let started = Instant::now();
+            let client = Client::connect_with_node(
+                &node,
+                identity,
+                u64::from(std::process::id()),
+                Duration::from_secs(5),
+            )?;
+            setup.push(started.elapsed().as_secs_f64() * 1000.0);
+            let started = Instant::now();
+            drop(client);
+            teardown.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        report["phases"]["reused_node_connect_hello"] = distribution(setup)?;
+        report["phases"]["reused_node_teardown"] = distribution(teardown)?;
+        write_json(&path, &report)?;
+        drop(node);
+
         let mut client = connect()?;
         client.ping()?;
         report["phases"]["persistent_ping"] = measure(samples, stop, deadline, || {

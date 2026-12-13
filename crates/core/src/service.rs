@@ -10,6 +10,7 @@ use std::{
 
 use pg_spd_protocol::{
     Fork, MAX_PAYLOAD_BYTES, OperationMode, RelationId, StoreIdentity, client::Client,
+    shm::ClientNode,
 };
 use pgrx::{
     pg_sys::panic::{CaughtError, ErrorReport},
@@ -31,6 +32,7 @@ const RECOVERY_HINT: &str =
 
 thread_local! {
     static CLIENT: RefCell<Option<Client<PgWait>>> = const { RefCell::new(None) };
+    static CLIENT_NODE: RefCell<Option<ClientNode>> = const { RefCell::new(None) };
     static EXIT_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -57,6 +59,8 @@ unsafe extern "C-unwind" fn end_transaction(event: pg_sys::XactEvent::Type, _arg
 #[pg_guard]
 unsafe extern "C-unwind" fn end_session(_code: c_int, _arg: pg_sys::Datum) {
     release_client();
+    let node = CLIENT_NODE.with(|slot| slot.borrow_mut().take());
+    drop(node);
 }
 
 pub(super) fn install() {
@@ -207,16 +211,33 @@ fn execute<T>(
             let directory = directory
                 .to_str()
                 .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
-            Client::connect_with_wait(
-                directory,
-                StoreIdentity {
-                    cluster_id: unsafe { pg_sys::GetSystemIdentifier() },
-                    page_size: pg_sys::BLCKSZ,
-                },
-                std::process::id().into(),
-                Duration::from_millis(SERVICE_TIMEOUT_MS.get() as u64),
-                PgWait::default(),
-            )?
+            let identity = StoreIdentity {
+                cluster_id: unsafe { pg_sys::GetSystemIdentifier() },
+                page_size: pg_sys::BLCKSZ,
+            };
+            let client_id = std::process::id().into();
+            let timeout = Duration::from_millis(SERVICE_TIMEOUT_MS.get() as u64);
+            let node = CLIENT_NODE.with(|slot| slot.borrow().clone());
+            match node {
+                Some(node) => Client::connect_with_node_and_wait(
+                    &node,
+                    identity,
+                    client_id,
+                    timeout,
+                    PgWait::default(),
+                )?,
+                None => {
+                    let client = Client::connect_with_wait(
+                        directory,
+                        identity,
+                        client_id,
+                        timeout,
+                        PgWait::default(),
+                    )?;
+                    CLIENT_NODE.with(|slot| *slot.borrow_mut() = Some(client.node()));
+                    client
+                }
+            }
         }
     };
     // A new connection cannot adopt a replacement storage owner.

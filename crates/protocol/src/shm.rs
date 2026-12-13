@@ -8,7 +8,8 @@ use std::{
         fd::{BorrowedFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -68,6 +69,32 @@ fn owner_monitor(config: &Config, node: UniqueNodeId) -> io::Result<OwnerMonitor
 
 struct Endpoint {
     node: Node<ipc::Service>,
+    root: PathBuf,
+}
+
+/// Reusable local node, created after fork. Idle nodes hold no service/client slots.
+#[derive(Clone)]
+pub struct ClientNode {
+    endpoint: Arc<Endpoint>,
+}
+
+impl ClientNode {
+    pub fn new(root: impl AsRef<Path>) -> io::Result<Self> {
+        Ok(Self {
+            endpoint: Arc::new(Endpoint::new(root.as_ref())?),
+        })
+    }
+
+    fn validate(&self) -> io::Result<()> {
+        let current = endpoint_config(&self.endpoint.root)?;
+        if current.global.prefix != self.endpoint.node.config().global.prefix {
+            return Err(io::Error::new(
+                ErrorKind::NotConnected,
+                "IPC directory identity changed; controlled recovery is required",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub fn endpoint_config(root: &Path) -> io::Result<Config> {
@@ -101,6 +128,8 @@ pub fn endpoint_config(root: &Path) -> io::Result<Config> {
         .map_err(|error| ipc_error("IPC prefix", error))?;
     config.global.node.cleanup_dead_nodes_on_creation = false;
     config.global.node.cleanup_dead_nodes_on_destruction = false;
+    // Admission and housekeeping use our scoped, nonwaiting cleanup instead.
+    config.global.service.cleanup_dead_nodes_on_open = false;
     Ok(config)
 }
 
@@ -113,7 +142,10 @@ impl Endpoint {
             .create::<ipc::Service>()
             .map_err(|error| ipc_error("create IPC node", error))?;
         cleanup_node(&node)?;
-        Ok(Self { node })
+        Ok(Self {
+            node,
+            root: root.to_owned(),
+        })
     }
 
     fn wake(&self, create: bool, max_clients: usize, listener_name: &str) -> io::Result<Wake> {
@@ -345,7 +377,7 @@ pub struct Client {
     port: ClientPort,
     factory: Factory,
     wake: Wake,
-    _endpoint: Endpoint,
+    node: ClientNode,
     server_id: UniqueServerId,
     server_monitor: OwnerMonitor,
 }
@@ -355,8 +387,32 @@ impl Client {
         self.server_id.value()
     }
 
+    pub fn node(&self) -> ClientNode {
+        self.node.clone()
+    }
+
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
-        let endpoint = Endpoint::new(root.as_ref())?;
+        Self::register(&ClientNode::new(root)?)
+    }
+
+    pub fn open_with_node(node: &ClientNode) -> io::Result<Self> {
+        node.validate()?;
+        Self::register(node)
+    }
+
+    fn register(node: &ClientNode) -> io::Result<Self> {
+        match Self::open_registered(node) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                // Retry only resource admission, before sending any request.
+                cleanup_node(&node.endpoint.node)?;
+                Self::open_registered(node)
+            }
+            result => result,
+        }
+    }
+
+    fn open_registered(node: &ClientNode) -> io::Result<Self> {
+        let endpoint = &node.endpoint;
         let name = service_name("pg_spd/requests")?;
         let factory = endpoint
             .node
@@ -374,10 +430,13 @@ impl Client {
             .max_borrowed_responses_per_pending_response(1)
             .open()
             .map_err(|error| {
-                io::Error::new(
-                    ErrorKind::ConnectionRefused,
-                    format!("open IPC request service: {error}"),
-                )
+                use iceoryx2::service::builder::request_response::RequestResponseOpenError;
+                let kind = if matches!(error, RequestResponseOpenError::ExceedsMaxNumberOfNodes) {
+                    ErrorKind::WouldBlock
+                } else {
+                    ErrorKind::ConnectionRefused
+                };
+                io::Error::new(kind, format!("open IPC request service: {error}"))
             })?;
         let mut server = None;
         factory.dynamic_config().list_servers(|details| {
@@ -412,7 +471,7 @@ impl Client {
             port,
             factory,
             wake,
-            _endpoint: endpoint,
+            node: node.clone(),
             server_id,
             server_monitor,
         })
