@@ -110,7 +110,7 @@ impl Wait for PgWait {
         let every = crate::PROFILE_IO_EVERY.get() as u64;
         let operation = match header.operation {
             Operation::Read => 0,
-            Operation::Write => 1,
+            Operation::Write | Operation::BufferedWrite => 1,
             _ => return false,
         };
         if every != 0 && header.request_id.is_multiple_of(every) {
@@ -130,7 +130,7 @@ impl Wait for PgWait {
     ) {
         let operation = match header.operation {
             Operation::Read => 0,
-            Operation::Write => 1,
+            Operation::Write | Operation::BufferedWrite => 1,
             _ => unreachable!("sampled page operation"),
         };
         crate::smgr::record_io_sample(

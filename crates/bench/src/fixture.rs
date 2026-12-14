@@ -93,7 +93,12 @@ impl Fixture {
         }
     }
 
-    pub fn provision_cluster(&mut self, options: &Options, stop: &AtomicBool) -> Result<Client> {
+    pub fn provision_cluster(
+        &mut self,
+        options: &Options,
+        stop: &AtomicBool,
+        checkpoint_writes: bool,
+    ) -> Result<Client> {
         process::run(
             Command::new(self.bin.join("initdb"))
                 .arg("-D")
@@ -190,6 +195,9 @@ impl Fixture {
                     )?
                     .get(0);
                 client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
+                if checkpoint_writes {
+                    client.batch_execute("ALTER SYSTEM SET pg_spd.checkpoint_writes = on")?;
+                }
                 if options.profile_io_every > 0 {
                     client.batch_execute(&format!(
                         "ALTER SYSTEM SET pg_spd.profile_io_every = {}",
@@ -223,7 +231,7 @@ impl Fixture {
     }
 
     pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
-        let mut client = self.provision_cluster(options, stop)?;
+        let mut client = self.provision_cluster(options, stop, false)?;
         process::run(
             self.pgbench().args([
                 "-i",

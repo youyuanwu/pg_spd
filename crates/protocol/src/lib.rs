@@ -89,6 +89,18 @@ pub enum Operation {
     Truncate = 10,
     Drop = 11,
     Sync = 12,
+    BufferedWrite = 13,
+}
+
+impl Operation {
+    /// Group both acknowledgement policies for scheduling and page-I/O statistics.
+    pub fn page_operation(self) -> Option<Self> {
+        match self {
+            Self::Read => Some(Self::Read),
+            Self::Write | Self::BufferedWrite => Some(Self::Write),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Vercode)]
@@ -209,12 +221,19 @@ impl Header {
             return Err(invalid("redo mode is only valid for create/drop"));
         }
         match self.operation {
-            Operation::Read | Operation::Write | Operation::Extend | Operation::ZeroExtend => {
+            Operation::Read
+            | Operation::Write
+            | Operation::BufferedWrite
+            | Operation::Extend
+            | Operation::ZeroExtend => {
                 let bytes = self.identity.page_bytes(self.count)?;
                 self.block
                     .checked_add(self.count)
                     .ok_or_else(|| invalid("block range overflow"))?;
-                let payload = if matches!(self.operation, Operation::Write | Operation::Extend) {
+                let payload = if matches!(
+                    self.operation,
+                    Operation::Write | Operation::BufferedWrite | Operation::Extend
+                ) {
                     bytes
                 } else {
                     0

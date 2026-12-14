@@ -97,6 +97,9 @@ No SPDK backend is implemented; file tests do not establish device durability.
 - Start with durable acknowledgements, then group flushes before considering
   deferred checkpoint flushing. Do not compare flush-per-write performance with
   ordinary `md.c` as if they implement the same write policy.
+  The [file-service checkpoint prototype](benchmark-infrastructure.md#comparing-the-intermediary-under-checkpoint-durability)
+  tests deferred existing-page writes behind an explicit opt-in; the default
+  contract and metadata durability remain unchanged.
 - Restrict the disposable experiment instead of prematurely solving migration,
   identity reuse, or checkpoint-aware space reclamation.
 - Use pgrx for the PostgreSQL extension and `rust-spdk-io` in the standalone

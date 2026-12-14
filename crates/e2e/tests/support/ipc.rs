@@ -741,21 +741,20 @@ fn physical_vacuum_truncations_survive_restart_and_default_prefetch_recovery() -
 
 const TRUNCATE_POINT: &str = "pg-spd-service-truncate-before";
 
-struct TruncatePause {
+struct InjectionPause {
     control: Client,
     attached: bool,
+    point: &'static str,
 }
 
-impl TruncatePause {
-    fn new(cluster: &Cluster) -> Result<Self> {
+impl InjectionPause {
+    fn new(cluster: &Cluster, point: &'static str) -> Result<Self> {
         let mut control = cluster.connect()?;
-        control.query_one(
-            "SELECT injection_points_attach($1, 'wait')",
-            &[&TRUNCATE_POINT],
-        )?;
+        control.query_one("SELECT injection_points_attach($1, 'wait')", &[&point])?;
         Ok(Self {
             control,
             attached: true,
+            point,
         })
     }
 
@@ -764,13 +763,14 @@ impl TruncatePause {
         loop {
             if self.control.query_one(
                 "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1 AND wait_event = $2)",
-                &[&pid, &TRUNCATE_POINT],
+                &[&pid, &self.point],
             )?.get::<_, bool>(0) {
                 return Ok(());
             }
             ensure!(
                 Instant::now() < deadline,
-                "backend did not reach truncate injection point"
+                "backend did not reach {}",
+                self.point
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -778,28 +778,156 @@ impl TruncatePause {
 
     fn wake(&mut self) -> Result<()> {
         self.control
-            .query_one("SELECT injection_points_wakeup($1)", &[&TRUNCATE_POINT])?;
+            .query_one("SELECT injection_points_wakeup($1)", &[&self.point])?;
         Ok(())
     }
 
     fn release(&mut self) -> Result<()> {
         if self.attached {
             self.control
-                .query_one("SELECT injection_points_detach($1)", &[&TRUNCATE_POINT])?;
+                .query_one("SELECT injection_points_detach($1)", &[&self.point])?;
             self.attached = false;
         }
         self.wake()
     }
 }
 
-impl Drop for TruncatePause {
+impl Drop for InjectionPause {
     fn drop(&mut self) {
         if self.attached
             && let Err(error) = self.release()
         {
-            eprintln!("could not release truncate injection point: {error:#}");
+            eprintln!("could not release {}: {error:#}", self.point);
         }
     }
+}
+
+#[test]
+#[ignore = "requires matching checkpoint-sync hook and injection points"]
+fn buffered_checkpoint_recovery_on_either_side_of_barrier() -> Result<()> {
+    for synced in [false, true] {
+        buffered_checkpoint_crash(synced)?;
+    }
+    Ok(())
+}
+
+fn buffered_checkpoint_crash(synced: bool) -> Result<()> {
+    let (cluster, mut service, cluster_id) = service_cluster()?;
+    let stop = StopPgOnDrop(&cluster);
+    let mut client = cluster.connect()?;
+    client.batch_execute("ALTER SYSTEM SET pg_spd.checkpoint_writes = on")?;
+    client.batch_execute("ALTER SYSTEM SET restart_after_crash = off")?;
+    drop(client);
+    cluster.restart("sync", true)?;
+    let mut client = cluster.connect()?;
+    super::execute(
+        &mut client,
+        &[
+            "CREATE TABLE buffered_recovery(id int) TABLESPACE spd_target",
+            "INSERT INTO buffered_recovery VALUES (1)",
+            "CHECKPOINT",
+        ],
+    )?;
+    let relation = relation_id(&mut client, "buffered_recovery")?;
+    let mut old_page = vec![0; 8192];
+    storage_client(&service, cluster_id)?.read_pages(relation, 0, &mut old_page)?;
+    let old_checkpoint: String = client
+        .query_one(
+            "SELECT checkpoint_lsn::text FROM pg_control_checkpoint()",
+            &[],
+        )?
+        .get(0);
+    let pid: i32 = client
+        .query_one(
+            "SELECT pid FROM pg_stat_activity WHERE backend_type='checkpointer'",
+            &[],
+        )?
+        .get(0);
+    client.batch_execute("UPDATE buffered_recovery SET id=2")?;
+    let mut visible = vec![0; old_page.len()];
+    thread::scope(|scope| -> Result<()> {
+        let mut pause = InjectionPause::new(
+            &cluster,
+            if synced {
+                "pg-spd-checkpoint-sync-after"
+            } else {
+                "pg-spd-checkpoint-sync-before"
+            },
+        )?;
+        let checkpoint = scope.spawn(move || client.batch_execute("CHECKPOINT"));
+        pause.wait_for(pid)?;
+        storage_client(&service, cluster_id)?.read_pages(relation, 0, &mut visible)?;
+        ensure!(
+            visible != old_page,
+            "checkpoint did not write the updated page before its barrier"
+        );
+        if synced {
+            cluster.stop("immediate")?;
+            pause.attached = false;
+        } else {
+            service.kill()?;
+            pause.release()?;
+        }
+        ensure!(
+            checkpoint.join().expect("checkpoint thread").is_err(),
+            "interrupted checkpoint reported success"
+        );
+        Ok(())
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while cluster.data.join("postmaster.pid").exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "failed checkpoint did not stop the cluster"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !synced {
+        let log = fs::read_to_string(&cluster.log)?;
+        ensure!(
+            log.contains("PANIC:") && log.contains("checkpoint sync"),
+            "missing checkpoint sync failure:\n{log}"
+        );
+    }
+    let control = super::run(
+        Command::new(cluster.bin.join("pg_controldata"))
+            .env("LC_ALL", "C")
+            .arg(&cluster.data),
+    )?;
+    let control = String::from_utf8(control.stdout)?;
+    ensure!(
+        control
+            .lines()
+            .find_map(|s| s.strip_prefix("Latest checkpoint location:"))
+            .map(str::trim)
+            == Some(old_checkpoint.as_str()),
+        "failed checkpoint advanced pg_control"
+    );
+    service.restart()?;
+    if synced {
+        let mut reopened = vec![0; visible.len()];
+        storage_client(&service, cluster_id)?.read_pages(relation, 0, &mut reopened)?;
+        ensure!(
+            reopened == visible,
+            "completed barrier lost its page on reopen"
+        );
+    } else {
+        // Model loss of one buffered overwrite, rather than relying on a
+        // process crash to discard the surviving kernel page cache.
+        storage_client(&service, cluster_id)?.write_pages(relation, 0, &old_page)?;
+    }
+    cluster.start("sync", true)?;
+    let mut reader = cluster.connect()?;
+    super::assert_sql(
+        &mut reader,
+        "SELECT count(*)=1 AND min(id)=2 FROM buffered_recovery",
+    )?;
+    reader.batch_execute("CHECKPOINT")?;
+    drop(reader);
+    cluster.stop("fast")?;
+    drop(stop);
+    service.kill()?;
+    cluster.finish()
 }
 
 #[test]
@@ -819,7 +947,7 @@ fn critical_truncate_service_loss_panics_cleanly_and_recovers() -> Result<()> {
     client.batch_execute("DELETE FROM critical_truncate WHERE id > 1")?;
     let pid: i32 = client.query_one("SELECT pg_backend_pid()", &[])?.get(0);
     thread::scope(|scope| -> Result<()> {
-        let mut pause = TruncatePause::new(&cluster)?;
+        let mut pause = InjectionPause::new(&cluster, TRUNCATE_POINT)?;
         // Warm the injection callback's own resources outside the critical section.
         let warm = scope.spawn(move || {
             let result = client.query_one("SELECT injection_points_run($1)", &[&TRUNCATE_POINT]);

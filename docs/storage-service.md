@@ -202,9 +202,32 @@ pin-release, and waiter callbacks, with no md result callback or FD. Prefetch
 accepts advisory hints as a no-op, matching md without prefetch support.
 Returning false would instead tell recovery that a known existing block cannot
 be prefetched. Hint acceptance is not evidence of a data read or durability.
-Writeback, immediate-sync, and
-register-sync perform real service-wide barriers. Writes ignore `skipFsync`
-only by providing stronger durability, never by omitting persistence.
+By default writeback, immediate-sync, and register-sync perform real
+service-wide barriers, and each `Write` syncs its object before replying.
+
+**Experimental checkpoint writes** (`pg_spd.checkpoint_writes=on`, restart
+required, off by default) require service routing and the fork's
+[checkpoint sync hook](postgresql-smgr-api.md). Only existing-page overwrites
+use `BufferedWrite`: OK means written and visible, **not** durable. The file
+service keeps the object dirty until a successful barrier or a later durable
+write syncing that object. The writeback hint is a no-op in this mode.
+Immediate-sync and register-sync still perform real barriers, including for
+bulk operations; extend, truncate, create, drop and journal ordering are
+unchanged. Neither acknowledgement policy relies on `skipFsync` to avoid a
+required barrier.
+
+Before PostgreSQL can finish **each** checkpoint or recovery restartpoint,
+the hook issues a synchronous, store-wide `Sync` to the bound owner, even if
+the checkpointer did not write any routed buffers itself. This covers earlier
+foreground and background writes without a backend-local dirty list. The
+coordinator drains preceding file jobs and holds later jobs behind that
+barrier; only dirty objects and a changed namespace need filesystem sync.
+The hook does not change WAL flush ordering, WAL commit acknowledgement, or
+turn buffered writes into an atomic group. A lost owner, failed fsync, timeout
+or ambiguous reply is not success; the existing fence and PostgreSQL
+data-sync error severity apply. Never switch modes to bypass a failed
+checkpoint. Switch after clean shutdown; after an unclean stop use the same
+store and mode for controlled recovery before changing configuration.
 
 Clients are created lazily, only after fork and on first external-storage I/O.
 Each PostgreSQL process retains at most one successful client until process
@@ -378,6 +401,9 @@ also succeed. Profiling neither adds a sync nor defers one.
 Schema 5 also records **all** validated write admissions by request size and
 peak queued-plus-submitted and submitted-but-not-reaped writes. Reads and
 writes are counted separately; these are service depths, not device depths.
+In schema 6 both write operations count as writes, but `successful_write_jobs.sync_all`
+only counts syncs actually issued by successful durable write jobs. It does
+not include object fsyncs inside a subsequent store-wide `Sync`.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter
@@ -512,6 +538,11 @@ executing storage; well-formed failing requests receive explicit status/diagnost
 | 9 Truncate | Relation and block field as target EOF / empty result |
 | 10 Drop | Relation and mode / empty result |
 | 11 Sync | No range/body / empty result after a real barrier |
+| 12 BufferedWrite | Same shape as Write / empty result after writing; caller owes a successful Sync |
+
+The new wire-v2 tag is appended; tag 6 still means durable `Write`. Use
+matching binaries for the prototype. An older service cannot interpret tag
+12 as a durable or buffered success; there is no fallback or retry.
 
 Growth's 256 KiB work limit includes zero-initialized gaps, not just supplied
 pages. Larger operations must be split deliberately by the caller. Status tags

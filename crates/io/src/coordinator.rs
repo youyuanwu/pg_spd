@@ -276,7 +276,7 @@ impl Coordinator {
     fn submitted(&self, operation: Operation) -> usize {
         self.active
             .values()
-            .filter(|job| job.header.operation == operation)
+            .filter(|job| job.header.operation.page_operation() == Some(operation))
             .count()
     }
 
@@ -285,14 +285,13 @@ impl Coordinator {
             .profile
             .as_ref()
             .filter(|profile| profile.window_open());
-        let operation = frame.header.operation;
-        if matches!(operation, Operation::Read | Operation::Write)
+        if let Some(operation) = frame.header.operation.page_operation()
             && let Some(profile) = profile
         {
             let queued = self
                 .queue
                 .iter()
-                .filter(|q| q.frame.header.operation == operation)
+                .filter(|q| q.frame.header.operation.page_operation() == Some(operation))
                 .count();
             profile.admit_pages(frame.header, self.submitted(operation) + queued + 1)?;
         }
@@ -341,7 +340,7 @@ impl Coordinator {
             let mut ready = None;
             for (index, queued) in self.queue.iter().enumerate() {
                 let header = queued.frame.header;
-                if !matches!(header.operation, Operation::Read | Operation::Write) {
+                if header.operation.page_operation().is_none() {
                     if index == 0 && self.active.is_empty() {
                         ready = Some(index);
                     }
@@ -358,7 +357,7 @@ impl Coordinator {
             let queued = self.queue.remove(index).expect("queued request");
             let header = queued.frame.header;
             let selected = queued.admitted.map(|_| Instant::now());
-            if !matches!(header.operation, Operation::Read | Operation::Write) {
+            if header.operation.page_operation().is_none() {
                 if let Some(response) = dispatch_control(store, header) {
                     self.respond(&queued.request, &response);
                     continue;
@@ -381,6 +380,10 @@ impl Coordinator {
                 PageIo::Read {
                     bytes: header.identity.page_bytes(header.count)?,
                 }
+            } else if header.operation == Operation::BufferedWrite {
+                PageIo::BufferedWrite {
+                    pages: queued.frame.payload,
+                }
             } else {
                 PageIo::Write {
                     pages: queued.frame.payload,
@@ -402,7 +405,7 @@ impl Coordinator {
                         if let Some(hook) = hook {
                             hook(header);
                         }
-                        let mut write = (sampled && header.operation == Operation::Write)
+                        let mut write = (sampled && header.operation != Operation::Read)
                             .then(WriteTimings::default);
                         let result = io.execute_with_write_timings(write.as_mut());
                         JobResult {
@@ -426,7 +429,10 @@ impl Coordinator {
                         },
                     );
                     if let Some(profile) = self.profile.as_ref().filter(|p| p.window_open()) {
-                        profile.submit_pages(header, self.submitted(header.operation))?;
+                        profile.submit_pages(
+                            header,
+                            self.submitted(header.operation.page_operation().expect("page job")),
+                        )?;
                     }
                 }
                 Err(error) => {

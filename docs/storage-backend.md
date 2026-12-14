@@ -84,14 +84,20 @@ only after namespace changes. Create, allocation, and writes mark an object
 dirty; all objects found on reopen start dirty so recovery covers visible but
 previously unacknowledged writes. Successful barriers clear covered dirty state;
 failures fence the backend and do not claim a successful durability boundary.
-Close or backend drop alone does not promise durability.
+Closing a dirty cached descriptor syncs it before releasing it: reopening a
+file later need not report the old descriptor's writeback errors. This is
+not a store-wide barrier, and backend drop alone does not promise durability.
 
 Prepared file jobs retain reference-counted positional file handles, owned
 buffers, and the store lock. One job at a time may access a given object.
 Independent objects can run concurrently in the service's bounded Tokio
-blocking pool. A prepared write performs its exact write and `sync_all()` before
+blocking pool. A normal prepared write performs its exact write and `sync_all()` before
 success, clearing only its exclusively held object's dirty state. This avoids
 syncing unrelated objects or the unchanged namespace on each page write.
+The distinct `BufferedWrite` job executes the same exact positional overwrite
+but leaves the object dirty. Its completion is not a durability guarantee.
+A subsequent ordered barrier syncs that descriptor and clears the dirty
+state only after success, including when multiple writes changed the object.
 Dropping an unfinished write fences the backend; completed read errors remain
 ordinary read errors. Barriers and resizing reject outstanding object I/O,
 preventing completion from clearing dirty state belonging to a newer mutation.

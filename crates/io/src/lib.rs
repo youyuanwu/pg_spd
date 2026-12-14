@@ -148,7 +148,7 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
             store.sync().await?;
             return Ok((0, vec![]));
         }
-        Operation::Read | Operation::Write => {
+        Operation::Read | Operation::Write | Operation::BufferedWrite => {
             return Err(io::Error::other(
                 "page I/O requires prepared submission and completion",
             ));
@@ -202,7 +202,8 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
         | Operation::Nblocks
         | Operation::Sync
         | Operation::Read
-        | Operation::Write => {
+        | Operation::Write
+        | Operation::BufferedWrite => {
             unreachable!("inline control or handled operation")
         }
     };

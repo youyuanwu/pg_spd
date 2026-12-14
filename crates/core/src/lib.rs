@@ -13,6 +13,7 @@ pgrx::pg_module_magic!(name, version);
 static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 static SERVICE: GucSetting<bool> = GucSetting::<bool>::new(false);
+static CHECKPOINT_WRITES: GucSetting<bool> = GucSetting::<bool>::new(false);
 static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
 static PROFILE_IO_EVERY: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -57,6 +58,19 @@ pub extern "C-unwind" fn _PG_init() {
         GucContext::Postmaster,
         GucFlags::default(),
     );
+    GucRegistry::define_bool_guc(
+        c"pg_spd.checkpoint_writes",
+        c"Buffer existing-page overwrites until a storage durability barrier.",
+        c"Experimental; requires service mode and the patched PostgreSQL checkpoint sync hook.",
+        &CHECKPOINT_WRITES,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    if CHECKPOINT_WRITES.get() && (!SERVICE.get() || !cfg!(pg_spd_checkpoint_sync)) {
+        error!(
+            "pg_spd.checkpoint_writes requires service mode and a build with the checkpoint sync hook"
+        );
+    }
     GucRegistry::define_int_guc(
         c"pg_spd.service_timeout_ms",
         c"Maximum time for each external storage exchange.",

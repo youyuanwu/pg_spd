@@ -98,8 +98,7 @@ impl Profile {
     }
 
     pub(crate) fn samples(&self, header: Header) -> bool {
-        matches!(header.operation, Operation::Read | Operation::Write)
-            && header.request_id.is_multiple_of(self.every)
+        header.operation.page_operation().is_some() && header.request_id.is_multiple_of(self.every)
     }
 
     pub(crate) fn admit_pages(&self, header: Header, outstanding: usize) -> io::Result<()> {
@@ -154,7 +153,7 @@ impl Profile {
     fn operation(header: Header) -> usize {
         match header.operation {
             Operation::Read => 0,
-            Operation::Write => 1,
+            Operation::Write | Operation::BufferedWrite => 1,
             _ => unreachable!("profiled page operation"),
         }
     }
@@ -165,7 +164,9 @@ impl Profile {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         writes[0].observe(timings.write_all_at);
-        writes[1].observe(timings.sync_all);
+        if let Some(elapsed) = timings.sync_all {
+            writes[1].observe(elapsed);
+        }
         Ok(())
     }
 
@@ -216,7 +217,7 @@ impl Profile {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(json!({
-            "schema_version": 5, "sample_every": self.every,
+            "schema_version": 6, "sample_every": self.every,
             "successful_write_jobs": stage_report(["write_all_at", "sync_all"], &writes),
             "successful_read_replies": {
                 "all": stage_report(REPLY_STAGES, &reads.replies),

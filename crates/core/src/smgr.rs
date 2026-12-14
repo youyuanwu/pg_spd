@@ -16,7 +16,7 @@ use crate::{SERVICE, SYNC_READS, TABLESPACE_OID, admission, service};
 
 use pg_sys::{BlockNumber, ForkNumber, PgAioHandle, RelFileLocatorBackend, SMgrRelation};
 
-pub(super) const OPERATION_NAMES: [&str; 19] = [
+pub(super) const OPERATION_NAMES: [&str; 20] = [
     "open",
     "close",
     "create",
@@ -36,6 +36,7 @@ pub(super) const OPERATION_NAMES: [&str; 19] = [
     "registersync",
     "fd",
     "sync_readv",
+    "checkpoint_sync",
 ];
 
 #[derive(Clone, Copy)]
@@ -59,9 +60,10 @@ enum Operation {
     Registersync,
     Fd,
     SyncReadv,
+    CheckpointSync,
 }
 
-const _: () = assert!(OPERATION_NAMES.len() == Operation::SyncReadv as usize + 1);
+const _: () = assert!(OPERATION_NAMES.len() == Operation::CheckpointSync as usize + 1);
 const _: () = assert!(pg_sys::PG_SPD_SMGR_API_VERSION == 3);
 
 #[derive(Default)]
@@ -222,6 +224,11 @@ pub(super) fn snapshot(operation: usize) -> CounterSnapshot {
             startup_calls: pg_sys::pg_atomic_read_u64(&raw mut (*counter).startup_calls),
         }
     }
+}
+
+#[cfg(pg_spd_checkpoint_sync)]
+pub(super) fn checkpoint_synced() {
+    count(Operation::CheckpointSync, 0);
 }
 
 pub(super) fn is_fenced() -> bool {
@@ -595,6 +602,10 @@ pub(super) fn install() {
     }
     let manager = if SERVICE.get() {
         service::check_config(PgLogLevel::ERROR);
+        #[cfg(pg_spd_checkpoint_sync)]
+        if crate::CHECKPOINT_WRITES.get() {
+            service::install_checkpoint_sync();
+        }
         admission::install();
         service::manager()
     } else {

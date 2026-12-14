@@ -359,12 +359,28 @@ impl StorageBackendOps for FileBackend {
     }
 
     async fn close_object(&mut self, id: ObjectId) -> io::Result<()> {
-        self.objects
-            .get_mut(&id)
-            .ok_or_else(|| {
-                io::Error::new(ErrorKind::NotFound, format!("object {} is absent", id.0))
-            })?
-            .file = None;
+        let object = self.objects.get_mut(&id).ok_or_else(|| {
+            io::Error::new(ErrorKind::NotFound, format!("object {} is absent", id.0))
+        })?;
+        if !self.failed.load(Ordering::Acquire) {
+            if object.busy.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    ErrorKind::WouldBlock,
+                    "object has outstanding I/O",
+                ));
+            }
+            // A newly opened fd need not report a previous fd's writeback error.
+            if object.dirty.load(Ordering::Acquire)
+                && let Some(file) = &object.file
+            {
+                if let Err(error) = file.sync_all() {
+                    self.failed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                object.dirty.store(false, Ordering::Release);
+            }
+        }
+        object.file = None;
         Ok(())
     }
 }
@@ -378,13 +394,14 @@ pub struct FileIo {
     offset: u64,
     pages: Vec<u8>,
     write: bool,
+    sync_on_write: bool,
     completed: bool,
 }
 
 #[derive(Default)]
 pub struct WriteTimings {
     pub write_all_at: Duration,
-    pub sync_all: Duration,
+    pub sync_all: Option<Duration>,
 }
 
 impl FileIo {
@@ -405,8 +422,13 @@ impl FileIo {
                 timed(timings.as_deref_mut().map(|t| &mut t.write_all_at), || {
                     self.file.write_all_at(&self.pages, self.offset)
                 })?;
-                timed(timings.map(|t| &mut t.sync_all), || self.file.sync_all())?;
-                self.dirty.store(false, Ordering::Release);
+                if self.sync_on_write {
+                    timed(
+                        timings.map(|t| t.sync_all.get_or_insert(Duration::ZERO)),
+                        || self.file.sync_all(),
+                    )?;
+                    self.dirty.store(false, Ordering::Release);
+                }
                 Ok(Vec::new())
             } else {
                 self.file.read_exact_at(&mut self.pages, self.offset)?;
@@ -445,9 +467,10 @@ impl PreparedStorageBackend for FileBackend {
             .clone();
         let object = self.object(id)?;
         let write = operation.is_write();
+        let sync_on_write = matches!(operation, PageIo::Write { .. });
         let pages = match operation {
             PageIo::Read { bytes } => vec![0; bytes],
-            PageIo::Write { pages } => pages,
+            PageIo::Write { pages } | PageIo::BufferedWrite { pages } => pages,
         };
         object.busy.store(true, Ordering::Release);
         if write {
@@ -462,6 +485,7 @@ impl PreparedStorageBackend for FileBackend {
             offset,
             pages,
             write,
+            sync_on_write,
             completed: false,
         })
     }
@@ -603,6 +627,55 @@ mod tests {
     }
 
     #[test]
+    fn buffered_write_is_visible_but_still_owes_a_fallible_barrier() -> io::Result<()> {
+        block_on(async {
+            let directory = tempdir()?;
+            let options = FileBackendOptions {
+                allocation_unit: 4096,
+                max_bytes: 4096,
+                max_objects: 1,
+            };
+            let mut backend = FileBackend::open(directory.path(), options)?;
+            let id = ObjectId(1);
+            backend.create_object(id).await?;
+            backend.ensure_capacity(id, 4096).await?;
+            backend.barrier().await?;
+            let write = |v| PageIo::BufferedWrite { pages: vec![v] };
+            let mut timing = WriteTimings::default();
+            backend
+                .prepare_io(id, 0, write(23))?
+                .execute_with_write_timings(Some(&mut timing))?;
+            assert!(timing.sync_all.is_none());
+            assert_eq!(
+                backend
+                    .prepare_io(id, 0, PageIo::Read { bytes: 1 })?
+                    .execute()?,
+                [23]
+            );
+            assert!(backend.object(id)?.dirty.load(Ordering::Acquire));
+            backend.barrier().await?;
+            assert!(!backend.object(id)?.dirty.load(Ordering::Acquire));
+            drop(backend);
+            for close in [false, true] {
+                let mut backend = FileBackend::open(directory.path(), options)?;
+                backend.barrier().await?;
+                backend.object(id)?.file =
+                    Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+                backend.prepare_io(id, 0, write(37))?.execute()?;
+                let result = if close {
+                    backend.close_object(id).await
+                } else {
+                    backend.barrier().await
+                };
+                assert!(result.is_err(), "deferred fsync failure was hidden");
+                assert!(backend.is_fenced());
+                assert!(backend.barrier().await.is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn prepared_write_failure_fences_other_jobs_and_retains_store_ownership() -> io::Result<()> {
         block_on(async {
             let directory = tempdir()?;
@@ -653,7 +726,7 @@ mod tests {
             let mut timings = WriteTimings::default();
             assert!(job.execute_with_write_timings(Some(&mut timings)).is_err());
             assert!(
-                timings.sync_all > Duration::ZERO,
+                timings.sync_all.is_some_and(|t| t > Duration::ZERO),
                 "the write reached the sync"
             );
             assert!(backend.is_fenced());

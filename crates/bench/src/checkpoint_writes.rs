@@ -3,6 +3,22 @@ use postgres::Client;
 
 const ROWS: i32 = 1536;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    Native,
+    Durable,
+    Buffered,
+}
+impl Policy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Native => "md",
+            Self::Durable => "durable",
+            Self::Buffered => "buffered",
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Counters {
     calls: i64,
@@ -12,14 +28,19 @@ struct Counters {
     done: i64,
     timed: i64,
     buffers_written: i64,
+    service_barriers: Option<i64>,
 }
 
-fn counters(client: &mut Client) -> Result<Counters> {
-    let row = client.query_one(
-        "SELECT calls, blocks, checkpointer_calls, num_requested, num_done, num_timed, buffers_written
-         FROM pg_spd_smgr_stats(), pg_stat_checkpointer WHERE operation = 'writev'",
-        &[],
-    )?;
+fn counters(client: &mut Client, policy: Policy) -> Result<Counters> {
+    let sql = if policy == Policy::Native {
+        "SELECT writes, (write_bytes / current_setting('block_size')::int)::bigint, writes, num_requested, num_done, num_timed, buffers_written, NULL::bigint
+         FROM pg_stat_io, pg_stat_checkpointer WHERE backend_type='checkpointer' AND object='relation' AND context='normal'"
+    } else {
+        "SELECT calls, blocks, checkpointer_calls, num_requested, num_done, num_timed, buffers_written,
+                (SELECT calls FROM pg_spd_smgr_stats() WHERE operation='checkpoint_sync')
+         FROM pg_spd_smgr_stats(), pg_stat_checkpointer WHERE operation = 'writev'"
+    };
+    let row = client.query_one(sql, &[])?;
     Ok(Counters {
         calls: row.try_get(0)?,
         blocks: row.try_get(1)?,
@@ -28,14 +49,15 @@ fn counters(client: &mut Client) -> Result<Counters> {
         done: row.try_get(4)?,
         timed: row.try_get(5)?,
         buffers_written: row.try_get(6)?,
+        service_barriers: row.try_get(7)?,
     })
 }
 
-fn after_checkpoint(client: &mut Client, before: &Counters) -> Result<Counters> {
+fn after_checkpoint(client: &mut Client, before: &Counters, policy: Policy) -> Result<Counters> {
     // CHECKPOINT can return just before the checkpointer publishes its statistics.
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let now = counters(client)?;
+        let now = counters(client, policy)?;
         if now.done > before.done {
             ensure!(
                 now.done - before.done == 1
@@ -73,10 +95,32 @@ fn verify_heap(client: &mut Client, version: i32) -> Result<i64> {
     Ok(pages)
 }
 
-fn measure(options: &Options, bin: &Path, output: &Path, stop: &AtomicBool) -> Result<Value> {
-    let mut fixture = Fixture::new(options, output, bin, Mode::FileService)?;
+fn measure(
+    options: &Options,
+    bin: &Path,
+    output: &Path,
+    stop: &AtomicBool,
+    policy: Policy,
+) -> Result<Value> {
+    let mode = if policy == Policy::Native {
+        Mode::Md
+    } else {
+        Mode::FileService
+    };
+    let mut fixture = Fixture::new(options, output, bin, mode)?;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
-    let mut client = fixture.provision_cluster(options, stop)?;
+    let mut client = fixture.provision_cluster(options, stop, policy == Policy::Buffered)?;
+    if policy == Policy::Buffered {
+        ensure!(
+            client
+                .query_one(
+                    "SELECT current_setting('pg_spd.checkpoint_writes')::bool",
+                    &[]
+                )?
+                .try_get::<_, bool>(0)?,
+            "buffered policy not active"
+        );
+    }
     let block_bytes: i32 = client
         .query_one("SELECT current_setting('block_size')::int", &[])?
         .try_get(0)?;
@@ -87,9 +131,9 @@ fn measure(options: &Options, bin: &Path, output: &Path, stop: &AtomicBool) -> R
     ensure!(client.execute("INSERT INTO checkpoint_probe SELECT i, 0, repeat('x', 128) FROM generate_series(1, $1::int) i", &[&ROWS])? == ROWS as u64, "setup insert incomplete");
     client.batch_execute("VACUUM (FREEZE, ANALYZE) checkpoint_probe")?;
     let pages = verify_heap(&mut client, 0)?;
-    let setup = counters(&mut client)?;
+    let setup = counters(&mut client, policy)?;
     client.batch_execute("CHECKPOINT")?;
-    let clean = after_checkpoint(&mut client, &setup)?;
+    let clean = after_checkpoint(&mut client, &setup, policy)?;
     ensure!(
         client.execute("UPDATE checkpoint_probe SET v = 1", &[])? == ROWS as u64,
         "update incomplete"
@@ -98,18 +142,22 @@ fn measure(options: &Options, bin: &Path, output: &Path, stop: &AtomicBool) -> R
         verify_heap(&mut client, 1)? == pages,
         "heap grew during update"
     );
-    let before = counters(&mut client)?;
+    let before = counters(&mut client, policy)?;
     ensure!(
         before.calls == clean.calls && before.done == clean.done,
         "routed buffers were flushed before the measured checkpoint"
     );
 
-    fixture.signal_profile(true)?;
+    if options.profile_io_every != 0 {
+        fixture.signal_profile(true)?;
+    }
     let start = Instant::now();
     client.batch_execute("CHECKPOINT")?;
     let seconds = start.elapsed().as_secs_f64();
-    fixture.signal_profile(false)?;
-    let after = after_checkpoint(&mut client, &before)?;
+    if options.profile_io_every != 0 {
+        fixture.signal_profile(false)?;
+    }
+    let after = after_checkpoint(&mut client, &before, policy)?;
     let calls = after.calls - before.calls;
     let blocks = after.blocks - before.blocks;
     let all_buffers = after.buffers_written - before.buffers_written;
@@ -129,6 +177,27 @@ fn measure(options: &Options, bin: &Path, output: &Path, stop: &AtomicBool) -> R
     );
     fixture.finish(false)?;
 
+    let mut row = json!({
+        "policy": policy.name(), "profile_every": options.profile_io_every, "rows_updated": ROWS, "block_bytes": block_bytes,
+        "occupied_heap_pages": pages, "checkpoint_seconds": seconds, "before": before, "after": after,
+        "checkpointer_writes": calls, "all_checkpoint_buffers": all_buffers,
+    });
+    if policy == Policy::Native {
+        return Ok(row);
+    }
+    let barriers = after
+        .service_barriers
+        .zip(before.service_barriers)
+        .map(|(a, b)| a - b);
+    if policy == Policy::Buffered {
+        ensure!(barriers == Some(1), "missing completed checkpoint barrier");
+    }
+    row["service_checkpoint_barriers"] = json!(barriers);
+    row["checkpointer_writev_calls"] = json!(calls);
+    row["routed_blocks"] = json!(blocks);
+    if options.profile_io_every == 0 {
+        return Ok(row);
+    }
     let report: Value = serde_json::from_slice(&fs::read(output.join("service-profile.json"))?)?;
     let writes = &report["writes"];
     let requests = writes["requests"]
@@ -163,20 +232,39 @@ fn measure(options: &Options, bin: &Path, output: &Path, stop: &AtomicBool) -> R
             && timed["attempted"] == requests
             && timed["failed"] == 0
             && timed["unfinished"] == 0
-            && sync["samples"] == requests,
+            && sync["samples"]
+                == if policy == Policy::Buffered {
+                    0
+                } else {
+                    requests
+                },
         "service window does not match the successful PostgreSQL checkpoint writes"
     );
-    Ok(json!({
-        "rows_updated": ROWS, "block_bytes": block_bytes, "occupied_heap_pages": pages, "checkpoint_seconds": seconds,
-        "before": before, "after": after, "checkpointer_writev_calls": calls,
-        "routed_blocks": blocks, "all_checkpoint_buffers": all_buffers, "wire_writes": writes,
-        "file_sync_calls": sync["samples"], "file_sync_ns": sync["total_ns"].as_u64().context("missing sync time")?,
-    }))
+    row["wire_writes"] = writes.clone();
+    row["file_sync_calls"] = sync["samples"].clone();
+    row["file_sync_ns"] = json!(sync["total_ns"].as_u64().context("missing sync time")?);
+    Ok(row)
 }
 
 #[test]
 #[ignore = "requires installed patched PostgreSQL, extension, and a profiling-capable file service"]
 fn fixed_dirty_heap() -> Result<()> {
+    run(&[(Policy::Durable, 1)])
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
+fn compare_sync_policies() -> Result<()> {
+    run(&[
+        (Policy::Native, 0),
+        (Policy::Durable, 0),
+        (Policy::Buffered, 0),
+        (Policy::Durable, 1),
+        (Policy::Buffered, 1),
+    ])
+}
+
+fn run(policies: &[(Policy, u32)]) -> Result<()> {
     let mut options = Cli::try_parse_from([
         "pg_spd_bench",
         "--modes",
@@ -211,11 +299,28 @@ fn fixed_dirty_heap() -> Result<()> {
     eprintln!("Checkpoint write results: {}", options.output.display());
     let stop = AtomicBool::new(false);
     for repetition in 1..=3 {
-        let output = options.output.join(format!("checkpoint-{repetition}"));
-        fs::create_dir(&output)?;
-        let row = measure(&options, &bin, &output, &stop)?;
-        write_json(&output.join("checkpoint.json"), &row)?;
-        println!("checkpoint_writes {row}");
+        let mut geometry = None;
+        for i in 0..policies.len() {
+            let (policy, every) = policies[(i + repetition - 1) % policies.len()];
+            options.profile_io_every = every;
+            let output = options.output.join(if policies.len() == 1 {
+                format!("checkpoint-{repetition}")
+            } else {
+                format!("{}-{every}-{repetition}", policy.name())
+            });
+            fs::create_dir(&output)?;
+            let row = measure(&options, &bin, &output, &stop, policy)?;
+            write_json(&output.join("checkpoint.json"), &row)?;
+            let work = (
+                row["occupied_heap_pages"].as_i64(),
+                row["all_checkpoint_buffers"].as_i64(),
+            );
+            ensure!(
+                *geometry.get_or_insert(work) == work,
+                "checkpoint arms flushed different numbers of buffers"
+            );
+            println!("checkpoint_writes {row}");
+        }
     }
     Ok(())
 }

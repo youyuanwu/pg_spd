@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PGRX_PG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=PGRX_PG_CONFIG_AS_ENV");
     println!("cargo:rustc-check-cfg=cfg(pg_spd_injection_points)");
+    println!("cargo:rustc-check-cfg=cfg(pg_spd_checkpoint_sync)");
 
     let config = if PgConfig::is_in_environment() {
         PgConfig::from_env().expect("invalid pgrx PostgreSQL environment")
@@ -25,6 +26,15 @@ fn main() {
         .expect("could not locate PostgreSQL server headers");
     let smgr = headers.join("storage/smgr.h");
     let pg_config = headers.join("pg_config.h");
+    let sync = headers.join("storage/sync.h");
+    println!("cargo:rerun-if-changed={}", sync.display());
+    if defines(
+        &std::fs::read_to_string(sync).expect("could not read sync.h"),
+        "PG_SPD_CHECKPOINT_SYNC_CALLBACK",
+        "1",
+    ) {
+        println!("cargo:rustc-cfg=pg_spd_checkpoint_sync");
+    }
     println!("cargo:rerun-if-changed={}", smgr.display());
     println!("cargo:rerun-if-changed={}", pg_config.display());
     assert!(

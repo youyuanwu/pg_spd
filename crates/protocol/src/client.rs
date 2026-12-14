@@ -361,6 +361,16 @@ impl<W: shm::Wait> Client<W> {
         self.send_pages(Operation::Extend, relation, block, pages)
     }
 
+    /// Success means written, not durable. The caller must order a successful Sync.
+    pub fn write_pages_buffered(
+        &mut self,
+        relation: RelationId,
+        block: u32,
+        pages: &[u8],
+    ) -> io::Result<()> {
+        self.send_pages(Operation::BufferedWrite, relation, block, pages)
+    }
+
     fn send_pages(
         &mut self,
         operation: Operation,

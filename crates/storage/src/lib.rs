@@ -14,18 +14,19 @@ pub struct ObjectId(pub u64);
 pub enum PageIo {
     Read { bytes: usize },
     Write { pages: Vec<u8> },
+    BufferedWrite { pages: Vec<u8> },
 }
 
 impl PageIo {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Read { bytes } => *bytes,
-            Self::Write { pages } => pages.len(),
+            Self::Write { pages } | Self::BufferedWrite { pages } => pages.len(),
         }
     }
 
     pub fn is_write(&self) -> bool {
-        matches!(self, Self::Write { .. })
+        matches!(self, Self::Write { .. } | Self::BufferedWrite { .. })
     }
 }
 

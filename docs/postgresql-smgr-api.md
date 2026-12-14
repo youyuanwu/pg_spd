@@ -36,6 +36,17 @@ instead of issuing a storage existence lookup. Deletion can run after a
 transaction has committed, where a failed remote lookup must not raise ERROR
 before the warning-only unlink callback is reached.
 
+The optional `PG_SPD_CHECKPOINT_SYNC_CALLBACK` in `storage/sync.h` is additive;
+it does not change `f_smgr` or the buffer-writing loop. At shared preload,
+`RegisterCheckpointSyncCallback()` adds a mandatory barrier. At the end of
+`ProcessSyncRequests()`, PostgreSQL invokes every registered callback with
+interrupts held, after buffer writes/queued fsyncs and before publishing the
+checkpoint or recovery restartpoint. This includes shutdown checkpoints.
+Registration cannot replace an earlier barrier. An error prevents completion.
+Builds without this callback API retain API-3
+durable service writes but reject `pg_spd.checkpoint_writes=on`. Use matching
+headers, server, and extension binaries.
+
 ## Rust adapter and error boundaries
 
 The extension uses pgrx's generated `pg_sys::f_smgr` and callback signatures
@@ -104,8 +115,8 @@ directly without an md callback. Service read failures raise a storage ERROR
 before staging. Stage and completion callbacks then transfer/release AIO
 pins, validate pages, and wake waiters normally. During the read, the handle
 remains handed out and buffer I/O remains owned by the caller's resource owner;
-an ERROR unwinds through its existing abort cleanup. No asynchronous completion
-or custom checkpoint durability is provided.
+an ERROR unwinds through its existing abort cleanup. This read bridge does not
+provide asynchronous completion or change checkpoint durability.
 
 The default md proof still uses `mdreadv()` and md's error reporter.
 Service reads use only the ordinary buffer completion/verification callbacks;

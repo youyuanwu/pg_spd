@@ -19,7 +19,7 @@ use pgrx::{
 };
 
 use crate::{
-    IPC_DIRECTORY, SERVICE_TIMEOUT_MS,
+    CHECKPOINT_WRITES, IPC_DIRECTORY, SERVICE_TIMEOUT_MS,
     ipc::{PgWait, exit_if_postmaster_died},
     smgr,
 };
@@ -84,15 +84,26 @@ fn call<T>(
     level: PgLogLevel,
     action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
 ) -> Option<T> {
+    call_client(operation, Some((locator, forknum)), level, |client| {
+        action(client, relation_id(locator, forknum)?)
+    })
+}
+
+fn call_client<T>(
+    operation: &str,
+    target: Option<(RelFileLocator, ForkNumber::Type)>,
+    level: PgLogLevel,
+    action: impl FnOnce(&mut Client<PgWait>) -> io::Result<T>,
+) -> Option<T> {
     if unsafe { pg_sys::CritSectionCount } > 0 {
         // An error here always ends the process; no mutated Rust state is resumed.
         PgTryBuilder::new(AssertUnwindSafe(|| {
-            call_inner(operation, locator, forknum, PgLogLevel::ERROR, action)
+            call_inner(operation, target, PgLogLevel::ERROR, action)
         }))
         .catch_others(|cause| critical_failure(cause))
         .execute()
     } else {
-        call_inner(operation, locator, forknum, level, action)
+        call_inner(operation, target, level, action)
     }
 }
 
@@ -116,10 +127,9 @@ fn critical_failure(cause: CaughtError) -> ! {
 
 fn call_inner<T>(
     operation: &str,
-    locator: RelFileLocator,
-    forknum: ForkNumber::Type,
+    target: Option<(RelFileLocator, ForkNumber::Type)>,
     level: PgLogLevel,
-    action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
+    action: impl FnOnce(&mut Client<PgWait>) -> io::Result<T>,
 ) -> Option<T> {
     assert!(
         unsafe { pg_sys::InterruptHoldoffCount > 0 || pg_sys::CritSectionCount > 0 },
@@ -143,7 +153,7 @@ fn call_inner<T>(
         return None;
     }
     // execute releases failed clients and loans before reporting an error.
-    let result = execute(locator, forknum, action);
+    let result = execute(action);
     let message = match result {
         Ok(value) if !smgr::is_fenced() => {
             guard.0 = false;
@@ -158,22 +168,25 @@ fn call_inner<T>(
     smgr::fence();
     release_client();
     guard.0 = false;
+    let target = target
+        .map(|(locator, forknum)| {
+            format!(
+                " for {}/{}/{} fork {forknum}",
+                locator.spcOid, locator.dbOid, locator.relNumber,
+            )
+        })
+        .unwrap_or_default();
     ErrorReport::new(
         PgSqlErrorCode::ERRCODE_IO_ERROR,
-        format!(
-            "pg_spd external storage request {operation} for {}/{}/{} fork {forknum} failed: {message}",
-            locator.spcOid, locator.dbOid, locator.relNumber,
-        ),
+        format!("pg_spd external storage request {operation}{target} failed: {message}"),
         "pg_spd",
-    ).set_hint(RECOVERY_HINT).report(level);
+    )
+    .set_hint(RECOVERY_HINT)
+    .report(level);
     None
 }
 
-fn execute<T>(
-    locator: RelFileLocator,
-    forknum: ForkNumber::Type,
-    action: impl FnOnce(&mut Client<PgWait>, RelationId) -> io::Result<T>,
-) -> io::Result<T> {
+fn execute<T>(action: impl FnOnce(&mut Client<PgWait>) -> io::Result<T>) -> io::Result<T> {
     let cached = CLIENT.with(|slot| slot.borrow_mut().take());
     let mut client = match cached {
         Some(client) => client,
@@ -209,7 +222,15 @@ fn execute<T>(
             "storage service incarnation changed; controlled PostgreSQL restart is required",
         ));
     }
-    let relation = RelationId {
+    let result = action(&mut client);
+    if result.is_ok() && !smgr::is_fenced() {
+        CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
+    }
+    result
+}
+
+fn relation_id(locator: RelFileLocator, forknum: ForkNumber::Type) -> io::Result<RelationId> {
+    Ok(RelationId {
         tablespace: locator.spcOid.to_u32(),
         database: locator.dbOid.to_u32(),
         relfilenumber: locator.relNumber.to_u32(),
@@ -224,12 +245,7 @@ fn execute<T>(
                 ));
             }
         },
-    };
-    let result = action(&mut client, relation);
-    if result.is_ok() && !smgr::is_fenced() {
-        CLIENT.with(|slot| *slot.borrow_mut() = Some(client));
-    }
-    result
+    })
 }
 
 fn mode(redo: bool) -> OperationMode {
@@ -555,7 +571,12 @@ unsafe extern "C-unwind" fn writev(
                         )
                     };
                 }
-                client.write_pages(relation, block + index as u32 * MAX_PAGES, &bytes)?;
+                let first = block + index as u32 * MAX_PAGES;
+                if CHECKPOINT_WRITES.get() {
+                    client.write_pages_buffered(relation, first, &bytes)?;
+                } else {
+                    client.write_pages(relation, first, &bytes)?;
+                }
             }
             Ok(())
         },
@@ -588,7 +609,26 @@ unsafe extern "C-unwind" fn writeback(
     _block: BlockNumber,
     _count: BlockNumber,
 ) {
-    unsafe { sync_relation(reln, forknum) }
+    // This range is an advisory writeback hint, not a durability boundary.
+    if !CHECKPOINT_WRITES.get() {
+        unsafe { sync_relation(reln, forknum) }
+    }
+}
+
+#[cfg(pg_spd_checkpoint_sync)]
+#[pg_guard]
+unsafe extern "C-unwind" fn checkpoint_sync() {
+    let level = PgLogLevel::from(unsafe { pg_sys::data_sync_elevel(pg_sys::ERROR as c_int) });
+    smgr::injection_point(c"pg-spd-checkpoint-sync-before");
+    call_client("checkpoint sync", None, level, |client| client.sync())
+        .expect("checkpoint sync failure must not return");
+    smgr::injection_point(c"pg-spd-checkpoint-sync-after");
+    smgr::checkpoint_synced();
+}
+
+#[cfg(pg_spd_checkpoint_sync)]
+pub(super) fn install_checkpoint_sync() {
+    unsafe { pg_sys::RegisterCheckpointSyncCallback(Some(checkpoint_sync)) };
 }
 
 #[pg_guard]

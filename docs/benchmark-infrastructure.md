@@ -677,6 +677,52 @@ PostgreSQL-side vectored checkpoint write. Concurrent foreground writers or
 a buffer-pressure workload could present different opportunities; this probe
 does not justify acknowledging writes before sync.
 
+#### Comparing the intermediary under checkpoint durability
+
+The opt-in prototype changes the service write policy, **not** PostgreSQL's
+buffer-writing loop. Build the matching fork and extension (`just init`,
+`just install-release`, `just bench-release-build`). Use the same environment
+and command as the fixed dirty heap probe, replacing the test selector with
+`checkpoint_writes::compare_sync_policies`. It rotates three policies across
+three repetitions. All use identical permanent heap contents, sizes, WAL and
+fsync settings and verify the updated rows after a PostgreSQL restart.
+`md` is native, without extension preload. Its counters come from checkpointer
+relation I/O in `pg_stat_io`, not from a service RPC. Both service policies run
+once with profiling off (primary timing) and once with every write sampled.
+The probe rejects a comparison that flushes different numbers of buffers.
+
+| Policy | Median explicit checkpoint, profiling off | Sampled service writes | Per-write fsyncs | Successful checkpoint-hook barriers |
+| --- | ---: | ---: | ---: | ---: |
+| Native md | 23.55 ms | n/a | n/a | n/a |
+| Default durable service | 304.40 ms | 88 | 88 | 0 |
+| Buffered service | 37.16 ms | 88 | 0 | 1 |
+
+All 15 runs flushed **88 buffers**. Both service policies still sent 88
+one-page requests, peak depth one. On this ext4 fixture changing the sync
+policy made the service checkpoint **8.2x faster**, removing about 95% of the
+previous excess wall time versus native. The buffered service still took
+1.58x native time. That residual includes IPC, worker handoffs, copies,
+different physical file/barrier implementations, and host variability; it is
+not a measurement of IPC alone. One successful store-wide barrier does **not**
+mean one filesystem sync: it syncs all dirty objects. This benchmark does not
+measure transaction TPS, sustained writes, device power loss, or SPDK.
+
+The separate `ipc_wait::buffered_checkpoint_recovery_on_either_side_of_barrier`
+ignored smgr test stops the service after the updated page is visible but
+before the checkpoint barrier. It requires checkpoint failure and an unchanged
+on-disk checkpoint LSN. With PostgreSQL stopped, it restores the old page
+image to model losing a buffered overwrite, then verifies committed contents
+through WAL recovery and a subsequent checkpoint. A second case crashes
+PostgreSQL after `Sync` returns but before checkpoint publication, verifies
+the updated page on service reopen, and recovers from the old checkpoint.
+With the matching
+`PG_SPD_TEST_PG_CONFIG`, run:
+
+```sh
+cargo test --locked -p pg_spd_e2e --test smgr \
+    ipc_wait::buffered_checkpoint_recovery_on_either_side_of_barrier -- --exact --ignored
+```
+
 ### Runner limits and outputs
 
 Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,
