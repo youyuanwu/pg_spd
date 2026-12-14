@@ -46,10 +46,23 @@ pub struct FileBackend {
     allocated: u64,
     failed: Arc<AtomicBool>,
     namespace_dirty: bool,
+    scoped_growth_sync: bool,
     pub(crate) growth_probe: Option<Box<growth_profile::Probe>>,
 }
 
 impl FileBackend {
+    pub fn with_scoped_growth_sync(mut self) -> Self {
+        self.scoped_growth_sync = true;
+        self
+    }
+
+    pub(crate) fn dirty_objects(&self) -> usize {
+        self.objects
+            .values()
+            .filter(|o| o.dirty.load(Ordering::Acquire))
+            .count()
+    }
+
     pub(crate) fn growth_read_handles(&self) -> (Arc<File>, Arc<AtomicBool>) {
         (self._lock.clone(), self.failed.clone())
     }
@@ -190,6 +203,7 @@ impl FileBackend {
             allocated,
             failed: Arc::new(AtomicBool::new(false)),
             namespace_dirty: false,
+            scoped_growth_sync: false,
             growth_probe: None,
         })
     }
@@ -217,7 +231,7 @@ impl FileBackend {
         Ok(object)
     }
 
-    fn file(&mut self, id: ObjectId) -> io::Result<&File> {
+    fn file(&mut self, id: ObjectId) -> io::Result<&Arc<File>> {
         let path = self.root.join(object_name(id));
         let object = self.object(id)?;
         if object.file.is_none() {
@@ -391,6 +405,21 @@ impl StorageBackendOps for FileBackend {
         Ok(())
     }
 
+    async fn growth_barrier(&mut self, id: ObjectId) -> io::Result<()> {
+        if !self.scoped_growth_sync || self.namespace_dirty {
+            return self.barrier().await;
+        }
+        let start = self.growth_probe.as_ref().map(|_| Instant::now());
+        let file = self.file(id)?.clone();
+        let result = growth_profile::sync(&file, Some(id), self.growth_probe.as_deref_mut());
+        self.mutation_result(result)?;
+        self.object(id)?.dirty.store(false, Ordering::Release);
+        if let Some((p, start)) = self.growth_probe.as_mut().zip(start) {
+            p.barrier().total.record(start);
+        }
+        Ok(())
+    }
+
     async fn close_object(&mut self, id: ObjectId) -> io::Result<()> {
         let object = self.objects.get_mut(&id).ok_or_else(|| {
             io::Error::new(ErrorKind::NotFound, format!("object {} is absent", id.0))
@@ -490,14 +519,8 @@ impl PreparedStorageBackend for FileBackend {
 
     fn prepare_io(&mut self, id: ObjectId, offset: u64, operation: PageIo) -> io::Result<FileIo> {
         self.check_range(id, offset, operation.bytes())?;
-        self.file(id)?;
         // Clone the cached Arc, not a descriptor; positional operations share no seek state.
-        let file = self
-            .object(id)?
-            .file
-            .as_ref()
-            .expect("opened object")
-            .clone();
+        let file = self.file(id)?.clone();
         let object = self.object(id)?;
         let write = operation.is_write();
         let sync_on_write = matches!(operation, PageIo::Write { .. });
@@ -655,6 +678,49 @@ mod tests {
                 "new object names require a namespace barrier"
             );
             assert!(backend.is_fenced());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn scoped_growth_fences_target_sync_errors_and_defers_unrelated_ones() -> io::Result<()> {
+        block_on(async {
+            let target = ObjectId(1);
+            let other = ObjectId(2);
+            for bad in [target, other] {
+                let directory = tempdir()?;
+                let mut backend = FileBackend::open(
+                    directory.path(),
+                    FileBackendOptions {
+                        allocation_unit: 4096,
+                        max_bytes: 8192,
+                        max_objects: 2,
+                    },
+                )?
+                .with_scoped_growth_sync();
+                for id in [target, other] {
+                    backend.create_object(id).await?;
+                    backend.ensure_capacity(id, 4096).await?;
+                }
+                backend.barrier().await?;
+                backend.object(bad)?.file =
+                    Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+                for id in [target, other] {
+                    backend.write_at(id, 0, &[73]).await?;
+                }
+                let result = backend.growth_barrier(target).await;
+                if bad == target {
+                    assert!(result.is_err());
+                } else {
+                    result?;
+                    assert!(!backend.is_fenced());
+                    assert!(
+                        backend.barrier().await.is_err(),
+                        "checkpoint must sync the original dirty descriptor"
+                    );
+                }
+                assert!(backend.is_fenced());
+            }
             Ok(())
         })
     }

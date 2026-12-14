@@ -968,6 +968,46 @@ data-before-EOF and failure fencing, and pass crash/reopen tests before
 comparing transaction latency **including the final checkpoint**. No barrier
 was narrowed or removed in this measurement.
 
+#### Scoping the two growth syncs
+
+Select `checkpoint_writes::updates::scoped_growth_comparison` in the same
+release test command. Both arms use buffered overwrites, exclusive growth,
+four clients and 3,072 seeded updates. Only the experimental arm passes
+[`--scoped-growth-sync`](storage-service.md#bounds-notifications-and-ownership).
+The probe alternates arm order over three pairs, then repeats the comparison
+in separate traced fixtures. It verifies account balances against history
+after a PostgreSQL restart and compares the digest across arms. Performance
+comes from the unprofiled runs: the total includes all three in-workload
+checkpoints and the separately timed final checkpoint. The trace window
+excludes that final checkpoint. `growth-cost.json` checks the target and
+journal syncs for every grow and reports the number of dirty files covered
+by each successful in-workload checkpointer `Sync`.
+
+| Four clients, profiling off (median of three cases) | Store-wide growth | Scoped growth |
+| --- | ---: | ---: |
+| TPS | 968 | 1,033 |
+| Transaction p95 / p99, ms | 7.92 / 46.11 | 7.68 / 38.08 |
+| Final checkpoint alone, ms | 167 | 174 |
+| Transactions plus final checkpoint, s | 3.384 | 3.185 |
+
+All 12 ext4 cases reconciled after restart (36,864 updates, 36 in-workload
+checkpoints). In the unprofiled comparison scoped growth improved TPS by
+6.7% by the medians; total time including the final checkpoint fell 5.9%
+and was lower in **each** pair. Some work moved to checkpoints, but that
+doesn't explain away the gain in this workload.
+
+The three traced cases per arm each had 48 grows. Across the 144 grows per
+arm, unrelated file syncs fell from **124 to zero**; the growing file and
+the journal still synced once each, in order, on every grow. Median of the
+per-run mean growth worker times fell from **18.30 to 10.43 ms**. Across
+the nine in-workload checkpoints per arm the dirty-file counts summed to
+**19 versus 40**. These counts need not increase by 124: intervening
+writes to the same file can coalesce. The file-backend failure test also
+checks the distinction directly: a bad unrelated dirty descriptor doesn't
+fail scoped growth, but must fail the next store-wide barrier. This is
+evidence for avoiding redundant file syncs, not an estimate of IPC cost
+or a power-loss qualification. The flag remains off by default.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

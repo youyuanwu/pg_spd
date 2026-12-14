@@ -190,8 +190,10 @@ fn short_reads_and_failed_barriers_are_not_successful_completions() -> io::Resul
             ErrorKind::UnexpectedEof,
         );
 
-        backend.write_at(FIRST, 0, &[17]).await?;
-        backend.close_object(FIRST).await?;
+        // Recovery marks discovered objects dirty before opening their descriptors.
+        // A successful close of a dirty descriptor would already have synced it.
+        drop(backend);
+        let mut backend = FileBackend::open(directory.path(), options())?;
         fs::remove_file(&path)?;
         assert_error(backend.barrier().await, ErrorKind::NotFound);
         assert_error(backend.create_object(SECOND).await, ErrorKind::Other);

@@ -57,6 +57,11 @@ pub struct FinishedGrowth {
 }
 
 impl PageStore<FileBackend> {
+    /// Dirty file objects a successful store-wide Sync must cover (not the directory).
+    pub fn dirty_objects(&self) -> usize {
+        self.backend.dirty_objects()
+    }
+
     /// Bracket one exclusively owned growth dispatch, including both durability barriers.
     pub fn start_growth_profile(&mut self, payload_block: Option<u32>) -> io::Result<()> {
         if self.backend.growth_probe.is_some() {

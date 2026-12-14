@@ -427,6 +427,9 @@ growing object, journal, other objects, and directory. These are elapsed
 times, not bytes flushed or device service times. A failed operation does not
 publish a successful growth breakdown; its lifecycle status remains visible.
 Ordinary runs do not allocate a growth probe or take these timestamps.
+Schema 9 adds `sync_dirty_objects` to traced `Sync` spans. This is the dirty
+file count at dispatch after earlier jobs drained. On success each such file
+was synced; it is not a byte count and does not include directory sync.
 For a disposable store served from initialization, `--capture-requests NEW_FILE`
 alongside the profiling flags records pre-window geometry changes and every
 validated request admitted between SIGUSR1 and SIGUSR2. It records encoded
@@ -479,6 +482,18 @@ loss of the growth owner, or a worker panic fences the read view. The
 coordinator checks the fence again before returning read data and before
 acknowledging growth. Reclaim rejects mismatched or outstanding read leases.
 There is no PostgreSQL ABI, protocol, disk-format, or durability-policy change.
+
+Independently, `serve --scoped-growth-sync` changes which files the two growth
+barriers cover. By default both are store-wide. With the flag, `Extend` and
+`ZeroExtend` first sync the growing file (including initialized gaps and new
+capacity), then write and sync the journal length record before publishing
+EOF or sending OK. Create has already persisted the directory entry. No
+unrelated dirty flag is cleared: a buffered overwrite on another fork can
+still be lost before its own durability boundary, and checkpoint `Sync`
+still drains and syncs the whole store. A failed growth sync fences the
+store; reopen still validates the journal and performs a store-wide barrier.
+This option neither enables overlapping reads nor changes WAL or checkpoint
+ordering. It is **off by default**.
 
 The coordinator retains active loans until storage completion, even if the
 requester dies. It sends a response only after the engine's durability contract

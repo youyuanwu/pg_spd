@@ -11,6 +11,7 @@ enum Policy {
     Durable,
     Buffered,
     BufferedGrowthReads,
+    BufferedScopedGrowth,
 }
 impl Policy {
     fn name(self) -> &'static str {
@@ -19,11 +20,15 @@ impl Policy {
             Self::Durable => "durable",
             Self::Buffered => "buffered",
             Self::BufferedGrowthReads => "buffered-growth-reads",
+            Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
     }
 
     fn buffered(self) -> bool {
-        matches!(self, Self::Buffered | Self::BufferedGrowthReads)
+        matches!(
+            self,
+            Self::Buffered | Self::BufferedGrowthReads | Self::BufferedScopedGrowth
+        )
     }
 }
 

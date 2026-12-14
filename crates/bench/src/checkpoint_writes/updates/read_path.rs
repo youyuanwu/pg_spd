@@ -81,8 +81,9 @@ pub(super) fn summarize(
     pids: &BTreeSet<u64>,
     checkpointer: u64,
     tx: usize,
-    growth_reads: bool,
+    policy: Policy,
 ) -> Result<()> {
+    let growth_reads = policy == Policy::BufferedGrowthReads;
     let mut service: Value = serde_json::from_slice(&fs::read(out.join("service-profile.json"))?)?;
     let trace: ReadTrace = serde_json::from_value(service["read_trace"].take())
         .context("missing service read trace")?;
@@ -136,7 +137,12 @@ pub(super) fn summarize(
     );
     write_json(
         &out.join("growth-cost.json"),
-        &growth_cost::summarize(&trace.lifecycle, tx)?,
+        &growth_cost::summarize(
+            &trace.lifecycle,
+            tx,
+            checkpointer,
+            policy == Policy::BufferedScopedGrowth,
+        )?,
     )?;
     let mut all = [0; 6];
     let mut foreground = [0; 6];
@@ -254,6 +260,7 @@ fn queue_overlap_clips_each_exclusive_hold_to_admission_and_selection() {
         worker_finished_ns: b,
         released_ns: b,
         growth: None,
+        sync_dirty_objects: None,
     };
     let spans = [
         span("ZeroExtend", 11, 10, 20),

@@ -85,6 +85,7 @@ struct Lifecycle {
     request: Request,
     header: Header,
     trace_start: Option<Instant>,
+    sync_dirty_objects: Option<usize>,
     reads: Option<GrowthReads>,
     task: JoinHandle<LifecycleResult>,
 }
@@ -276,7 +277,7 @@ impl Coordinator {
                                 let end = Instant::now();
                                 let growth = self.store.as_mut().expect("restored store").take_growth_profile()
                                     .filter(|_| response.header.status == Status::Ok);
-                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), end, growth)?;
+                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), end, growth, lifecycle.sync_dirty_objects)?;
                             }
                             self.respond(&lifecycle.request, &response);
                         }
@@ -451,6 +452,9 @@ impl Coordinator {
                     continue;
                 }
                 let mut store = self.store.take().expect("exclusive lifecycle store");
+                let sync_dirty_objects = (trace_start.is_some()
+                    && header.operation == Operation::Sync)
+                    .then(|| store.dirty_objects());
                 if trace_start.is_some()
                     && self.profile.as_ref().is_some_and(|p| p.window_open())
                     && matches!(header.operation, Operation::Extend | Operation::ZeroExtend)
@@ -510,6 +514,7 @@ impl Coordinator {
                     request: queued.request,
                     header,
                     trace_start,
+                    sync_dirty_objects,
                     reads,
                     task,
                 });

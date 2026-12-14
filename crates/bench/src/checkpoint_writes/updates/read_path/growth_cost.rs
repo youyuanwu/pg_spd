@@ -1,7 +1,12 @@
 use super::*;
 use pg_spd_io::profile::trace::TimedCalls;
 
-pub(super) fn summarize(spans: &[LifecycleSpan], tx: usize) -> Result<Value> {
+pub(super) fn summarize(
+    spans: &[LifecycleSpan],
+    tx: usize,
+    checkpointer: u64,
+    scoped: bool,
+) -> Result<Value> {
     let mut stages = BTreeMap::<&str, TimedCalls>::new();
     let mut syncs = BTreeMap::<(&str, &str), TimedCalls>::new();
     let mut bytes = BTreeMap::<&str, u64>::new();
@@ -9,7 +14,14 @@ pub(super) fn summarize(spans: &[LifecycleSpan], tx: usize) -> Result<Value> {
     let mut grows = 0;
     let mut allocations = 0;
     let mut with_unrelated_syncs = 0;
+    let mut checkpoint_dirty_objects = Vec::new();
     for l in spans {
+        if kind(l, checkpointer) == 1 {
+            checkpoint_dirty_objects.push(
+                l.sync_dirty_objects
+                    .context("missing Sync dirty-file count")?,
+            );
+        }
         if !matches!(l.operation.as_str(), "Extend" | "ZeroExtend") {
             ensure!(l.growth.is_none(), "growth timings on non-growth lifecycle");
             continue;
@@ -71,6 +83,16 @@ pub(super) fn summarize(spans: &[LifecycleSpan], tx: usize) -> Result<Value> {
             t.data_barrier.target.calls == 1 && t.journal_barrier.journal.calls == 1,
             "missing growing-object or journal sync"
         );
+        if scoped {
+            ensure!(
+                t.data_barrier.other_objects.calls == 0
+                    && t.data_barrier.journal.calls == 0
+                    && t.journal_barrier.other_objects.calls == 0
+                    && t.journal_barrier.target.calls == 0
+                    && t.data_barrier.directory.calls + t.journal_barrier.directory.calls == 0,
+                "scoped growth synced more than its data and journal"
+            );
+        }
         for (name, n) in [
             ("allocated", t.allocated_bytes),
             ("zeroed", t.zero_bytes),
@@ -99,6 +121,7 @@ pub(super) fn summarize(spans: &[LifecycleSpan], tx: usize) -> Result<Value> {
     }
     Ok(
         json!({"growths":grows,"growths_extending_allocation":allocations,"growths_syncing_other_objects":with_unrelated_syncs,
+        "checkpoint_dirty_objects":checkpoint_dirty_objects,
         "bytes":bytes, "worker_ns":worker_ns, "worker_ms_per_transaction":worker_ns as f64 / (tx as f64*1e6),
         "unmeasured_ns":remainder,"stages":stages,"fsync_within_barrier":fsync}),
     )

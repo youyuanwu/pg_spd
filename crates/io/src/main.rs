@@ -29,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--scoped-growth-sync] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -51,6 +51,7 @@ async fn run() -> io::Result<()> {
     let mut trace_reads = false;
     let mut capture_output = None;
     let mut growth_reads = false;
+    let mut scoped_growth_sync = false;
     let mut store_mib = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -86,6 +87,7 @@ async fn run() -> io::Result<()> {
                 capture_output = Some(PathBuf::from(args.next().ok_or_else(usage)?))
             }
             Some("--growth-reads") if !growth_reads => growth_reads = true,
+            Some("--scoped-growth-sync") if !scoped_growth_sync => scoped_growth_sync = true,
             _ => return Err(usage()),
         }
     }
@@ -104,6 +106,11 @@ async fn run() -> io::Result<()> {
             Ok(())
         }
         Some(ipc_directory) => {
+            let backend = if scoped_growth_sync {
+                backend.with_scoped_growth_sync()
+            } else {
+                backend
+            };
             let store = PageStore::open(backend, config).await?;
             let stop = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(SIGINT, stop.clone())?;

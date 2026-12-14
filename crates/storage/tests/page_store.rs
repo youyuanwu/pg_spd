@@ -57,70 +57,83 @@ fn assert_error<T>(result: io::Result<T>, expected: ErrorKind) {
 #[test]
 fn growth_profile_separates_allocation_hits_gap_writes_and_both_sync_sets() -> io::Result<()> {
     block_on(async {
-        let directory = tempdir()?;
-        let mut store =
-            PageStore::initialize(FileBackend::open(directory.path(), options())?, config())
-                .await?;
-        for relation in [MAIN, OTHER] {
-            store.create(relation, OperationMode::Normal).await?;
-            store.extend(relation, 0, &[11; PAGE]).await?;
-        }
-        let (ticket, job) = store.prepare_io(
-            OTHER,
-            0,
-            PageIo::BufferedWrite {
-                pages: vec![37; PAGE],
-            },
-        )?;
-        store.complete_io(ticket, job.execute())?;
+        for scoped in [false, true] {
+            let directory = tempdir()?;
+            let backend = FileBackend::open(directory.path(), options())?;
+            let mut store = PageStore::initialize(
+                if scoped {
+                    backend.with_scoped_growth_sync()
+                } else {
+                    backend
+                },
+                config(),
+            )
+            .await?;
+            for relation in [MAIN, OTHER] {
+                store.create(relation, OperationMode::Normal).await?;
+                store.extend(relation, 0, &[11; PAGE]).await?;
+            }
+            let (ticket, job) = store.prepare_io(
+                OTHER,
+                0,
+                PageIo::BufferedWrite {
+                    pages: vec![37; PAGE],
+                },
+            )?;
+            store.complete_io(ticket, job.execute())?;
 
-        store.start_growth_profile(Some(4))?;
-        let (growth, reads) = store.into_file_growth(MAIN)?;
-        let (done, result) = growth.run(4, 1, Some(&[29; PAGE])).await;
-        result?;
-        let mut store = done.resume(reads)?;
-        let t = store.take_growth_profile().expect("traced payload growth");
-        assert_eq!((t.allocate.calls, t.allocated_bytes), (1, 4 * PAGE as u64));
-        assert_eq!((t.zero_write.calls, t.zero_bytes), (3, 3 * PAGE as u64));
-        assert_eq!((t.payload_write.calls, t.payload_bytes), (1, PAGE as u64));
-        assert_eq!((t.journal_write.calls, t.journal_bytes), (1, 128));
-        assert_eq!(
-            (
-                t.data_barrier.target.calls,
-                t.data_barrier.other_objects.calls,
-                t.data_barrier.journal.calls
-            ),
-            (1, 1, 0)
-        );
-        assert_eq!(
-            (
-                t.journal_barrier.target.calls,
-                t.journal_barrier.other_objects.calls,
-                t.journal_barrier.journal.calls
-            ),
-            (0, 0, 1)
-        );
+            store.start_growth_profile(Some(4))?;
+            let (growth, reads) = store.into_file_growth(MAIN)?;
+            let (done, result) = growth.run(4, 1, Some(&[29; PAGE])).await;
+            result?;
+            let mut store = done.resume(reads)?;
+            let t = store.take_growth_profile().expect("traced payload growth");
+            assert_eq!((t.allocate.calls, t.allocated_bytes), (1, 4 * PAGE as u64));
+            assert_eq!((t.zero_write.calls, t.zero_bytes), (3, 3 * PAGE as u64));
+            assert_eq!((t.payload_write.calls, t.payload_bytes), (1, PAGE as u64));
+            assert_eq!((t.journal_write.calls, t.journal_bytes), (1, 128));
+            assert_eq!(
+                (
+                    t.data_barrier.target.calls,
+                    t.data_barrier.other_objects.calls,
+                    t.data_barrier.journal.calls
+                ),
+                (1, u64::from(!scoped), 0)
+            );
+            assert_eq!(
+                (
+                    t.journal_barrier.target.calls,
+                    t.journal_barrier.other_objects.calls,
+                    t.journal_barrier.journal.calls
+                ),
+                (0, 0, 1)
+            );
 
-        store.start_growth_profile(None)?;
-        store.zero_extend(MAIN, 5, 1).await?;
-        let t = store.take_growth_profile().expect("traced zero growth");
-        assert_eq!((t.allocate.calls, t.allocated_bytes), (0, 0));
-        assert_eq!((t.zero_bytes, t.payload_bytes), (PAGE as u64, 0));
-        assert_eq!(
-            (
-                t.data_barrier.other_objects.calls,
-                t.journal_barrier.journal.calls
-            ),
-            (0, 1)
-        );
-        drop(store);
-        let mut store =
-            PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
-        let mut page = [0; PAGE];
-        for (relation, block, value) in [(MAIN, 3, 0), (MAIN, 4, 29), (MAIN, 5, 0), (OTHER, 0, 37)]
-        {
-            store.read_pages(relation, block, &mut page).await?;
-            assert_eq!(page, [value; PAGE]);
+            store.start_growth_profile(None)?;
+            store.zero_extend(MAIN, 5, 1).await?;
+            let t = store.take_growth_profile().expect("traced zero growth");
+            assert_eq!((t.allocate.calls, t.allocated_bytes), (0, 0));
+            assert_eq!((t.zero_bytes, t.payload_bytes), (PAGE as u64, 0));
+            assert_eq!(
+                (
+                    t.data_barrier.other_objects.calls,
+                    t.journal_barrier.journal.calls
+                ),
+                (0, 1)
+            );
+            assert_eq!(store.dirty_objects(), usize::from(scoped));
+            store.sync().await?;
+            assert_eq!(store.dirty_objects(), 0);
+            drop(store);
+            let mut store =
+                PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
+            let mut page = [0; PAGE];
+            for (relation, block, value) in
+                [(MAIN, 3, 0), (MAIN, 4, 29), (MAIN, 5, 0), (OTHER, 0, 37)]
+            {
+                store.read_pages(relation, block, &mut page).await?;
+                assert_eq!(page, [value; PAGE]);
+            }
         }
         Ok(())
     })
@@ -753,6 +766,15 @@ impl StorageBackendOps for ModelBackend {
         self.step().await
     }
 
+    async fn growth_barrier(&mut self, id: ObjectId) -> io::Result<()> {
+        {
+            let mut disk = self.0.0.borrow_mut();
+            let data = disk.working.get(&id).ok_or(ErrorKind::NotFound)?.clone();
+            *disk.durable.get_mut(&id).ok_or(ErrorKind::NotFound)? = data;
+        }
+        self.step().await
+    }
+
     async fn close_object(&mut self, id: ObjectId) -> io::Result<()> {
         self.open_object(id).await
     }
@@ -872,6 +894,47 @@ fn crash_boundaries_preserve_durable_data_and_recover_pending_creates() -> io::R
                 let mut store = PageStore::open(control.crash(), config()).await?;
                 assert_recovered(&mut store, mutation).await?;
             }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn scoped_growth_crashes_publish_only_initialized_length_and_not_unrelated_writes() -> io::Result<()>
+{
+    block_on(async {
+        let (control, mut store) = model_store(Mutation::Grow).await?;
+        mutate(&mut store, Mutation::Grow).await?;
+        let last = control.0.borrow().steps;
+        // Fail after data sync, journal write, or journal sync; None discards a successful reply.
+        for (fail, expected_eof) in [
+            (Some(last - 2), 2),
+            (Some(last - 1), 2),
+            (Some(last), 4),
+            (None, 4),
+        ] {
+            let (control, mut store) = model_store(Mutation::Grow).await?;
+            store.create(OTHER, OperationMode::Normal).await?;
+            store.extend(OTHER, 0, &[17; PAGE]).await?;
+            // Buffered overwrite: visible but absent from the model's durable image.
+            ModelBackend(control.clone())
+                .write_at(ObjectId(2), 0, &[23; PAGE])
+                .await?;
+            control.arm(fail, None);
+            let result = mutate(&mut store, Mutation::Grow).await;
+            if fail.is_some() {
+                assert_error(result, ErrorKind::Other);
+                assert_error(store.sync().await, ErrorKind::Other);
+            } else {
+                result?;
+            }
+            drop(store);
+            let mut recovered = PageStore::open(control.crash(), config()).await?;
+            assert_eq!(recovered.nblocks(MAIN)?, expected_eof);
+            let mut page = [0; PAGE];
+            recovered.read_pages(OTHER, 0, &mut page).await?;
+            assert_eq!(page, [17; PAGE]);
+            assert_recovered(&mut recovered, Mutation::Grow).await?;
         }
         Ok(())
     })

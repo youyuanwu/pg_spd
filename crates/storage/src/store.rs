@@ -66,6 +66,12 @@ struct Record {
     blocks: u32,
 }
 
+#[derive(Clone, Copy)]
+enum JournalBarrier {
+    Store,
+    Growth,
+}
+
 pub struct PageStore<B> {
     backend: B,
     config: StoreConfig,
@@ -301,12 +307,15 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.backend
             .check_create_object(ObjectId(self.next_object))?;
         self.failed = true;
-        self.append(Record {
-            operation: RESERVE,
-            relation,
-            object: ObjectId(self.next_object),
-            blocks: 0,
-        })
+        self.append(
+            Record {
+                operation: RESERVE,
+                relation,
+                object: ObjectId(self.next_object),
+                blocks: 0,
+            },
+            JournalBarrier::Store,
+        )
         .await?;
         self.finish_create(relation).await?;
         self.failed = false;
@@ -330,12 +339,15 @@ impl<B: StorageBackendOps> PageStore<B> {
             Err(error) => return Err(error),
         }
         self.backend.barrier().await?;
-        self.append(Record {
-            operation: ACTIVATE,
-            relation,
-            object,
-            blocks: 0,
-        })
+        self.append(
+            Record {
+                operation: ACTIVATE,
+                relation,
+                object,
+                blocks: 0,
+            },
+            JournalBarrier::Store,
+        )
         .await
     }
 
@@ -356,12 +368,15 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.admit_identity(relation)?;
         self.reserve_slots(1)?;
         self.failed = true;
-        self.append(Record {
-            operation: DROP,
-            relation,
-            object: METADATA,
-            blocks: 0,
-        })
+        self.append(
+            Record {
+                operation: DROP,
+                relation,
+                object: METADATA,
+                blocks: 0,
+            },
+            JournalBarrier::Store,
+        )
         .await?;
         self.failed = false;
         Ok(())
@@ -452,13 +467,16 @@ impl<B: StorageBackendOps> PageStore<B> {
                 .write_at(object, self.byte_offset(block), pages)
                 .await?;
         }
-        self.backend.barrier().await?;
-        self.append(Record {
-            operation: LENGTH,
-            relation,
-            object,
-            blocks: end,
-        })
+        self.backend.growth_barrier(object).await?;
+        self.append(
+            Record {
+                operation: LENGTH,
+                relation,
+                object,
+                blocks: end,
+            },
+            JournalBarrier::Growth,
+        )
         .await?;
         self.failed = false;
         Ok(())
@@ -478,12 +496,15 @@ impl<B: StorageBackendOps> PageStore<B> {
         }
         self.reserve_slots(1)?;
         self.failed = true;
-        self.append(Record {
-            operation: LENGTH,
-            relation,
-            object,
-            blocks,
-        })
+        self.append(
+            Record {
+                operation: LENGTH,
+                relation,
+                object,
+                blocks,
+            },
+            JournalBarrier::Store,
+        )
         .await?;
         self.failed = false;
         Ok(())
@@ -612,7 +633,7 @@ impl<B: StorageBackendOps> PageStore<B> {
         Ok(object)
     }
 
-    async fn append(&mut self, record: Record) -> io::Result<()> {
+    async fn append(&mut self, record: Record, barrier: JournalBarrier) -> io::Result<()> {
         self.reserve_slots(1)?;
         let sequence = u64::from(self.records) + 1;
         self.backend
@@ -622,7 +643,10 @@ impl<B: StorageBackendOps> PageStore<B> {
                 &encode_record(record, sequence),
             )
             .await?;
-        self.backend.barrier().await?;
+        match barrier {
+            JournalBarrier::Store => self.backend.barrier().await?,
+            JournalBarrier::Growth => self.backend.growth_barrier(METADATA).await?,
+        }
         self.apply(record)?;
         self.records += 1;
         Ok(())

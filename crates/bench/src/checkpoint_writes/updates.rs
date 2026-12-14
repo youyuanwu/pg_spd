@@ -171,6 +171,7 @@ fn measure_updates(
     fixture.trace_reads = trace_reads;
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
+    fixture.scoped_growth_sync = policy == Policy::BufferedScopedGrowth;
     eprintln!("Update fixture: {}", fixture.path().display());
     fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
     let mut client = fixture.connect()?;
@@ -270,7 +271,9 @@ fn measure_updates(
                                 == match policy {
                                     Policy::Native => None,
                                     Policy::Durable => Some(0),
-                                    Policy::Buffered | Policy::BufferedGrowthReads => Some(1),
+                                    Policy::Buffered
+                                    | Policy::BufferedGrowthReads
+                                    | Policy::BufferedScopedGrowth => Some(1),
                                 },
                         "checkpoint did not exercise the requested write policy"
                     );
@@ -391,13 +394,7 @@ fn measure_updates(
         );
     }
     if let Some((pids, checkpointer)) = pgbench_pids.zip(checkpointer) {
-        read_path::summarize(
-            out,
-            &pids,
-            checkpointer,
-            tx.successful,
-            policy == Policy::BufferedGrowthReads,
-        )?;
+        read_path::summarize(out, &pids, checkpointer, tx.successful, policy)?;
     }
     let result = json!({"policy":policy.name(),"clients":options.clients,"seed":options.seed,"transactions":tx,
         "windows":windows,"phases":by_phase,"before":before,"after":after,"transaction_wall_seconds":seconds,
@@ -445,6 +442,14 @@ fn capture_replay_input() -> Result<()> {
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
 fn growth_read_comparison() -> Result<()> {
     let arms: &[(u32, &[Policy])] = &[(4, &[Policy::Buffered, Policy::BufferedGrowthReads])];
+    run_updates(arms, Instrumentation::Off)?;
+    run_updates(arms, Instrumentation::ReadPath)
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
+fn scoped_growth_comparison() -> Result<()> {
+    let arms: &[(u32, &[Policy])] = &[(4, &[Policy::Buffered, Policy::BufferedScopedGrowth])];
     run_updates(arms, Instrumentation::Off)?;
     run_updates(arms, Instrumentation::ReadPath)
 }

@@ -95,7 +95,10 @@ over its first 124 bytes; reserved bytes must be zero.
 | 124 | CRC32, u32 |
 
 Appending writes one record and completes a backend barrier before updating
-the in-memory index or acknowledging success. Unused slots must all be zero;
+the in-memory index or acknowledging success. For growth only, the data
+barrier may cover just the already named relation object, and the length
+record barrier just the journal. Neither substitutes for checkpoint `Sync`.
+Unused slots must all be zero;
 replay rejects gaps, bad checksums, unsupported forks, out-of-order sequences,
 and invalid lifecycle transitions.
 

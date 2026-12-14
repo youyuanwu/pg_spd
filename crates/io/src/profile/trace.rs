@@ -47,6 +47,8 @@ pub struct LifecycleSpan {
     pub released_ns: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub growth: Option<Box<GrowthTimings>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_dirty_objects: Option<usize>,
 }
 
 pub(crate) struct Recorder {
@@ -113,6 +115,7 @@ impl Recorder {
         worker: (Instant, Instant),
         end: Instant,
         growth: Option<GrowthTimings>,
+        sync_dirty_objects: Option<usize>,
     ) -> io::Result<()> {
         self.record(|trace| {
             trace.lifecycle.push(LifecycleSpan {
@@ -126,6 +129,7 @@ impl Recorder {
                 worker_finished_ns: self.ns(worker.1),
                 released_ns: self.ns(end),
                 growth: growth.map(Box::new),
+                sync_dirty_objects,
             })
         })
     }
@@ -158,7 +162,14 @@ mod tests {
         );
         for id in 1..=MAX_EVENTS + 2 {
             h.client_id = id as u64;
-            recorder.lifecycle(h.response(Status::Ok, 0, 0), now, (now, now), now, None)?;
+            recorder.lifecycle(
+                h.response(Status::Ok, 0, 0),
+                now,
+                (now, now),
+                now,
+                None,
+                Some(0),
+            )?;
         }
         let trace = recorder.trace.lock().unwrap();
         assert_eq!(trace.omitted, 2);

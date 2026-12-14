@@ -36,6 +36,7 @@ pub struct Fixture {
     profile_io_every: u32,
     pub trace_reads: bool,
     pub growth_reads: bool,
+    pub scoped_growth_sync: bool,
     pub capture_requests: bool,
 }
 
@@ -69,6 +70,7 @@ impl Fixture {
             profile_io_every: options.profile_io_every,
             trace_reads: false,
             growth_reads: false,
+            scoped_growth_sync: false,
             capture_requests: false,
         };
         for name in ["socket", "tablespace", "store"] {
@@ -415,6 +417,9 @@ impl Fixture {
             .stderr(Stdio::from(log));
         if self.growth_reads {
             command.arg("--growth-reads");
+        }
+        if self.scoped_growth_sync {
+            command.arg("--scoped-growth-sync");
         }
         if options.profile_io_every > 0 {
             command

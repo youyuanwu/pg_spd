@@ -87,6 +87,12 @@ pub trait StorageBackendOps {
     /// Persist prior mutations, object metadata, and namespace changes.
     fn barrier(&mut self) -> impl Future<Output = io::Result<()>>;
 
+    /// Persist the contents and capacity of an already durably named object
+    /// during growth. Other dirty objects still owe a store-wide barrier.
+    fn growth_barrier(&mut self, _id: ObjectId) -> impl Future<Output = io::Result<()>> {
+        self.barrier()
+    }
+
     /// Release a handle, retaining the object. This is not a durability barrier.
     fn close_object(&mut self, id: ObjectId) -> impl Future<Output = io::Result<()>>;
 }
