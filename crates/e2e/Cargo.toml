@@ -1,0 +1,19 @@
+[package]
+name = "pg_spd_e2e"
+description = "Out-of-process PostgreSQL lifecycle tests for pg_spd."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+postgres.workspace = true
+tempfile.workspace = true
+iceoryx2.workspace = true
+libc = "0.2"
+pg_spd_io = { path = "../io" }
+pg_spd_protocol = { path = "../protocol" }
+pg_spd_storage = { path = "../storage" }

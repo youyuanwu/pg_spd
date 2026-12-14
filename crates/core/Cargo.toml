@@ -13,8 +13,16 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["pg19"]
-pg19 = ["pgrx/pg19"]
+pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
+libc = "0.2"
 pgrx.workspace = true
+pg_spd_protocol = { path = "../protocol" }
+
+[dev-dependencies]
+pgrx-tests.workspace = true
+
+[build-dependencies]
+pgrx-pg-config = "=0.20.1"

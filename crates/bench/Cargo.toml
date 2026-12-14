@@ -1,0 +1,24 @@
+[package]
+name = "pg_spd_bench"
+description = "Owned, bounded PostgreSQL and file-service benchmark fixtures."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+postgres.workspace = true
+tempfile.workspace = true
+iceoryx2.workspace = true
+pg_spd_protocol = { path = "../protocol" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+clap = { version = "4.6.10", features = ["derive"] }
+
+[dev-dependencies]
+pg_spd_io = { path = "../io" }

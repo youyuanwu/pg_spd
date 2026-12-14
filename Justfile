@@ -19,11 +19,17 @@ init:
         exit 1
     fi
     mkdir -p "$build_dir"
+    if [[ -f "$build_dir/src/Makefile.global" ]] && \
+        ! grep -Eq '^autodepend[[:space:]]*=[[:space:]]*yes$' "$build_dir/src/Makefile.global"; then
+        make -C "$build_dir" clean
+    fi
     cd "$build_dir"
     "$source_dir/configure" --prefix="$prefix" \
-        --enable-cassert --enable-debug --without-icu --without-readline
+        --enable-cassert --enable-debug --enable-depend --enable-injection-points \
+        --without-icu --without-readline
     make -j "$CARGO_BUILD_JOBS"
     make install
+    make -C src/test/modules/injection_points -j "$CARGO_BUILD_JOBS" install
     git -C "$source_dir" rev-parse HEAD > "$prefix/source-revision"
     cargo pgrx init --pg19 "$prefix/bin/pg_config"
 
@@ -32,6 +38,9 @@ build:
 
 install:
     cargo pgrx install --package pg_spd --pg-config "{{pg_config}}"
+
+install-release:
+    cargo pgrx install --release --package pg_spd --pg-config "{{pg_config}}" --cargo=--locked
 
 smoke: install
     #!/usr/bin/env bash
@@ -78,4 +87,31 @@ fmt-check:
 lint:
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-check: fmt-check lint smoke
+test:
+    cargo pgrx test pg19 --package pg_spd --cargo=--locked
+
+storage-test:
+    cargo test --package pg_spd_protocol --package pg_spd_storage --package pg_spd_io --locked
+
+smgr-test: install
+    PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
+
+bench-build:
+    cargo build --package pg_spd_bench --package pg_spd_io --locked
+
+bench-release-build:
+    cargo build --release --package pg_spd_bench --package pg_spd_io --locked
+
+bench-test:
+    cargo test --package pg_spd_bench --locked
+
+bench-smoke: bench-build
+    cargo run --package pg_spd_bench --locked -- --pg-config "{{pg_config}}" --modes md,md-preload,md-adapter,file-service --seconds 2 --warmup 1
+
+bench-attribution queries="1": bench-build
+    cargo run --package pg_spd_bench --locked -- --pg-config "{{pg_config}}" --modes md,file-service --seconds 10 --warmup 2 --repetitions 3 --attribution-samples 32 --queries-per-transaction "{{queries}}"
+
+bench-lifecycle-test: bench-build
+    PG_SPD_BENCH_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_bench --test smoke --locked -- --ignored
+
+check: fmt-check lint storage-test bench-test test smgr-test
