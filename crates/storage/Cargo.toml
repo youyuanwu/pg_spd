@@ -12,6 +12,7 @@ authors.workspace = true
 crc32fast = "1"
 libc = "0.2"
 pg_spd_protocol = { path = "../protocol", default-features = false }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 futures-executor = "0.3"

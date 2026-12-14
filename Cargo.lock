@@ -1169,6 +1169,7 @@ dependencies = [
  "futures-executor",
  "libc",
  "pg_spd_protocol",
+ "serde",
  "tempfile",
 ]
 

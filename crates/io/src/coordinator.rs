@@ -263,7 +263,10 @@ impl Coordinator {
                                 && profile.started.load(Ordering::Relaxed)
                                 && let Some(trace) = &profile.read_trace
                             {
-                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), Instant::now())?;
+                                let end = Instant::now();
+                                let growth = self.store.as_mut().expect("restored store").take_growth_profile()
+                                    .filter(|_| response.header.status == Status::Ok);
+                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), end, growth)?;
                             }
                             self.respond(&lifecycle.request, &response);
                         }
@@ -432,6 +435,14 @@ impl Coordinator {
                     continue;
                 }
                 let mut store = self.store.take().expect("exclusive lifecycle store");
+                if trace_start.is_some()
+                    && self.profile.as_ref().is_some_and(|p| p.window_open())
+                    && matches!(header.operation, Operation::Extend | Operation::ZeroExtend)
+                {
+                    store.start_growth_profile(
+                        (header.operation == Operation::Extend).then_some(header.block),
+                    )?;
+                }
                 let runtime = tokio::runtime::Handle::current();
                 let (task, reads) = if parallel {
                     let (growth, reads) =

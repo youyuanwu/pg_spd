@@ -1,7 +1,10 @@
 //! A bounded view of other live forks while the authoritative file store grows one fork.
 
 use super::*;
-use crate::file::FileBackend;
+use crate::file::{
+    FileBackend,
+    growth_profile::{GrowthTimings, Probe},
+};
 use std::{fs::File, os::unix::fs::FileExt};
 
 struct Scope {
@@ -54,6 +57,24 @@ pub struct FinishedGrowth {
 }
 
 impl PageStore<FileBackend> {
+    /// Bracket one exclusively owned growth dispatch, including both durability barriers.
+    pub fn start_growth_profile(&mut self, payload_block: Option<u32>) -> io::Result<()> {
+        if self.backend.growth_probe.is_some() {
+            return Err(io::Error::other("a growth profile is already active"));
+        }
+        self.backend.growth_probe = Some(Box::new(Probe {
+            timings: GrowthTimings::default(),
+            target: None,
+            metadata: METADATA,
+            payload_offset: payload_block.map(|block| self.byte_offset(block)),
+        }));
+        Ok(())
+    }
+
+    pub fn take_growth_profile(&mut self) -> Option<GrowthTimings> {
+        self.backend.growth_probe.take().map(|p| p.timings)
+    }
+
     pub fn into_file_growth(self, relation: RelationId) -> io::Result<(FileGrowth, GrowthReads)> {
         self.require_idle()?;
         let (lock, physical_fence) = self.backend.growth_read_handles();

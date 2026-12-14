@@ -419,6 +419,14 @@ block numbers, not page contents. It retains at most 8,192 events in total;
 `omitted` counts overflow without failing storage requests. The trace is null
 unless explicitly requested. See the [foreground read breakdown](benchmark-infrastructure.md#why-foreground-reads-wait)
 for interval definitions and limits on attribution.
+Schema 8 adds `growth` to successful `Extend` and `ZeroExtend` lifecycle spans
+dispatched inside the trace window. It records allocation calls and bytes
+added, zero and supplied-page writes, the length-record write, and the two
+barriers. Each barrier includes nested `sync_all()` counts and times for the
+growing object, journal, other objects, and directory. These are elapsed
+times, not bytes flushed or device service times. A failed operation does not
+publish a successful growth breakdown; its lifecycle status remains visible.
+Ordinary runs do not allocate a growth probe or take these timestamps.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter

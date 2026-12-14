@@ -923,6 +923,51 @@ syncs, another read, or growth of their own fork. The option remains off by
 default. Before loosening ordering further, measure allocation/zero-fill,
 the data barrier and the journal barrier inside each growth operation.
 
+#### Where growth time goes
+
+Run `checkpoint_writes::updates::profile_read_path` with matching release
+binaries as above. It now writes `growth-cost.json` alongside `read-path.json`.
+This diagnostic uses buffered overwrites, the default exclusive growth
+scheduler, four pgbench clients, and the same fixed number of updates and
+checkpoints. Service schema 8 reports actual `posix_fallocate` work (a
+capacity hit does not count), positional writes, and both barriers. The
+summary checks that each successful grow synced its data object and wrote
+and synced one 128-byte length record. Disjoint stages must fit inside the
+worker interval; file/directory `sync_all` times must fit inside their
+respective barrier. **Do not add nested fsync times to barrier totals.**
+
+All three ext4 runs reconciled after restart (9,216 updates, nine checkpoints).
+Each had 48 single-page zero-extends: 384 KiB zeroed, 416 KiB physically
+reserved by 13 allocations, and 6 KiB of length records. The table gives the
+median of three per-run means over **all** growths, not just operations that
+needed another allocation.
+
+| Worker stage | ms/growth | Share of worker time |
+| --- | ---: | ---: |
+| Physical allocation | 0.015 | 0.10% |
+| Zero fill | 0.023 | 0.14% |
+| Data barrier, before writing the length record | 12.526 | 80.33% |
+| Writing the length record | 0.017 | 0.11% |
+| Journal barrier, before publishing EOF | 2.994 | 19.20% |
+| Whole growth worker | 15.594 | 100% |
+
+Across 144 grows, the data barrier synced the growing object 144 times and
+other dirty objects **106 times**. Exactly 72 grows synced at least one other
+object. Per growth, 6.56 ms was spent syncing the growing object and 5.97 ms
+syncing other objects (38% of worker time). The journal barrier synced only
+the metadata object, once per grow; neither barrier synced the directory in
+this workload. There were no supplied payload writes. Barrier time accounted
+for 99.3-99.6% of growth worker time across repetitions.
+
+This identifies a candidate, not a measured TPS gain. The next comparison
+should test growth-specific persistence of the data object followed by the
+journal. Narrowing only the first barrier would just let the second global
+barrier flush the same unrelated objects. A prototype must keep unrelated
+buffered writes marked dirty for the explicit store-wide `Sync`, preserve
+data-before-EOF and failure fencing, and pass crash/reopen tests before
+comparing transaction latency **including the final checkpoint**. No barrier
+was narrowed or removed in this measurement.
+
 ### Runner limits and outputs
 
 Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,

@@ -226,7 +226,7 @@ impl Profile {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(json!({
-            "schema_version": 7, "sample_every": self.every,
+            "schema_version": 8, "sample_every": self.every,
             "read_trace": self.read_trace.as_ref().map(trace::Recorder::report).transpose()?,
             "successful_write_jobs": stage_report(["write_all_at", "sync_all"], &writes),
             "successful_read_replies": {

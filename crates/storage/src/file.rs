@@ -11,12 +11,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pg_spd_protocol::profile::timed;
 
 use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
+pub mod growth_profile;
 
 const FORMAT: &[u8] = b"pg_spd file backend v1\n";
 const FORMAT_NAME: &str = "format";
@@ -45,6 +46,7 @@ pub struct FileBackend {
     allocated: u64,
     failed: Arc<AtomicBool>,
     namespace_dirty: bool,
+    pub(crate) growth_probe: Option<Box<growth_profile::Probe>>,
 }
 
 impl FileBackend {
@@ -188,6 +190,7 @@ impl FileBackend {
             allocated,
             failed: Arc::new(AtomicBool::new(false)),
             namespace_dirty: false,
+            growth_probe: None,
         })
     }
 
@@ -294,6 +297,9 @@ impl StorageBackendOps for FileBackend {
     }
 
     async fn ensure_capacity(&mut self, id: ObjectId, bytes: u64) -> io::Result<()> {
+        if let Some(p) = &mut self.growth_probe {
+            p.target = Some(id);
+        }
         let old_capacity = self.object(id)?.capacity;
         if bytes <= old_capacity {
             return Ok(());
@@ -310,8 +316,15 @@ impl StorageBackendOps for FileBackend {
             .ok_or_else(|| {
                 io::Error::new(ErrorKind::StorageFull, "file-store byte limit exceeded")
             })?;
-        let result = allocate(self.file(id)?, capacity);
+        let trace = self.growth_probe.is_some();
+        let file = self.file(id)?;
+        let start = trace.then(Instant::now);
+        let result = allocate(file, capacity);
         self.mutation_result(result)?;
+        if let Some((p, start)) = self.growth_probe.as_mut().zip(start) {
+            p.timings.allocate.record(start);
+            p.timings.allocated_bytes += capacity - old_capacity;
+        }
         self.object(id)?.capacity = capacity;
         self.object(id)?.dirty.store(true, Ordering::Release);
         self.allocated = allocated;
@@ -325,12 +338,20 @@ impl StorageBackendOps for FileBackend {
 
     async fn write_at(&mut self, id: ObjectId, offset: u64, buffer: &[u8]) -> io::Result<()> {
         self.check_range(id, offset, buffer.len())?;
-        let result = self.file(id)?.write_all_at(buffer, offset);
+        let trace = self.growth_probe.is_some();
+        let file = self.file(id)?;
+        let start = trace.then(Instant::now);
+        let result = file.write_all_at(buffer, offset);
         self.object(id)?.dirty.store(true, Ordering::Release);
-        self.mutation_result(result)
+        self.mutation_result(result)?;
+        if let Some((p, start)) = self.growth_probe.as_mut().zip(start) {
+            p.write(id, offset, buffer.len(), start);
+        }
+        Ok(())
     }
 
     async fn barrier(&mut self) -> io::Result<()> {
+        let start = self.growth_probe.as_ref().map(|_| Instant::now());
         self.check_healthy()?;
         if self
             .objects
@@ -348,13 +369,14 @@ impl StorageBackendOps for FileBackend {
                     continue;
                 }
                 if let Some(file) = &object.file {
-                    file.sync_all()?;
+                    growth_profile::sync(file, Some(*id), self.growth_probe.as_deref_mut())?;
                 } else {
-                    open_file(&self.root.join(object_name(*id)))?.sync_all()?;
+                    let file = open_file(&self.root.join(object_name(*id)))?;
+                    growth_profile::sync(&file, Some(*id), self.growth_probe.as_deref_mut())?;
                 }
             }
             if self.namespace_dirty {
-                self.directory.sync_all()?;
+                growth_profile::sync(&self.directory, None, self.growth_probe.as_deref_mut())?;
             }
             Ok(())
         })();
@@ -363,6 +385,9 @@ impl StorageBackendOps for FileBackend {
             object.dirty.store(false, Ordering::Release);
         }
         self.namespace_dirty = false;
+        if let Some((p, start)) = self.growth_probe.as_mut().zip(start) {
+            p.barrier().total.record(start);
+        }
         Ok(())
     }
 

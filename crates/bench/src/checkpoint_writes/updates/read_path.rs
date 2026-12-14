@@ -2,6 +2,8 @@ use super::*;
 use pg_spd_io::profile::trace::{LifecycleSpan, ReadTrace, TracedRead};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod growth_cost;
+
 const STAGES: [&str; 6] = [
     "queue",
     "prepare",
@@ -132,6 +134,10 @@ pub(super) fn summarize(
         operations[0] > 0 && operations[1] == CHECKPOINTS as u64,
         "did not capture growth and the three checkpointer syncs"
     );
+    write_json(
+        &out.join("growth-cost.json"),
+        &growth_cost::summarize(&trace.lifecycle, tx)?,
+    )?;
     let mut all = [0; 6];
     let mut foreground = [0; 6];
     let mut held = [0; 4];
@@ -247,6 +253,7 @@ fn queue_overlap_clips_each_exclusive_hold_to_admission_and_selection() {
         worker_started_ns: a,
         worker_finished_ns: b,
         released_ns: b,
+        growth: None,
     };
     let spans = [
         span("ZeroExtend", 11, 10, 20),

@@ -1,6 +1,7 @@
 use std::{io, sync::Mutex, time::Instant};
 
 use pg_spd_protocol::{Header, Status};
+pub use pg_spd_storage::file::growth_profile::{GrowthTimings, TimedCalls};
 use serde::{Deserialize, Serialize};
 
 const MAX_EVENTS: usize = 8192;
@@ -44,6 +45,8 @@ pub struct LifecycleSpan {
     pub worker_started_ns: u64,
     pub worker_finished_ns: u64,
     pub released_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub growth: Option<Box<GrowthTimings>>,
 }
 
 pub(crate) struct Recorder {
@@ -109,6 +112,7 @@ impl Recorder {
         start: Instant,
         worker: (Instant, Instant),
         end: Instant,
+        growth: Option<GrowthTimings>,
     ) -> io::Result<()> {
         self.record(|trace| {
             trace.lifecycle.push(LifecycleSpan {
@@ -121,6 +125,7 @@ impl Recorder {
                 worker_started_ns: self.ns(worker.0),
                 worker_finished_ns: self.ns(worker.1),
                 released_ns: self.ns(end),
+                growth: growth.map(Box::new),
             })
         })
     }
@@ -153,7 +158,7 @@ mod tests {
         );
         for id in 1..=MAX_EVENTS + 2 {
             h.client_id = id as u64;
-            recorder.lifecycle(h.response(Status::Ok, 0, 0), now, (now, now), now)?;
+            recorder.lifecycle(h.response(Status::Ok, 0, 0), now, (now, now), now, None)?;
         }
         let trace = recorder.trace.lock().unwrap();
         assert_eq!(trace.omitted, 2);
