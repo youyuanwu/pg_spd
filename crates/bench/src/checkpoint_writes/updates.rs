@@ -455,7 +455,61 @@ fn scoped_growth_comparison() -> Result<()> {
 }
 
 fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) -> Result<()> {
+    run_updates_with_baseline(groups, instrumentation, None)
+}
+
+#[test]
+#[ignore = "requires upstream PG19 and a separate matching checkpoint-hook PostgreSQL install"]
+fn compare_upstream_updates() -> Result<()> {
+    let upstream = PathBuf::from(
+        env::var_os("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")
+            .context("select the unmodified upstream PostgreSQL pg_config")?,
+    );
+    run_updates_with_baseline(
+        &[(
+            4,
+            &[
+                Policy::Native,
+                Policy::Durable,
+                Policy::Buffered,
+                Policy::BufferedScopedGrowth,
+            ],
+        )],
+        Instrumentation::Off,
+        Some(&upstream),
+    )
+}
+
+fn run_updates_with_baseline(
+    groups: &[(u32, &[Policy])],
+    instrumentation: Instrumentation,
+    upstream: Option<&Path>,
+) -> Result<()> {
     let (mut options, bin) = probe_options()?;
+    let native_bin = if let Some(pg_config) = upstream {
+        let native_bin = PathBuf::from(process::text(Command::new(pg_config).arg("--bindir"))?);
+        ensure!(
+            native_bin.canonicalize()? != bin.canonicalize()?,
+            "upstream baseline needs a separate install"
+        );
+        let build_flags = ["--version", "--cc", "--cflags"];
+        let build = process::text(Command::new(pg_config).args(build_flags))?;
+        ensure!(
+            build == process::text(Command::new(&options.pg_config).args(build_flags))?,
+            "upstream and routed builds must match version, compiler and CFLAGS"
+        );
+        write_json(
+            &options.output.join("upstream-build.json"),
+            &json!({
+                "version_compiler_cflags": build,
+                "configure": process::text(Command::new(pg_config).arg("--configure"))?,
+                "binary_sha256": process::text(Command::new("sha256sum").arg(native_bin.join("postgres")).arg(native_bin.join("pgbench")))?,
+            }),
+        )?;
+        native_bin
+    } else {
+        bin.clone()
+    };
     options.profile_io_every = u32::from(matches!(
         instrumentation,
         Instrumentation::ReadPath | Instrumentation::Capture
@@ -499,7 +553,13 @@ fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) ->
                     .output
                     .join(format!("{}-{clients}-{rep}", policy.name()));
                 fs::create_dir(&out)?;
-                let digest = measure_updates(&options, &bin, &out, policy, &stop, instrumentation)?;
+                let case_bin = if policy == Policy::Native {
+                    &native_bin
+                } else {
+                    &bin
+                };
+                let digest =
+                    measure_updates(&options, case_bin, &out, policy, &stop, instrumentation)?;
                 ensure!(
                     expected.get_or_insert(digest.clone()) == &digest,
                     "seeded update outcomes differ between policies or repetitions"

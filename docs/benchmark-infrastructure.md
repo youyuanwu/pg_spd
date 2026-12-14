@@ -1008,6 +1008,49 @@ fail scoped growth, but must fail the next store-wide barrier. This is
 evidence for avoiding redundant file syncs, not an estimate of IPC cost
 or a power-loss qualification. The flag remains off by default.
 
+#### Four-client updates against unmodified PostgreSQL
+
+The earlier `md` cases used native storage with the extension unloaded **in
+the patched server**. To measure a separate unmodified upstream install, use
+the same release probe with one additional path:
+
+```sh
+PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG=/path/to/upstream/bin/pg_config \
+PG_SPD_BENCH_TEST_PG_CONFIG=/path/to/patched/bin/pg_config \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_io" \
+    cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+    checkpoint_writes::updates::compare_upstream_updates -- --exact --ignored --nocapture
+```
+
+Only the `md` arm uses upstream binaries, with no extension or file service.
+Each arm uses its own install's `postgres`, `initdb` and `pgbench`. The probe
+checks the version, compiler and CFLAGS and records both installs' configure
+arguments and binary hashes. It rotates the four arms over three repetitions,
+with profiling off, the same 3,072 seeded updates, four clients, and three
+explicit checkpoints per case. The final checkpoint is timed separately.
+
+On local ext4, upstream was built from unmodified `REL_19_STABLE` commit
+`5fb0166`, the fork point. The routed server was `4542357` with the release
+extension and file service at `3a2980c`. Both PG19 builds used the same GCC
+flags (`-O2`, assertions enabled) and configure options apart from install
+prefix. All 12 cases completed with no failed transactions, the same balance
+digest, 4 MiB shared buffers and synchronous I/O.
+
+| Median of three runs | TPS | % of vanilla TPS | p50 / p95 / p99, ms | Elapsed incl. final checkpoint, s |
+| --- | ---: | ---: | ---: | ---: |
+| Unmodified PostgreSQL | 1,227 | 100.0% | 2.47 / 4.37 / 22.67 | 2.718 |
+| Service, durable per write (default) | 343 | 27.9% | 8.75 / 28.41 / 40.97 | 9.836 |
+| Service, buffered | 988 | 80.5% | 2.55 / 8.21 / 43.43 | 3.314 |
+| Service, buffered + scoped growth sync | 1,030 | 83.9% | 2.50 / 7.10 / 36.04 | 3.197 |
+
+The fastest service configuration took 17.6% longer end to end. Its TPS
+range (1,028-1,075) did not overlap vanilla's (1,222-1,228). Median
+transaction latency was nearly identical, but overall p99 was 1.59x vanilla.
+The gap also exists between checkpoints: 1,160 vs 1,481 TPS and 26.50 vs
+7.92 ms p99. The final checkpoint itself was not slower (176 vs 192 ms).
+These are fixed-work, four-client `pgbench -N` results, not estimates of
+production throughput, scan performance, or pure IPC overhead.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded
