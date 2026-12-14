@@ -7,7 +7,7 @@ use super::*;
 use crate::{file_options, file_runtime, store_config};
 
 #[path = "../../../protocol/tests/support/mod.rs"]
-mod support;
+pub(super) mod support;
 
 const PAGE: usize = 8192;
 const MAIN: RelationId = RelationId {

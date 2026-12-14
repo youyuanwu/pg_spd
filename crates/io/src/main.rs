@@ -29,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--profile-every N --profile-output NEW_FILE [--trace-reads]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -49,6 +49,7 @@ async fn run() -> io::Result<()> {
     let mut seen_max = false;
     let mut seen_profile = false;
     let mut trace_reads = false;
+    let mut capture_output = None;
     let mut growth_reads = false;
     let mut store_mib = None;
     while let Some(flag) = args.next() {
@@ -81,13 +82,16 @@ async fn run() -> io::Result<()> {
                 profile_output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
             }
             Some("--trace-reads") if !trace_reads => trace_reads = true,
+            Some("--capture-requests") if capture_output.is_none() => {
+                capture_output = Some(PathBuf::from(args.next().ok_or_else(usage)?))
+            }
             Some("--growth-reads") if !growth_reads => growth_reads = true,
             _ => return Err(usage()),
         }
     }
     if (command != "init" && command != "serve")
         || (profile_every != 0) != profile_output.is_some()
-        || (trace_reads && profile_every == 0)
+        || ((trace_reads || capture_output.is_some()) && profile_every == 0)
     {
         return Err(usage());
     }
@@ -106,7 +110,20 @@ async fn run() -> io::Result<()> {
             signal_hook::flag::register(SIGTERM, stop.clone())?;
             let profiling = profile_output
                 .map(|path| -> io::Result<_> {
-                    let profile = Profile::new(profile_every)?;
+                    let mut profile = Profile::new(profile_every)?;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let capture_file = capture_output
+                        .map(|path| {
+                            File::options()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(path)
+                        })
+                        .transpose()?;
+                    if capture_file.is_some() {
+                        profile.capture = Some(Default::default());
+                    }
                     Ok((
                         Arc::new(if trace_reads {
                             profile.with_read_trace()
@@ -114,6 +131,7 @@ async fn run() -> io::Result<()> {
                             profile
                         }),
                         File::create_new(path)?,
+                        capture_file,
                     ))
                 })
                 .transpose()?;
@@ -121,7 +139,7 @@ async fn run() -> io::Result<()> {
             if growth_reads {
                 server = server.with_growth_reads();
             }
-            if let Some((profile, _)) = &profiling {
+            if let Some((profile, _, _)) = &profiling {
                 signal_hook::flag::register(SIGUSR1, profile.started.clone())?;
                 signal_hook::flag::register(SIGUSR2, profile.stopped.clone())?;
                 server = server.with_profile(profile.clone());
@@ -132,7 +150,19 @@ async fn run() -> io::Result<()> {
                 options.max_clients,
             );
             let outcome = server.run_async(stop).await;
-            if let Some((profile, mut output)) = profiling {
+            if let Some((profile, mut output, capture_file)) = profiling {
+                if outcome.is_ok()
+                    && let Some(file) = capture_file
+                {
+                    if !profile.stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(io::Error::other("request capture window was not closed"));
+                    }
+                    profile
+                        .capture
+                        .as_ref()
+                        .expect("capture enabled")
+                        .write(file)?;
+                }
                 let mut report = profile.report()?;
                 report["status"] = serde_json::json!(if outcome.is_ok() { "ok" } else { "failed" });
                 if let Err(error) = serde_json::to_writer_pretty(&mut output, &report) {

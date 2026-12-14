@@ -36,6 +36,7 @@ pub struct Fixture {
     profile_io_every: u32,
     pub trace_reads: bool,
     pub growth_reads: bool,
+    pub capture_requests: bool,
 }
 
 impl Fixture {
@@ -68,6 +69,7 @@ impl Fixture {
             profile_io_every: options.profile_io_every,
             trace_reads: false,
             growth_reads: false,
+            capture_requests: false,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -422,6 +424,11 @@ impl Fixture {
                 .arg(self.output.join("service-profile.json"));
             if self.trace_reads {
                 command.arg("--trace-reads");
+            }
+            if self.capture_requests {
+                command
+                    .arg("--capture-requests")
+                    .arg(self.output.join("replay-input.json"));
             }
         }
         self.service = Some(command.spawn()?);

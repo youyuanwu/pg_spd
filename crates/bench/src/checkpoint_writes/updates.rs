@@ -12,6 +12,7 @@ enum Instrumentation {
     Off,
     Waits,
     ReadPath,
+    Capture,
 }
 
 const TRANSACTIONS: usize = 3072;
@@ -168,6 +169,7 @@ fn measure_updates(
     let trace_reads = instrumentation == Instrumentation::ReadPath;
     let profile_foreground = instrumentation != Instrumentation::Off;
     fixture.trace_reads = trace_reads;
+    fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
     eprintln!("Update fixture: {}", fixture.path().display());
     fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
@@ -225,7 +227,7 @@ fn measure_updates(
     }
     write_json(&out.join("stats-before.json"), &snapshot)?;
     let observer = profile_foreground.then(|| fixture.connect()).transpose()?;
-    if trace_reads {
+    if trace_reads || fixture.capture_requests {
         fixture.signal_profile(true)?;
     }
     let mut run = || {
@@ -293,7 +295,7 @@ fn measure_updates(
     } else {
         (run()?, None)
     };
-    if trace_reads {
+    if trace_reads || fixture.capture_requests {
         fixture.signal_profile(false)?;
     }
     ensure!(
@@ -329,7 +331,7 @@ fn measure_updates(
         write_json(&out.join("wait-samples.json"), &polls)?;
         let waits = foreground::wait_phases(&polls, &windows, &span, options.clients, policy)?;
         let io = foreground::io_deltas(&snapshot, &after_snapshot, tx.successful)?;
-        if trace_reads {
+        if trace_reads || fixture.capture_requests {
             pgbench_pids = Some(foreground::measured_pids(&polls, &span, options.clients)?);
         }
         write_json(
@@ -357,6 +359,37 @@ fn measure_updates(
     let digest: String = row.try_get(3)?;
     drop(client);
     fixture.finish(false)?;
+    if fixture.capture_requests {
+        let captured: pg_spd_io::profile::capture::Stream = serde_json::from_reader(
+            std::io::BufReader::new(File::open(out.join("replay-input.json"))?),
+        )?;
+        let headers = captured
+            .requests
+            .iter()
+            .map(|r| pg_spd_protocol::Header::decode(&r.header))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let count = |op| headers.iter().filter(|h| h.operation == op).count() as u64;
+        // PG statistics snapshots also include background writes outside the signal window.
+        let service: Value = serde_json::from_slice(&fs::read(out.join("service-profile.json"))?)?;
+        for (name, op) in [
+            ("reads", pg_spd_protocol::Operation::Read),
+            ("writes", pg_spd_protocol::Operation::BufferedWrite),
+        ] {
+            ensure!(
+                count(op) > 0 && service[name]["requests"] == count(op),
+                "capture disagrees with service {name} admissions"
+            );
+        }
+        ensure!(
+            count(pg_spd_protocol::Operation::Sync) == CHECKPOINTS as u64
+                && pgbench_pids
+                    .as_ref()
+                    .expect("tagged clients")
+                    .iter()
+                    .all(|pid| headers.iter().any(|h| h.client_id == *pid)),
+            "capture missed a checkpoint or a pgbench client"
+        );
+    }
     if let Some((pids, checkpointer)) = pgbench_pids.zip(checkpointer) {
         read_path::summarize(
             out,
@@ -403,6 +436,12 @@ fn profile_read_path() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and capturing file service"]
+fn capture_replay_input() -> Result<()> {
+    run_updates(&[(4, &[Policy::Buffered])], Instrumentation::Capture)
+}
+
+#[test]
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
 fn growth_read_comparison() -> Result<()> {
     let arms: &[(u32, &[Policy])] = &[(4, &[Policy::Buffered, Policy::BufferedGrowthReads])];
@@ -412,10 +451,18 @@ fn growth_read_comparison() -> Result<()> {
 
 fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) -> Result<()> {
     let (mut options, bin) = probe_options()?;
-    options.profile_io_every = u32::from(instrumentation == Instrumentation::ReadPath);
+    options.profile_io_every = u32::from(matches!(
+        instrumentation,
+        Instrumentation::ReadPath | Instrumentation::Capture
+    ));
+    let repetitions = if instrumentation == Instrumentation::Capture {
+        1
+    } else {
+        REPETITIONS
+    };
     let cases: usize = groups
         .iter()
-        .map(|(_, policies)| policies.len() * REPETITIONS)
+        .map(|(_, policies)| policies.len() * repetitions)
         .sum();
     let reserve = ((512 + u64::from(STORE_MIB)) << 20) + cases as u64 * process::LOG_LIMIT;
     preflight(&options.work_root, reserve)?;
@@ -440,7 +487,7 @@ fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) ->
     for &(clients, policies) in groups {
         options.clients = clients;
         let mut expected = None;
-        for rep in 1..=REPETITIONS {
+        for rep in 1..=repetitions {
             for i in 0..policies.len() {
                 let policy = policies[(i + rep - 1) % policies.len()];
                 let out = options

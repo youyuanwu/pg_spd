@@ -35,6 +35,9 @@ read batch sizes, and service concurrency](docs/benchmark-infrastructure.md#sequ
 The [fixed-work update comparison](docs/benchmark-infrastructure.md#transaction-updates-across-checkpoints)
 measures native, durable-service and buffered-service TPS and tail latency
 during and between checkpoints.
+The [matched transport replay](docs/benchmark-infrastructure.md#isolating-transport-with-a-matched-request-replay)
+compares iceoryx2 with an in-process test queue using the same captured
+storage requests, coordinator and durability policy.
 
 ## Setup
 

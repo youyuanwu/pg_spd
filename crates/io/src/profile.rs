@@ -15,6 +15,7 @@ use pg_spd_protocol::{
 use pg_spd_storage::file::WriteTimings;
 use serde_json::{Value, json};
 
+pub mod capture;
 pub mod trace;
 
 pub struct Profile {
@@ -26,6 +27,7 @@ pub struct Profile {
     read_timings: Mutex<ReadTimings>,
     writes: Mutex<[Histogram; 2]>,
     pub(crate) read_trace: Option<trace::Recorder>,
+    pub capture: Option<capture::Capture>,
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ impl Profile {
             read_timings: Mutex::default(),
             writes: Mutex::default(),
             read_trace: None,
+            capture: None,
         })
     }
 

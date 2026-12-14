@@ -427,6 +427,17 @@ growing object, journal, other objects, and directory. These are elapsed
 times, not bytes flushed or device service times. A failed operation does not
 publish a successful growth breakdown; its lifecycle status remains visible.
 Ordinary runs do not allocate a growth probe or take these timestamps.
+For a disposable store served from initialization, `--capture-requests NEW_FILE`
+alongside the profiling flags records pre-window geometry changes and every
+validated request admitted between SIGUSR1 and SIGUSR2. It records encoded
+**headers only**, the outstanding request ordinals and successful reply
+counts, never page bytes. The capture still identifies the cluster, requester
+PIDs, relation forks and accessed blocks; treat it as operator diagnostics.
+It is a new private file, not a backup. An incomplete/overflowed capture
+(32,768 setup and measured headers combined) is rejected on shutdown.
+The [Linux replay control](benchmark-infrastructure.md#isolating-transport-with-a-matched-request-replay)
+is compiled only into the library test binary. It cannot be selected by the
+service and is not an IPC fallback.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter

@@ -24,11 +24,17 @@ use tokio::{
 
 use crate::{FILE_WORKERS, dispatch, dispatch_control, failure, profile::Profile};
 
+#[cfg(all(test, target_os = "linux"))]
+mod replay;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+use replay::transport::{Request, Transport};
+#[cfg(not(all(test, target_os = "linux")))]
+use shm::{Request, Server as Transport};
 
 struct Queued {
-    request: shm::Request,
+    request: Request,
     frame: Frame,
     admitted: Option<Instant>,
 }
@@ -47,7 +53,7 @@ struct JobTiming {
 }
 
 struct Active {
-    request: shm::Request,
+    request: Request,
     header: Header,
     ticket: Option<IoTicket>,
     timing: Option<JobTiming>,
@@ -76,7 +82,7 @@ impl Returned {
 type LifecycleResult = (Returned, Frame, Option<(Instant, Instant)>);
 
 struct Lifecycle {
-    request: shm::Request,
+    request: Request,
     header: Header,
     trace_start: Option<Instant>,
     reads: Option<GrowthReads>,
@@ -85,7 +91,7 @@ struct Lifecycle {
 
 pub(super) struct Coordinator {
     store: Option<PageStore<FileBackend>>,
-    transport: shm::Server,
+    transport: Transport,
     queue: VecDeque<Queued>,
     active: HashMap<Id, Active>,
     jobs: JoinSet<JobResult>,
@@ -102,6 +108,8 @@ pub(super) struct Coordinator {
 
 impl Coordinator {
     pub fn new(store: PageStore<FileBackend>, transport: shm::Server, limit: usize) -> Self {
+        #[cfg(all(test, target_os = "linux"))]
+        let transport = Transport::new(transport);
         Self {
             store: Some(store),
             transport,
@@ -129,6 +137,8 @@ impl Coordinator {
             )
         }?;
         let outcome = self.drive(&events, &stop).await;
+        #[cfg(all(test, target_os = "linux"))]
+        let outcome = outcome.and_then(|()| self.transport.verify_end());
         if outcome.is_err() {
             if let Some(store) = &mut self.store {
                 store.fence();
@@ -329,11 +339,17 @@ impl Coordinator {
             .count()
     }
 
-    fn enqueue_validated(&mut self, request: shm::Request, frame: Frame) -> io::Result<()> {
-        let profile = self
-            .profile
-            .as_ref()
-            .filter(|profile| profile.window_open());
+    fn enqueue_validated(&mut self, request: Request, frame: Frame) -> io::Result<()> {
+        let profile = if let Some(profile) = &self.profile {
+            let started = profile.started.load(Ordering::Relaxed);
+            let stopped = profile.stopped.load(Ordering::Relaxed);
+            if !stopped && let Some(capture) = &profile.capture {
+                capture.admit(frame.header, started, self.accepted())?;
+            }
+            (started && !stopped).then_some(profile)
+        } else {
+            None
+        };
         if let Some(operation) = frame.header.operation.page_operation()
             && let Some(profile) = profile
         {
@@ -589,7 +605,7 @@ impl Coordinator {
 
     fn submit_page(
         &mut self,
-        request: shm::Request,
+        request: Request,
         header: Header,
         admitted: Option<Instant>,
         selected: Option<Instant>,
@@ -754,20 +770,23 @@ impl Coordinator {
         Ok(())
     }
 
-    fn respond(&self, request: &shm::Request, response: &Frame) {
+    fn respond(&self, request: &Request, response: &Frame) {
         self.send_reply(request, response, None);
     }
 
     fn send_reply(
         &self,
-        request: &shm::Request,
+        request: &Request,
         response: &Frame,
         timings: Option<&mut shm::ReplyTimings>,
     ) -> bool {
-        if let Err(error) = self
+        let result = self
             .transport
-            .respond_with_timings(request, response, timings)
-        {
+            .respond_with_timings(request, response, timings);
+        if let Some(capture) = self.profile.as_ref().and_then(|p| p.capture.as_ref()) {
+            capture.reply(response.header, result.is_ok());
+        }
+        if let Err(error) = result {
             eprintln!("pg_spd_io: completion not delivered: {error}");
             return false;
         }
