@@ -99,6 +99,14 @@ pub struct ExchangeTimings {
     pub response_wait: Duration,
 }
 
+#[derive(Default)]
+pub struct ReplyTimings {
+    pub loan: Duration,
+    pub payload_copy: Duration,
+    pub send: Duration,
+    pub notification: Duration,
+}
+
 impl ExchangeTimings {
     pub fn owner_check_time(&self) -> Duration {
         self.pre_send.token.elapsed
@@ -454,6 +462,15 @@ impl Server {
     }
 
     pub fn respond(&self, request: &Request, frame: &Frame) -> io::Result<()> {
+        self.respond_with_timings(request, frame, None)
+    }
+
+    pub fn respond_with_timings(
+        &self,
+        request: &Request,
+        frame: &Frame,
+        mut timings: Option<&mut ReplyTimings>,
+    ) -> io::Result<()> {
         if !request.is_connected() {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
@@ -462,15 +479,28 @@ impl Server {
         }
         let mut header = [0; MAX_HEADER_BYTES];
         let length = frame.header.encode(&mut header)?.len() + frame.payload.len();
-        let mut response = request
-            .loan_slice(length)
-            .map_err(|error| ipc_error("loan IPC response", error))?;
-        encode_message(frame.header, &frame.payload, response.payload_mut())?;
-        response
-            .send()
-            .map_err(|error| ipc_error("send IPC response", error))?;
-        self.wake
-            .notify(&format!("client-{:032x}", request.origin().value()))
+        let mut response = timed(timings.as_deref_mut().map(|t| &mut t.loan), || {
+            request.loan_slice(length)
+        })
+        .map_err(|error| ipc_error("loan IPC response", error))?;
+        crate::encode_message_with_copy(
+            frame.header,
+            &frame.payload,
+            response.payload_mut(),
+            |dst, src| {
+                timed(timings.as_deref_mut().map(|t| &mut t.payload_copy), || {
+                    dst.copy_from_slice(src)
+                });
+            },
+        )?;
+        timed(timings.as_deref_mut().map(|t| &mut t.send), || {
+            response.send()
+        })
+        .map_err(|error| ipc_error("send IPC response", error))?;
+        timed(timings.map(|t| &mut t.notification), || {
+            self.wake
+                .notify(&format!("client-{:032x}", request.origin().value()))
+        })
     }
 
     pub fn wait(&self) -> io::Result<()> {

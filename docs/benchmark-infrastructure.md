@@ -212,6 +212,27 @@ The runner records:
   transport backlog, counts control operations, or measures device queue depth.
   Attempted/failed/unfinished counts and per-stage sample counts expose partial
   completions. The JSON is written only after quiescent service shutdown.
+  Service schema 3 adds `successful_read_replies.all` and `.exact_128k`.
+  The first includes all sampled reads that returned OK and for which both
+  sending and notifying succeeded; the second contains only replies with
+  exactly 131,072 payload bytes from that same set. A disconnected requester,
+  failed read, write, or smaller reply never contributes a zero-duration
+  observation to the exact-size histograms. `operations.read.stages` still
+  describes completion **attempts**, not confirmed deliveries.
+
+  | Successful read reply stage | Measured wall time |
+  | --- | --- |
+  | `worker_to_coordinator` | Worker finish timestamp to coordinator lookup of the completed job (includes scheduling and reaping). |
+  | `loan` | Acquire an initialized iceoryx2 response slice; the pinned `loan_slice` also initializes the bytes. |
+  | `payload_copy` | Copy just the owned file-job payload into the response slice, excluding header encoding. |
+  | `send` | Submit the filled response through iceoryx2. |
+  | `notification` | Address and notify the client's listener; does **not** time when PostgreSQL runs again. |
+  | `completion_and_reply` | Enclosing interval for this same set of successful replies. |
+
+  The first five stages are disjoint. Subtract their **totals** from the
+  enclosing total to get the uninstrumented remainder (ticket completion,
+  frame/header handling and other coordinator work). Do not add the enclosing
+  stage to its parts or add service time to PostgreSQL host wait: they overlap.
 - `resources.json`: 250 ms `/proc` samples of only the owned PostgreSQL process
   tree, service process (including its threads), pgbench, and runner. CPU is
   sampled user+system time; 100% means one core. Short-lived processes and CPU
@@ -464,6 +485,45 @@ samples). The staged reply-to-owned step alone took 51.57 us; the direct
 loan-to-destination scatter took 5.25 us. PostgreSQL CPU fell from 0.750
 to 0.543 ms per logical MiB. These are elapsed timings and sampled CPU on a
 warm file service, not device bandwidth, async I/O, or a zero-copy claim.
+
+#### Where the file service spends reply time
+
+With the direct-scatter extension held fixed, run three scan triplets on the
+same scale-2 fixture: previous service (profiling off), instrumented service
+(off), and instrumented service (sample every 64). Rotate which arm goes first.
+All nine runs used the same PostgreSQL, runner and release extension; only the
+service binary (`4084d8f971` vs `bfcede8074`) and sampling setting varied.
+All read 9.876-9.877 MiB/scan and averaged 14.55-14.60 pages per adapter call.
+In each profiled run the service wire counts matched the adapter counts and
+peak outstanding depth was one.
+
+Pooled mean wall times, in microseconds per **successful read reply**:
+
+| Service stage | All sizes (2,014) | Exactly 128 KiB (1,779) |
+| --- | ---: | ---: |
+| Worker finish to coordinator | 11.57 | 11.25 |
+| Acquire and initialize response loan | 3.79 | 4.00 |
+| Copy payload into loan | 3.57 | 3.94 |
+| Send response | 0.37 | 0.35 |
+| Notify client | 5.69 | 5.77 |
+| Other completion work (remainder) | 1.38 | 1.40 |
+| **Enclosing completion and reply** | **26.37** | **26.70** |
+
+Worker handoff was the largest single reply stage. Even removing the whole
+128 KiB payload copy would target only 3.94 us of a 113.71 us adapter chunk
+on this fixture; the 5.77 us notification measures the sender, not how long
+PostgreSQL took to resume. Across all sampled reads, submission to worker
+start took another 10.86 us, versus 16.96 us executing the file job.
+Test the cost of the two worker handoffs before changing buffer ownership.
+These are warm-file measurements, not an argument for running blocking file
+I/O on the coordinator.
+
+Median scan throughput (previous off / instrumented off / instrumented on)
+was 1,263 / 1,287 / 1,251 logical MiB/s. Paired off-vs-previous changes ranged
+from -2.7% to +3.7%; on-vs-off changes ranged from -2.8% to +2.6%. Three
+alternating point-read pairs with profiling off gave 7,633 vs 7,557 reads/s
+and the same median p95 (201 us). The runs do not establish a speedup or a
+consistent profiling penalty.
 
 ### Runner limits and outputs
 

@@ -318,6 +318,15 @@ pub fn encode_message<'a>(
     payload: &[u8],
     buffer: &'a mut [u8],
 ) -> io::Result<&'a [u8]> {
+    encode_message_with_copy(header, payload, buffer, <[u8]>::copy_from_slice)
+}
+
+fn encode_message_with_copy<'a>(
+    header: Header,
+    payload: &[u8],
+    buffer: &'a mut [u8],
+    copy_payload: impl FnOnce(&mut [u8], &[u8]),
+) -> io::Result<&'a [u8]> {
     if payload.len() > MAX_PAYLOAD_BYTES || payload.len() != header.payload_len as usize {
         return Err(invalid("invalid outgoing payload length"));
     }
@@ -328,7 +337,7 @@ pub fn encode_message<'a>(
         .get_mut(..length)
         .ok_or_else(|| invalid("message buffer is too small"))?;
     output[..encoded.len()].copy_from_slice(encoded);
-    output[encoded.len()..].copy_from_slice(payload);
+    copy_payload(&mut output[encoded.len()..], payload);
     Ok(output)
 }
 

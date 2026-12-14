@@ -245,6 +245,73 @@ fn disjoint_same_fork_reads_queue_but_only_one_is_submitted() -> io::Result<()> 
 }
 
 #[test]
+fn read_reply_timings_select_successful_deliveries_by_payload_size() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        owner
+            .store
+            .as_mut()
+            .expect("store")
+            .zero_extend(MAIN, 1, 15)
+            .await?;
+        let profile = Arc::new(Profile::new(1)?);
+        profile.started.store(true, Ordering::Relaxed);
+        owner.profile = Some(profile.clone());
+        let client = shm::Client::open(directory.ipc())?;
+        for (block, count, expected) in [
+            (0, 1, Status::Ok),
+            (0, 16, Status::Ok),
+            (16, 16, Status::InvalidInput),
+        ] {
+            let mut header = Header::request(Operation::Read, IDENTITY, 1);
+            header.request_id = 1;
+            header.relation = Some(MAIN);
+            header.block = block;
+            header.count = count;
+            let pending = enqueue_header(&mut owner, &client, header, &[])?;
+            owner.schedule()?;
+            if !owner.jobs.is_empty() {
+                finish_one(&mut owner).await?;
+            }
+            assert_eq!(status(&pending)?, expected);
+        }
+        let abandoned = enqueue(&mut owner, &client, 1, Operation::Read, MAIN, &[])?;
+        drop(abandoned);
+        drop(client);
+        owner.schedule()?;
+        finish_one(&mut owner).await?;
+        let report = profile.report()?;
+        assert_eq!(report["operations"]["read"]["attempted"], 4);
+        let replies = &report["successful_read_replies"];
+        for (group, samples) in [("all", 2), ("exact_128k", 1)] {
+            let stages = &replies[group];
+            let mut parts = 0;
+            for name in [
+                "worker_to_coordinator",
+                "loan",
+                "payload_copy",
+                "send",
+                "notification",
+            ] {
+                assert_eq!(stages[name]["samples"], samples);
+                let ns = stages[name]["total_ns"].as_u64().expect("stage time");
+                assert!(ns > 0);
+                parts += ns;
+            }
+            assert_eq!(stages["completion_and_reply"]["samples"], samples);
+            assert!(
+                parts
+                    <= stages["completion_and_reply"]["total_ns"]
+                        .as_u64()
+                        .expect("enclosing time")
+            );
+        }
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
 fn inline_controls_complete_without_workers_and_preserve_errors_and_fencing() -> io::Result<()> {
     file_runtime()?.block_on(async {
         let directory = support::TestDirectory::new()?;

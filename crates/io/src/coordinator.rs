@@ -469,6 +469,10 @@ impl Coordinator {
             .active
             .remove(&id)
             .ok_or_else(|| io::Error::other("untracked file completion"))?;
+        let handoff = job
+            .finished
+            .filter(|_| active.header.operation == Operation::Read)
+            .map(|finished| finished.elapsed());
         let store = self.store.as_mut().expect("I/O store");
         let result = store.complete_io(active.ticket, job.result);
         let response = match result {
@@ -485,10 +489,20 @@ impl Coordinator {
             }
             Err(error) => failure(active.header, &error, store.is_fenced()),
         };
-        self.respond(&active.request, &response);
+        let mut reply = handoff
+            .filter(|_| response.header.status == Status::Ok)
+            .map(|_| shm::ReplyTimings::default());
+        let delivered = self.send_reply(&active.request, &response, reply.as_mut());
         if let Some(timing) = active.timing {
             let end = Instant::now();
-            self.profile.as_ref().expect("enabled profile").finish(
+            let profile = self.profile.as_ref().expect("enabled profile");
+            let completion = job.finished.map(|finished| end - finished);
+            if delivered
+                && let Some(((reply, handoff), completion)) = reply.zip(handoff).zip(completion)
+            {
+                profile.read_reply(response.payload.len(), handoff, reply, completion)?;
+            }
+            profile.finish(
                 active.header,
                 [
                     Some(timing.selected - timing.admitted),
@@ -497,7 +511,7 @@ impl Coordinator {
                     job.started
                         .zip(job.finished)
                         .map(|(started, finished)| finished - started),
-                    job.finished.map(|finished| end - finished),
+                    completion,
                     Some(end - timing.admitted),
                 ],
                 response.header.status != Status::Ok,
@@ -507,8 +521,22 @@ impl Coordinator {
     }
 
     fn respond(&self, request: &shm::Request, response: &Frame) {
-        if let Err(error) = self.transport.respond(request, response) {
+        self.send_reply(request, response, None);
+    }
+
+    fn send_reply(
+        &self,
+        request: &shm::Request,
+        response: &Frame,
+        timings: Option<&mut shm::ReplyTimings>,
+    ) -> bool {
+        if let Err(error) = self
+            .transport
+            .respond_with_timings(request, response, timings)
+        {
             eprintln!("pg_spd_io: completion not delivered: {error}");
+            return false;
         }
+        true
     }
 }

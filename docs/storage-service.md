@@ -366,6 +366,11 @@ IDs divisible by N (1-1,000,000). SIGUSR1 starts and SIGUSR2 stops one admission
 window; selected jobs still finish and contribute after the stop signal.
 The same window counts read admissions by page count and records peak
 outstanding and submitted read requests independently of timing sampling.
+For sampled, successful read replies, service schema 3 times worker completion
+to coordinator handoff, response loan acquisition/initialization, payload copy,
+send, and targeted notification. It reports both all sizes and exactly 128 KiB.
+These timers do not measure client scheduling latency. File workers still own
+their buffers; no response loan leaves the coordinator.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter

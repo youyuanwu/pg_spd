@@ -10,7 +10,7 @@ use std::{
 
 use pg_spd_protocol::{
     Header, Operation,
-    profile::{ProfileData, SERVER_STAGES},
+    profile::{Histogram, ProfileData, READ_COPY_BYTES, SERVER_STAGES},
 };
 use serde_json::{Value, json};
 
@@ -27,6 +27,30 @@ struct ReadShape {
     by_page_count: BTreeMap<u32, u64>,
     peak_outstanding: usize,
     peak_submitted: usize,
+    replies: [Histogram; REPLY_STAGES.len()],
+    replies_128k: [Histogram; REPLY_STAGES.len()],
+}
+
+const REPLY_STAGES: [&str; 6] = [
+    "worker_to_coordinator",
+    "loan",
+    "payload_copy",
+    "send",
+    "notification",
+    "completion_and_reply",
+];
+
+fn stage_report<const N: usize>(names: [&str; N], histograms: &[Histogram; N]) -> Value {
+    Value::Object(names.into_iter().zip(histograms).map(|(name, h)| {
+        (name.to_owned(), json!({
+            "samples": h.samples, "total_ns": h.total_ns,
+            "mean_us": (h.samples > 0).then(|| h.total_ns as f64 / h.samples as f64 / 1000.0),
+            "p50_upper_us": h.percentile_upper_us(50),
+            "p95_upper_us": h.percentile_upper_us(95),
+            "p99_upper_us": h.percentile_upper_us(99),
+            "buckets": h.buckets.to_vec(),
+        }))
+    }).collect())
 }
 
 impl Profile {
@@ -74,6 +98,34 @@ impl Profile {
         Ok(())
     }
 
+    pub(crate) fn read_reply(
+        &self,
+        bytes: usize,
+        worker_to_coordinator: Duration,
+        transport: pg_spd_protocol::shm::ReplyTimings,
+        completion_and_reply: Duration,
+    ) -> io::Result<()> {
+        let mut reads = self
+            .reads
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let durations = [
+            worker_to_coordinator,
+            transport.loan,
+            transport.payload_copy,
+            transport.send,
+            transport.notification,
+            completion_and_reply,
+        ];
+        for (i, elapsed) in durations.into_iter().enumerate() {
+            reads.replies[i].observe(elapsed);
+            if bytes == READ_COPY_BYTES {
+                reads.replies_128k[i].observe(elapsed);
+            }
+        }
+        Ok(())
+    }
+
     fn operation(header: Header) -> usize {
         match header.operation {
             Operation::Read => 0,
@@ -110,22 +162,10 @@ impl Profile {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let mut operations = serde_json::Map::new();
         for (operation, name) in ["read", "write"].iter().enumerate() {
-            let mut stages = serde_json::Map::new();
-            for (stage, label) in SERVER_STAGES.iter().enumerate() {
-                let histogram = &data.stages[operation][stage];
-                stages.insert((*label).to_owned(), json!({
-                    "samples": histogram.samples, "total_ns": histogram.total_ns,
-                    "mean_us": (histogram.samples > 0).then(|| histogram.total_ns as f64 / histogram.samples as f64 / 1000.0),
-                    "p50_upper_us": histogram.percentile_upper_us(50),
-                    "p95_upper_us": histogram.percentile_upper_us(95),
-                    "p99_upper_us": histogram.percentile_upper_us(99),
-                    "buckets": histogram.buckets.to_vec(),
-                }));
-            }
             operations.insert((*name).to_owned(), json!({
                 "attempted": data.attempted[operation], "failed": data.failed[operation],
                 "unfinished": data.attempted[operation] - data.stages[operation][SERVER_STAGES.len()-1].samples,
-                "stages": stages,
+                "stages": stage_report(SERVER_STAGES, &data.stages[operation]),
             }));
         }
         let reads = self
@@ -139,7 +179,11 @@ impl Profile {
             .map(|(pages, n)| u64::from(*pages) * n)
             .sum();
         Ok(json!({
-            "schema_version": 2, "sample_every": self.every,
+            "schema_version": 3, "sample_every": self.every,
+            "successful_read_replies": {
+                "all": stage_report(REPLY_STAGES, &reads.replies),
+                "exact_128k": stage_report(REPLY_STAGES, &reads.replies_128k),
+            },
             "reads": { "requests": requests, "pages": pages, "requests_by_page_count": reads.by_page_count,
                 "pages_per_request": (requests > 0).then(|| pages as f64 / requests as f64),
                 "peak_outstanding": reads.peak_outstanding, "peak_submitted": reads.peak_submitted },
