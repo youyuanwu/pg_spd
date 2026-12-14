@@ -37,6 +37,7 @@ pub struct Fixture {
     pub trace_reads: bool,
     pub growth_reads: bool,
     pub scoped_growth_sync: bool,
+    pub prezero_growth: bool,
     pub checkpoint_read_overlap: bool,
     pub trace_statements: bool,
     pub capture_requests: bool,
@@ -73,6 +74,7 @@ impl Fixture {
             trace_reads: false,
             growth_reads: false,
             scoped_growth_sync: false,
+            prezero_growth: false,
             checkpoint_read_overlap: false,
             trace_statements: false,
             capture_requests: false,
@@ -430,6 +432,9 @@ impl Fixture {
         }
         if self.scoped_growth_sync {
             command.arg("--scoped-growth-sync");
+        }
+        if self.prezero_growth {
+            command.arg("--prezero-growth");
         }
         if options.profile_io_every > 0 {
             command

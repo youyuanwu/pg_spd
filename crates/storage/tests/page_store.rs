@@ -56,6 +56,75 @@ fn assert_error<T>(result: io::Result<T>, expected: ErrorKind) {
 }
 
 #[test]
+fn prezero_publishes_only_requested_pages_and_never_reuses_stale_data() -> io::Result<()> {
+    async fn grow(
+        store: &mut PageStore<FileBackend>,
+        at: u32,
+    ) -> io::Result<pg_spd_storage::file::growth_profile::GrowthTimings> {
+        store.start_growth_profile(None)?;
+        store.zero_extend(MAIN, at, 1).await?;
+        assert_eq!(store.nblocks(MAIN)?, at + 1);
+        assert_error(
+            store.read_pages(MAIN, at + 1, &mut [0; PAGE]).await,
+            ErrorKind::InvalidInput,
+        );
+        let t = store.take_growth_profile().unwrap();
+        assert_eq!(t.journal_barrier.journal.calls, 1);
+        Ok(t)
+    }
+    block_on(async {
+        let dir = tempdir()?;
+        let backend = || {
+            FileBackend::open(dir.path(), options())
+                .map(|b| b.with_scoped_growth_sync().with_prezero_growth())
+        };
+        let mut store = PageStore::initialize(backend()?, config()).await?;
+        store.create(MAIN, OperationMode::Normal).await?;
+        let first = grow(&mut store, 0).await?;
+        assert_eq!(
+            (first.spare_zero_bytes, first.data_barrier.target.calls),
+            (3 * PAGE as u64, 1)
+        );
+        let clean = grow(&mut store, 1).await?;
+        assert_eq!(
+            (
+                clean.reused_zero_bytes,
+                clean.zero_bytes,
+                clean.data_barrier.total.calls
+            ),
+            (PAGE as u64, 0, 0)
+        );
+        let (ticket, job) = store.prepare_io(
+            MAIN,
+            0,
+            PageIo::BufferedWrite {
+                pages: vec![37; PAGE],
+            },
+        )?;
+        store.complete_io(ticket, job.execute())?;
+        let dirty = grow(&mut store, 2).await?;
+        assert_eq!(
+            (dirty.reused_zero_bytes, dirty.data_barrier.target.calls),
+            (PAGE as u64, 1)
+        );
+        store.extend(MAIN, 3, &[91; PAGE]).await?;
+        store.truncate(MAIN, 3).await?;
+        assert_eq!(grow(&mut store, 3).await?.reused_zero_bytes, 0);
+        let mut page = [255; PAGE];
+        store.read_pages(MAIN, 3, &mut page).await?;
+        assert_eq!(page, [0; PAGE]);
+        grow(&mut store, 4).await?;
+        drop(store);
+        let mut store = PageStore::open(backend()?, config()).await?;
+        assert_eq!(store.nblocks(MAIN)?, 5);
+        assert_eq!(grow(&mut store, 5).await?.reused_zero_bytes, 0);
+        store.read_pages(MAIN, 0, &mut page).await?;
+        assert_eq!(page, [37; PAGE]);
+        Ok(())
+    })
+}
+
+#[test]
 fn growth_profile_separates_allocation_hits_gap_writes_and_both_sync_sets() -> io::Result<()> {
     block_on(async {
         for scoped in [false, true] {

@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
+use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps, zero_bytes};
 use pg_spd_protocol::StoreIdentity;
 pub use pg_spd_protocol::{Fork, OperationMode, RelationId};
 pub mod file_barrier;
@@ -454,20 +454,17 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.backend
             .ensure_capacity(object, self.byte_offset(end))
             .await?;
-        let zero_end = if pages.is_some() { block } else { end };
-        zero_bytes(
-            &mut self.backend,
-            object,
-            u64::from(old_blocks) * u64::from(self.config.page_size),
-            u64::from(zero_end) * u64::from(self.config.page_size),
-        )
-        .await?;
+        let start = self.byte_offset(old_blocks);
         if let Some(pages) = pages {
+            let offset = self.byte_offset(block);
+            zero_bytes(&mut self.backend, object, start, offset).await?;
+            self.backend.write_at(object, offset, pages).await?;
+            self.backend.growth_barrier(object).await?;
+        } else {
             self.backend
-                .write_at(object, self.byte_offset(block), pages)
+                .persist_zero_growth(object, start..self.byte_offset(end))
                 .await?;
         }
-        self.backend.growth_barrier(object).await?;
         self.append(
             Record {
                 operation: LENGTH,
@@ -697,21 +694,6 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.relations.insert(record.relation, state);
         Ok(())
     }
-}
-
-async fn zero_bytes(
-    backend: &mut impl StorageBackendOps,
-    object: ObjectId,
-    mut offset: u64,
-    end: u64,
-) -> io::Result<()> {
-    let zeroes = [0; 8192];
-    while offset < end {
-        let count = (end - offset).min(zeroes.len() as u64) as usize;
-        backend.write_at(object, offset, &zeroes[..count]).await?;
-        offset += count as u64;
-    }
-    Ok(())
 }
 
 fn header(config: StoreConfig) -> [u8; RECORD_BYTES] {

@@ -34,6 +34,10 @@ pub struct GrowthTimings {
     pub journal_write: TimedCalls,
     pub allocated_bytes: u64,
     pub zero_bytes: u64,
+    #[serde(default)]
+    pub spare_zero_bytes: u64,
+    #[serde(default)]
+    pub reused_zero_bytes: u64,
     pub payload_bytes: u64,
     pub journal_bytes: u64,
     pub data_barrier: BarrierTimings,

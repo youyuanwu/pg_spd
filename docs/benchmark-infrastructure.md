@@ -18,6 +18,11 @@ policy separately before optimizing. Answer:
   add?
 - How much write work remains after the timed transactions finish?
 
+For a file-service optimization, keep PostgreSQL's requested work fixed
+and change the service implementation. Native `md` is the reference, not
+the optimization target. Changing the heap's request pattern is a separate
+experiment, not evidence that the service handled the same work faster.
+
 Benchmarks do not replace the recovery suite or prove power-loss durability.
 See the [architecture](spdk-page-io-design.md),
 [service restrictions](storage-service.md#restricted-postgresql-storage-mode),
@@ -1158,6 +1163,61 @@ phases. Excluding each client's first transaction and reselecting the
 outside tail, `UPDATE` still averaged 27-35 ms per run versus 2-5 ms in
 `END`. This points to reducing the cost or frequency of durable logical
 growth, not tuning an already short file read or loosening checkpoint order.
+
+#### Reusing durable zeros inside the file service
+
+Select `checkpoint_writes::updates::service_zero_growth_comparison` with
+the release test command above. PostgreSQL, the extension, pgbench, the
+4 MiB buffer pool, the four-client update workload and the service binary
+are identical between arms. Both use `--scoped-growth-sync`; only the
+experimental service gets [`--prezero-growth`](storage-service.md#bounds-notifications-and-ownership).
+No PostgreSQL heap batching or read overlap is used.
+
+Three alternating pairs run without profiling, followed by three pairs in
+separate traced fixtures. The comparison rejects differences in PostgreSQL's
+measured growth call or block counts, any payload growth or multi-page
+zero growth. Traced cases must also match the complete set of `(fork, start
+block, logical bytes)` requests including multiplicities, not arrival times.
+The benchmark checks the physical data syncs independently from the journal
+syncs and verifies contents after PostgreSQL restart.
+
+For an exact service comparison, use the same capture and disk-backed
+`TMPDIR` as the [transport replay](#isolating-transport-with-a-matched-request-replay),
+set `PG_SPD_REPLAY_OUTPUT` to a new directory, and select
+`coordinator::replay::compare_service_zero_growth` in the release `pg_spd_io`
+library test binary. Both arms use cross-process iceoryx2, scoped growth
+syncs, a copy of the same seed, identical request headers and synthetic
+write contents, and the same gated admission order and concurrency.
+Only prezeroing differs. The replay verifies every reply and all contents
+and EOFs after reopen. This isolates the service change, not SQL execution.
+
+On the original 4 MiB fixture (PG fork `4542357`), the server, pgbench and
+extension hashes matched the earlier native-comparison build. No heap
+option was added or set. Six alternating **exact replay** pairs each issued
+the same 6,906 measured requests, including 48 single-page zero-extends.
+Admission depths 1-5 had 5,325 / 1,263 / 253 / 56 / 9 requests in both arms.
+
+| Median across six replay runs per arm | Scoped sync | Scoped + prezero |
+| --- | ---: | ---: |
+| Request phase, seconds | 1.662 | 1.566 |
+| Request phase plus final sync, seconds | 1.774 | 1.677 |
+| Mean zero-extend latency, ms | 9.93 | 8.51 |
+| Zero-extend p99, ms | 42.92 | 43.38 |
+
+The paired median saving including final sync was **89 ms (5.0%)**, with
+prezero faster in four of six pairs. The run ranges overlapped and growth
+p99 did not improve. Keep the option off by default.
+
+Separately, all six unprofiled **SQL** cases issued 48 one-page grows.
+Median TPS was 1,011 vs 1,074; transaction p99 was 41.92 vs 38.02 ms and
+time including the final checkpoint was 3.252 vs 3.075 s. These are live
+application observations, **not an identical service trace**. The stricter
+traced SQL comparison rejected one control case with one additional history
+page (49 vs 48 grows). Do not discard it and selectively report matched SQL
+pairs. The three prezero traces did show the mechanism: they avoided 67
+of 144 target data syncs while still syncing all 144 length records. Each
+prezero run physically zeroed 52 pages to satisfy 48 logical pages, using
+only capacity the service had already allocated.
 
 #### Isolating transport with a matched request replay
 

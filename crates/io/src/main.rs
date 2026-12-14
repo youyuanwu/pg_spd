@@ -29,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--scoped-growth-sync] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--scoped-growth-sync [--prezero-growth]] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -52,6 +52,7 @@ async fn run() -> io::Result<()> {
     let mut capture_output = None;
     let mut growth_reads = false;
     let mut scoped_growth_sync = false;
+    let mut prezero_growth = false;
     let mut store_mib = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -88,12 +89,14 @@ async fn run() -> io::Result<()> {
             }
             Some("--growth-reads") if !growth_reads => growth_reads = true,
             Some("--scoped-growth-sync") if !scoped_growth_sync => scoped_growth_sync = true,
+            Some("--prezero-growth") if !prezero_growth => prezero_growth = true,
             _ => return Err(usage()),
         }
     }
     if (command != "init" && command != "serve")
         || (profile_every != 0) != profile_output.is_some()
         || ((trace_reads || capture_output.is_some()) && profile_every == 0)
+        || (prezero_growth && !scoped_growth_sync)
     {
         return Err(usage());
     }
@@ -108,6 +111,11 @@ async fn run() -> io::Result<()> {
         Some(ipc_directory) => {
             let backend = if scoped_growth_sync {
                 backend.with_scoped_growth_sync()
+            } else {
+                backend
+            };
+            let backend = if prezero_growth {
+                backend.with_prezero_growth()
             } else {
                 backend
             };

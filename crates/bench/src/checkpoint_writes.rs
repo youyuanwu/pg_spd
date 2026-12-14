@@ -12,6 +12,7 @@ enum Policy {
     Buffered,
     BufferedGrowthReads,
     BufferedScopedGrowth,
+    BufferedPrezeroGrowth,
     BufferedCheckpointReads,
 }
 impl Policy {
@@ -22,6 +23,7 @@ impl Policy {
             Self::Buffered => "buffered",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
+            Self::BufferedPrezeroGrowth => "buffered-prezero-growth",
             Self::BufferedCheckpointReads => "buffered-checkpoint-reads",
         }
     }
@@ -32,6 +34,7 @@ impl Policy {
             Self::Buffered
                 | Self::BufferedGrowthReads
                 | Self::BufferedScopedGrowth
+                | Self::BufferedPrezeroGrowth
                 | Self::BufferedCheckpointReads
         )
     }
@@ -39,7 +42,9 @@ impl Policy {
     fn scoped_growth(self) -> bool {
         matches!(
             self,
-            Self::BufferedScopedGrowth | Self::BufferedCheckpointReads
+            Self::BufferedScopedGrowth
+                | Self::BufferedPrezeroGrowth
+                | Self::BufferedCheckpointReads
         )
     }
 }

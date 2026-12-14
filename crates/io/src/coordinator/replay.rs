@@ -478,7 +478,27 @@ fn ipc_driver(ipc: &Path, output: &Path) -> io::Result<Value> {
     }
 }
 
-fn measure(plan: Arc<Plan>, seed: &Path, out: &Path, local: bool) -> io::Result<Value> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arm {
+    Ipc,
+    Local,
+    Scoped,
+    Prezero,
+}
+
+impl Arm {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ipc => "iceoryx2",
+            Self::Local => "in-process",
+            Self::Scoped => "scoped",
+            Self::Prezero => "prezero",
+        }
+    }
+}
+
+fn measure(plan: Arc<Plan>, seed: &Path, out: &Path, arm: Arm) -> io::Result<Value> {
+    let local = arm == Arm::Local;
     let tmp = TestDirectory::new()?;
     let store = private_dir(tmp.path(), "store")?;
     for entry in fs::read_dir(seed)? {
@@ -501,7 +521,13 @@ fn measure(plan: Arc<Plan>, seed: &Path, out: &Path, local: bool) -> io::Result<
         let server = scope.spawn(move || -> io::Result<Depths> {
             let (cfg, opts) = store_options(p.identity.cluster_id, STORE_MIB)?;
             file_runtime()?.block_on(async {
-                let store = PageStore::open(FileBackend::open(path, opts)?, cfg).await?;
+                let backend = FileBackend::open(path, opts)?;
+                let backend = match arm {
+                    Arm::Ipc | Arm::Local => backend,
+                    Arm::Scoped => backend.with_scoped_growth_sync(),
+                    Arm::Prezero => backend.with_scoped_growth_sync().with_prezero_growth(),
+                };
+                let store = PageStore::open(backend, cfg).await?;
                 let t = shm::Server::create(ipc, shm::DEFAULT_MAX_CLIENTS)?;
                 let mut owner = Coordinator::new(store, t, shm::DEFAULT_MAX_CLIENTS);
                 let result = owner.transport.replay(port, p);
@@ -546,6 +572,7 @@ fn measure(plan: Arc<Plan>, seed: &Path, out: &Path, local: bool) -> io::Result<
     row["server_pid"] = json!(std::process::id());
     row["admissions_by_depth"] = json!(depths);
     row["transport"] = json!(if local { "in-process" } else { "iceoryx2" });
+    row["arm"] = json!(arm.name());
     serde_json::to_writer_pretty(fs::File::create_new(out.join("result.json"))?, &row)?;
     Ok(row)
 }
@@ -553,9 +580,31 @@ fn measure(plan: Arc<Plan>, seed: &Path, out: &Path, local: bool) -> io::Result<
 #[test]
 #[ignore = "requires an update capture and disk-backed TMPDIR; see benchmark-infrastructure.md"]
 fn compare_transports() -> io::Result<()> {
+    compare([Arm::Ipc, Arm::Local])
+}
+
+#[test]
+#[ignore = "requires an update capture and disk-backed TMPDIR; see benchmark-infrastructure.md"]
+fn compare_service_zero_growth() -> io::Result<()> {
+    compare([Arm::Scoped, Arm::Prezero])
+}
+
+fn compare(arms: [Arm; 2]) -> io::Result<()> {
     let input = path_var("PG_SPD_REPLAY_INPUT")?;
     let output = path_var("PG_SPD_REPLAY_OUTPUT")?;
     let plan = Arc::new(Plan::load(&input)?);
+    if arms.contains(&Arm::Prezero) {
+        let mut grows = plan
+            .steps
+            .iter()
+            .filter(|s| matches!(s.h.operation, Operation::Extend | Operation::ZeroExtend))
+            .peekable();
+        if grows.peek().is_none()
+            || !grows.all(|s| s.h.operation == Operation::ZeroExtend && s.h.count == 1)
+        {
+            return Err(invalid("expected captured single-page zero growth"));
+        }
+    }
     let tmp = tempfile::tempdir()?;
     let stat = Command::new("stat")
         .args(["-f", "--format=%T %a %S", "--"])
@@ -579,12 +628,13 @@ fn compare_transports() -> io::Result<()> {
     plan.seed(&seed)?;
     let mut rows = vec![];
     for rep in 1..=6 {
-        for local in [rep % 2 == 0, rep % 2 != 0] {
-            let arm = if local { "in-process" } else { "iceoryx2" };
-            let dir = output.join(format!("{arm}-{rep}"));
+        for i in 0..arms.len() {
+            let arm = arms[(i + rep - 1) % arms.len()];
+            let name = arm.name();
+            let dir = output.join(format!("{name}-{rep}"));
             fs::create_dir(&dir)?;
-            let row = measure(plan.clone(), &seed, &dir, local)?;
-            eprintln!("{arm}-{rep}: {} s", row["seconds"]);
+            let row = measure(plan.clone(), &seed, &dir, arm)?;
+            eprintln!("{name}-{rep}: {} s", row["seconds"]);
             rows.push(row);
         }
     }

@@ -177,6 +177,7 @@ fn measure_updates(
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
     fixture.scoped_growth_sync = policy.scoped_growth();
+    fixture.prezero_growth = policy == Policy::BufferedPrezeroGrowth;
     fixture.checkpoint_read_overlap = policy == Policy::BufferedCheckpointReads;
     eprintln!("Update fixture: {}", fixture.path().display());
     fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
@@ -292,6 +293,7 @@ fn measure_updates(
                                     Policy::Buffered
                                     | Policy::BufferedGrowthReads
                                     | Policy::BufferedScopedGrowth
+                                    | Policy::BufferedPrezeroGrowth
                                     | Policy::BufferedCheckpointReads => Some(1),
                                 },
                         "checkpoint did not exercise the requested write policy"
@@ -520,7 +522,66 @@ fn checkpoint_read_comparison() -> Result<()> {
 }
 
 fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) -> Result<()> {
-    run_updates_with_baseline(groups, instrumentation, None)
+    run_updates_with_baseline(groups, instrumentation, None).map(|_| ())
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and prezero-capable file service"]
+fn service_zero_growth_comparison() -> Result<()> {
+    let policies = [Policy::BufferedScopedGrowth, Policy::BufferedPrezeroGrowth];
+    let arms: &[(u32, &[Policy])] = &[(4, &policies)];
+    for mode in [Instrumentation::Off, Instrumentation::ReadPath] {
+        let out = run_updates_with_baseline(arms, mode, None)?;
+        let mut expected = None;
+        for rep in 1..=REPETITIONS {
+            for policy in policies {
+                let case = out.join(format!("{}-4-{rep}", policy.name()));
+                let counters = |file: &str| -> Result<(u64, u64, u64)> {
+                    let stats: Value = serde_json::from_slice(&fs::read(case.join(file))?)?;
+                    let rows = stats["smgr"].as_array().context("missing smgr counters")?;
+                    let metric = |op, key: &str| {
+                        rows.iter()
+                            .find(|r| r["operation"] == op)
+                            .and_then(|r| r[key].as_u64())
+                            .context("missing growth counter")
+                    };
+                    Ok((
+                        metric("zeroextend", "calls")?,
+                        metric("zeroextend", "blocks")?,
+                        metric("extend", "calls")?,
+                    ))
+                };
+                let (a, b, c) = counters("stats-before.json")?;
+                let (d, e, f) = counters("stats-after.json")?;
+                ensure!(
+                    d > a
+                        && d - a == e.checked_sub(b).context("growth blocks decreased")?
+                        && f == c,
+                    "expected only single-page zero grows"
+                );
+                let ranges = if mode == Instrumentation::ReadPath {
+                    let g: Value =
+                        serde_json::from_slice(&fs::read(case.join("growth-cost.json"))?)?;
+                    let ranges = g["zero_requests"]
+                        .as_array()
+                        .context("missing traced zero ranges")?;
+                    ensure!(
+                        ranges.len() as u64 == d - a && ranges.iter().all(|r| r[2] == 8192),
+                        "trace and PG disagree on single-page growth requests"
+                    );
+                    Some(ranges.clone())
+                } else {
+                    None
+                };
+                let work = (d - a, ranges);
+                ensure!(
+                    expected.get_or_insert_with(|| work.clone()) == &work,
+                    "PG growth work differs between arms or repetitions"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -543,13 +604,14 @@ fn compare_upstream_updates() -> Result<()> {
         Instrumentation::Off,
         Some(&upstream),
     )
+    .map(|_| ())
 }
 
 fn run_updates_with_baseline(
     groups: &[(u32, &[Policy])],
     instrumentation: Instrumentation,
     upstream: Option<&Path>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let (mut options, bin) = probe_options()?;
     let native_bin = if let Some(pg_config) = upstream {
         let native_bin = PathBuf::from(process::text(Command::new(pg_config).arg("--bindir"))?);
@@ -632,7 +694,7 @@ fn run_updates_with_baseline(
             }
         }
     }
-    Ok(())
+    Ok(options.output)
 }
 
 #[test]

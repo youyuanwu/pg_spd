@@ -240,6 +240,48 @@ mod tests {
     use crate::file::FileBackendOptions;
 
     #[test]
+    fn prezero_hit_still_fences_on_journal_sync_error() -> io::Result<()> {
+        futures_executor::block_on(async {
+            let dir = tempfile::tempdir()?;
+            let opts = FileBackendOptions {
+                allocation_unit: 32768,
+                max_bytes: 65536,
+                max_objects: 2,
+            };
+            let config = StoreConfig {
+                cluster_id: 1,
+                page_size: 8192,
+                max_relations: 1,
+                journal_records: 8,
+            };
+            let backend = || {
+                FileBackend::open(dir.path(), opts)
+                    .map(|b| b.with_scoped_growth_sync().with_prezero_growth())
+            };
+            let rel = RelationId {
+                tablespace: 8000,
+                database: 1,
+                relfilenumber: 2,
+                fork: Fork::Main,
+            };
+            let mut store = PageStore::initialize(backend()?, config).await?;
+            store.create(rel, OperationMode::Normal).await?;
+            store.zero_extend(rel, 0, 1).await?;
+            store.backend.inject_unsyncable_file(METADATA)?;
+            assert!(store.zero_extend(rel, 1, 1).await.is_err());
+            assert!(store.is_fenced());
+            drop(store);
+            let mut reopened = PageStore::open(backend()?, config).await?;
+            assert_eq!(reopened.nblocks(rel)?, 1);
+            reopened.zero_extend(rel, 1, 1).await?;
+            let mut page = [255; 8192];
+            reopened.read_pages(rel, 1, &mut page).await?;
+            assert_eq!(page, [0; 8192]);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn failed_checkpoint_fsync_fences_a_read_holding_a_valid_descriptor() -> io::Result<()> {
         futures_executor::block_on(async {
             let directory = tempfile::tempdir()?;

@@ -16,7 +16,8 @@ use std::{
 
 use pg_spd_protocol::profile::timed;
 
-use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
+use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps, zero_bytes};
+use std::ops::Range;
 pub mod growth_profile;
 
 const FORMAT: &[u8] = b"pg_spd file backend v1\n";
@@ -35,6 +36,15 @@ struct Object {
     file: Option<Arc<File>>,
     dirty: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
+    durable_zeros: Range<u64>,
+}
+
+impl Object {
+    fn invalidate_zeros(&mut self, offset: u64, bytes: usize) {
+        if offset < self.durable_zeros.end && self.durable_zeros.start < offset + bytes as u64 {
+            self.durable_zeros = 0..0;
+        }
+    }
 }
 
 pub struct FileBackend {
@@ -47,12 +57,18 @@ pub struct FileBackend {
     failed: Arc<AtomicBool>,
     namespace_dirty: bool,
     scoped_growth_sync: bool,
+    prezero_growth: bool,
     pub(crate) growth_probe: Option<Box<growth_profile::Probe>>,
 }
 
 impl FileBackend {
     pub fn with_scoped_growth_sync(mut self) -> Self {
         self.scoped_growth_sync = true;
+        self
+    }
+
+    pub fn with_prezero_growth(mut self) -> Self {
+        self.prezero_growth = true;
         self
     }
 
@@ -164,6 +180,7 @@ impl FileBackend {
                     file: None,
                     dirty: Arc::new(AtomicBool::new(true)),
                     busy: Arc::new(AtomicBool::new(false)),
+                    durable_zeros: 0..0,
                 },
             );
         }
@@ -210,6 +227,7 @@ impl FileBackend {
             failed: Arc::new(AtomicBool::new(false)),
             namespace_dirty: false,
             scoped_growth_sync: false,
+            prezero_growth: false,
             growth_probe: None,
         })
     }
@@ -301,6 +319,7 @@ impl StorageBackendOps for FileBackend {
                 file: Some(Arc::new(file)),
                 dirty: Arc::new(AtomicBool::new(true)),
                 busy: Arc::new(AtomicBool::new(false)),
+                durable_zeros: 0..0,
             },
         );
         self.namespace_dirty = true;
@@ -358,6 +377,9 @@ impl StorageBackendOps for FileBackend {
 
     async fn write_at(&mut self, id: ObjectId, offset: u64, buffer: &[u8]) -> io::Result<()> {
         self.check_range(id, offset, buffer.len())?;
+        if self.prezero_growth {
+            self.object(id)?.invalidate_zeros(offset, buffer.len());
+        }
         let trace = self.growth_probe.is_some();
         let file = self.file(id)?;
         let start = trace.then(Instant::now);
@@ -422,6 +444,49 @@ impl StorageBackendOps for FileBackend {
         self.object(id)?.dirty.store(false, Ordering::Release);
         if let Some((p, start)) = self.growth_probe.as_mut().zip(start) {
             p.barrier().total.record(start);
+        }
+        Ok(())
+    }
+
+    async fn persist_zero_growth(&mut self, id: ObjectId, range: Range<u64>) -> io::Result<()> {
+        if !self.prezero_growth {
+            return crate::persist_zero_range(self, id, range).await;
+        }
+        let obj = self.object(id)?;
+        if range.is_empty() || range.end > obj.capacity {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid zero-growth range",
+            ));
+        }
+        let capacity = obj.capacity;
+        let hit = obj.durable_zeros.start <= range.start && range.end <= obj.durable_zeros.end;
+        let dirty = obj.dirty.load(Ordering::Acquire);
+        let zero_end = if hit {
+            obj.durable_zeros.end
+        } else {
+            // Only initialize slack in the last allocated unit. Never reserve
+            // more space or exceed the service's per-request work budget.
+            let unit = self.options.allocation_unit;
+            let budget =
+                (pg_spd_protocol::MAX_PAYLOAD_BYTES as u64).saturating_sub(range.end - range.start);
+            let extra = ((unit - range.end % unit) % unit)
+                .min(capacity - range.end)
+                .min(budget);
+            let end = range.end + extra;
+            zero_bytes(self, id, range.start, end).await?;
+            end
+        };
+        if !hit || dirty || self.namespace_dirty || !self.scoped_growth_sync {
+            self.growth_barrier(id).await?;
+        }
+        self.object(id)?.durable_zeros = range.end..zero_end;
+        if let Some(p) = &mut self.growth_probe {
+            if hit {
+                p.timings.reused_zero_bytes = range.end - range.start;
+            } else {
+                p.timings.spare_zero_bytes = zero_end - range.end;
+            }
         }
         Ok(())
     }
@@ -536,6 +601,7 @@ impl PreparedStorageBackend for FileBackend {
         };
         object.busy.store(true, Ordering::Release);
         if write {
+            object.invalidate_zeros(offset, pages.len());
             object.dirty.store(true, Ordering::Release);
         }
         Ok(FileIo {
@@ -600,6 +666,41 @@ mod tests {
     use super::*;
     use futures_executor::block_on;
     use tempfile::tempdir;
+
+    #[test]
+    fn prepared_overwrite_invalidates_an_overlapping_prezero_reservation() -> io::Result<()> {
+        block_on(async {
+            let directory = tempdir()?;
+            let id = ObjectId(1);
+            let mut backend = FileBackend::open(
+                directory.path(),
+                FileBackendOptions {
+                    allocation_unit: 32768,
+                    max_bytes: 32768,
+                    max_objects: 1,
+                },
+            )?
+            .with_scoped_growth_sync()
+            .with_prezero_growth();
+            backend.create_object(id).await?;
+            backend.ensure_capacity(id, 8192).await?;
+            backend.persist_zero_growth(id, 0..8192).await?;
+            backend
+                .prepare_io(
+                    id,
+                    8192,
+                    PageIo::BufferedWrite {
+                        pages: vec![63; 8192],
+                    },
+                )?
+                .execute()?;
+            backend.persist_zero_growth(id, 8192..16384).await?;
+            let mut page = [255; 8192];
+            backend.read_at(id, 8192, &mut page).await?;
+            assert_eq!(page, [0; 8192]);
+            Ok(())
+        })
+    }
 
     #[test]
     fn failed_write_fences_further_operations() -> io::Result<()> {

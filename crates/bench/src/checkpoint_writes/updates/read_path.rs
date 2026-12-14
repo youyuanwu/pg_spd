@@ -143,7 +143,7 @@ pub(super) fn summarize(
     );
     write_json(
         &out.join("growth-cost.json"),
-        &growth_cost::summarize(&trace.lifecycle, tx, checkpointer, policy.scoped_growth())?,
+        &growth_cost::summarize(&trace.lifecycle, tx, checkpointer, policy)?,
     )?;
     let mut all = [0; 6];
     let mut foreground = [0; 6];

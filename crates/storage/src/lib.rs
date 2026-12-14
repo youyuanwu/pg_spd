@@ -3,7 +3,7 @@
 //! The shared engine owns relation mapping, logical EOF, initialization, and
 //! lifecycle metadata. Physical backends own capacity and durability barriers.
 
-use std::{future::Future, io};
+use std::{future::Future, io, ops::Range};
 
 pub mod file;
 pub mod store;
@@ -93,6 +93,46 @@ pub trait StorageBackendOps {
         self.barrier()
     }
 
+    /// Make a newly exposed range durable zeros before the store journals its
+    /// EOF. The range starts at logical EOF; allocated bytes beyond it are not live.
+    fn persist_zero_growth(
+        &mut self,
+        id: ObjectId,
+        range: Range<u64>,
+    ) -> impl Future<Output = io::Result<()>> {
+        persist_zero_range(self, id, range)
+    }
+
     /// Release a handle, retaining the object. This is not a durability barrier.
     fn close_object(&mut self, id: ObjectId) -> impl Future<Output = io::Result<()>>;
+}
+
+async fn persist_zero_range(
+    backend: &mut (impl StorageBackendOps + ?Sized),
+    id: ObjectId,
+    range: Range<u64>,
+) -> io::Result<()> {
+    if range.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty zero-growth range",
+        ));
+    }
+    zero_bytes(backend, id, range.start, range.end).await?;
+    backend.growth_barrier(id).await
+}
+
+async fn zero_bytes(
+    backend: &mut (impl StorageBackendOps + ?Sized),
+    object: ObjectId,
+    mut offset: u64,
+    end: u64,
+) -> io::Result<()> {
+    let zeroes = [0; 8192];
+    while offset < end {
+        let count = (end - offset).min(zeroes.len() as u64) as usize;
+        backend.write_at(object, offset, &zeroes[..count]).await?;
+        offset += count as u64;
+    }
+    Ok(())
 }

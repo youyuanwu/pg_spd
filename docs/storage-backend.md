@@ -22,6 +22,7 @@ authoritative lifecycle records and recovery ordering.
 | `read_at` / `write_at` | Complete the exact byte range within existing capacity; reject overflow, out-of-range requests, and short I/O |
 | `barrier` | Persist all prior object data, object metadata, and namespace changes before success |
 | `growth_barrier` | Persist one already durably named object's data and capacity; defaults to `barrier`. Used first on the growing object, then on the journal. |
+| `persist_zero_growth` | Make the requested bytes starting at logical EOF durable zeros. Defaults to explicit zero writes plus `growth_barrier`. The optional file implementation can reuse proven durable zeros, never just allocated capacity; it cannot publish EOF. |
 | `close_object` | Release a cached handle, retaining its object; no implicit barrier |
 
 Methods return futures and borrow their buffers through completion. The file

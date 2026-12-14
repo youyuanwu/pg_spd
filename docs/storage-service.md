@@ -453,6 +453,11 @@ It also samples non-page calls for that log, not for the page histograms.
 It does not log page contents or log from a critical section. Use it on
 selected benchmark connections only: log I/O perturbs timing.
 
+Schema 11 distinguishes physical `zero_bytes`, newly initialized unpublished
+`spare_zero_bytes`, and `reused_zero_bytes` already made durable by earlier
+work. A reserve hit can have zero data-barrier calls; every successful grow
+still has exactly one durable journal record.
+
 For a disposable store served from initialization, `--capture-requests NEW_FILE`
 alongside the profiling flags records pre-window geometry changes and every
 validated request admitted between SIGUSR1 and SIGUSR2. It records encoded
@@ -517,6 +522,23 @@ still drains and syncs the whole store. A failed growth sync fences the
 store; reopen still validates the journal and performs a store-wide barrier.
 This option neither enables overlapping reads nor changes WAL or checkpoint
 ordering. It is **off by default**.
+
+`serve --scoped-growth-sync --prezero-growth` is a further file-service-only
+experiment. On `ZeroExtend` the service can explicitly zero slack up to the
+end of the last already allocated unit (32 KiB here) while doing the
+requested work. This does not allocate another unit or exceed the request
+work budget. Only after a successful data sync does the owner remember a
+range of durable zeros. It publishes **only the requested EOF**. If a later
+zero-extension is fully covered, the file is clean, and the namespace is
+unchanged, the service need not issue another data sync. A dirty target
+still gets synced. Each request must write and sync its own exact length
+record before acknowledgement; a failure still fences the store.
+
+Overlapping direct and prepared writes invalidate the remembered range.
+Reopen starts with no such knowledge: neither file length nor allocation
+slack proves initialization. PostgreSQL's requests, logical sizes, WAL,
+native storage and checkpoint barriers are unchanged. The flag is off by
+default and has no PostgreSQL-side setting.
 
 The coordinator retains active loans until storage completion, even if the
 requester dies. It sends a response only after the engine's durability contract
