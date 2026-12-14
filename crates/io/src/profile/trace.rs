@@ -22,6 +22,8 @@ pub struct ReadTrace {
 #[derive(Deserialize, Serialize)]
 pub struct TracedRead {
     pub client_id: u64,
+    #[serde(default)]
+    pub request_id: u64,
     pub fork: [u32; 4],
     pub block: u32,
     pub pages: u32,
@@ -37,6 +39,8 @@ pub struct TracedRead {
 #[derive(Deserialize, Serialize)]
 pub struct LifecycleSpan {
     pub client_id: u64,
+    #[serde(default)]
+    pub request_id: u64,
     pub fork: Option<[u32; 4]>,
     pub block: u32,
     pub operation: String,
@@ -94,6 +98,7 @@ impl Recorder {
             ] = stages.map(|t| self.ns(t));
             trace.reads.push(TracedRead {
                 client_id: header.client_id,
+                request_id: header.request_id,
                 fork: fork_key(header).expect("validated read relation"),
                 block: header.block,
                 pages: header.count,
@@ -120,6 +125,7 @@ impl Recorder {
         self.record(|trace| {
             trace.lifecycle.push(LifecycleSpan {
                 client_id: response.client_id,
+                request_id: response.request_id,
                 fork: fork_key(response),
                 block: response.block,
                 operation: format!("{:?}", response.operation),

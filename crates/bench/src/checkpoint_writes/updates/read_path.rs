@@ -42,7 +42,7 @@ fn kind(l: &LifecycleSpan, checkpointer: u64) -> usize {
     }
 }
 
-fn overlaps(
+pub(super) fn overlaps(
     queue: Range<u64>,
     fork: [u32; 4],
     read_end: u64,
@@ -82,7 +82,7 @@ pub(super) fn summarize(
     checkpointer: u64,
     tx: usize,
     policy: Policy,
-) -> Result<()> {
+) -> Result<ReadTrace> {
     let growth_reads = policy == Policy::BufferedGrowthReads;
     let checkpoint_reads = policy == Policy::BufferedCheckpointReads;
     let mut service: Value = serde_json::from_slice(&fs::read(out.join("service-profile.json"))?)?;
@@ -256,7 +256,8 @@ pub(super) fn summarize(
             "queue_outside_exclusive_holds":metrics(foreground[0]-held.iter().sum::<u64>()),
             "queue_percentiles_ms":{"p50":p50,"p95":p95,"p99":p99}
         }),
-    )
+    )?;
+    Ok(trace)
 }
 
 #[test]
@@ -264,6 +265,7 @@ fn queue_overlap_clips_each_exclusive_hold_to_admission_and_selection() {
     let span = |operation: &str, pid, a, b| LifecycleSpan {
         operation: operation.into(),
         client_id: pid,
+        request_id: 1,
         fork: (operation == "ZeroExtend").then_some([1; 4]),
         block: 5,
         ok: true,

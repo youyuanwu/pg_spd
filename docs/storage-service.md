@@ -442,6 +442,17 @@ Schema 9 adds `sync_dirty_objects` to traced store-wide sync spans (including
 `CheckpointSyncWithReads` when requested). This is the dirty
 file count at dispatch after earlier jobs drained. On success each such file
 was synced; it is not a byte count and does not include directory sync.
+Schema 10 includes the wire `request_id` in read and lifecycle spans. The
+pair `(client_id, request_id)` identifies an exchange within a client
+connection without comparing service and caller clock origins.
+`pg_spd.log_sampled_exchanges=on` is a superuser-only session diagnostic
+(off by default). At the `profile_io_every` sampling interval it writes the
+operation, request ID, elapsed nanoseconds and nested host-wait nanoseconds
+of successful exchanges to the PostgreSQL log after the transport returns.
+It also samples non-page calls for that log, not for the page histograms.
+It does not log page contents or log from a critical section. Use it on
+selected benchmark connections only: log I/O perturbs timing.
+
 For a disposable store served from initialization, `--capture-requests NEW_FILE`
 alongside the profiling flags records pre-window geometry changes and every
 validated request admitted between SIGUSR1 and SIGUSR2. It records encoded

@@ -38,6 +38,7 @@ pub struct Fixture {
     pub growth_reads: bool,
     pub scoped_growth_sync: bool,
     pub checkpoint_read_overlap: bool,
+    pub trace_statements: bool,
     pub capture_requests: bool,
 }
 
@@ -73,6 +74,7 @@ impl Fixture {
             growth_reads: false,
             scoped_growth_sync: false,
             checkpoint_read_overlap: false,
+            trace_statements: false,
             capture_requests: false,
         };
         for name in ["socket", "tablespace", "store"] {
@@ -157,6 +159,9 @@ impl Fixture {
             options.shared_buffers_mib,
             quote(if self.mode == Mode::Md { "" } else { "pg_spd" })
         )?;
+        if self.trace_statements {
+            writeln!(config, "log_line_prefix = 'spd_tail %n %p '")?;
+        }
         if let Some(pages) = options.scan_combine_pages {
             writeln!(config, "io_combine_limit = {pages}")?;
         }

@@ -18,6 +18,7 @@ static CHECKPOINT_READ_OVERLAP: GucSetting<bool> = GucSetting::<bool>::new(false
 static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
 static PROFILE_IO_EVERY: GucSetting<i32> = GucSetting::<i32>::new(0);
+static LOG_SAMPLED_EXCHANGES: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
@@ -111,6 +112,14 @@ pub extern "C-unwind" fn _PG_init() {
         0,
         1_000_000,
         GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"pg_spd.log_sampled_exchanges",
+        c"Log completed sampled storage requests and client wait times for statement attribution.",
+        c"Benchmark diagnostics only; no page data is logged.",
+        &LOG_SAMPLED_EXCHANGES,
+        GucContext::Suset,
         GucFlags::default(),
     );
     smgr::install();

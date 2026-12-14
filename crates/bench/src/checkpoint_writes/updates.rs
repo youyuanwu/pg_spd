@@ -6,6 +6,7 @@ use std::{
 
 mod foreground;
 mod read_path;
+mod tail;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Instrumentation {
@@ -13,6 +14,7 @@ enum Instrumentation {
     Waits,
     ReadPath,
     Capture,
+    Tail,
 }
 
 const TRANSACTIONS: usize = 3072;
@@ -166,7 +168,10 @@ fn measure_updates(
         Mode::FileService
     };
     let mut fixture = Fixture::new(options, out, bin, mode)?;
-    let trace_reads = instrumentation == Instrumentation::ReadPath;
+    let tail = instrumentation == Instrumentation::Tail;
+    fixture.trace_statements = tail;
+    let trace_reads =
+        instrumentation == Instrumentation::ReadPath || (tail && mode == Mode::FileService);
     let profile_foreground = instrumentation != Instrumentation::Off;
     fixture.trace_reads = trace_reads;
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
@@ -204,11 +209,12 @@ fn measure_updates(
     let mut windows = Vec::new();
     let mut log = None;
     let mut completed = 0;
-    let mut command = fixture.pgbench(if profile_foreground {
-        foreground::DBNAME
+    let dbname = if profile_foreground {
+        foreground::dbname(tail, mode == Mode::FileService)
     } else {
-        "postgres"
-    });
+        "postgres".to_owned()
+    };
+    let mut command = fixture.pgbench(&dbname);
     if profile_foreground {
         command.arg("--report-per-command");
     }
@@ -306,7 +312,7 @@ fn measure_updates(
         Ok(start.elapsed().as_secs_f64())
     };
     let (seconds, polls) = if let Some(observer) = observer {
-        let (seconds, polls) = foreground::observe(observer, run)?;
+        let (seconds, polls) = foreground::observe(observer, tail, run)?;
         (seconds, Some(polls))
     } else {
         (run()?, None)
@@ -335,20 +341,29 @@ fn measure_updates(
     client.batch_execute("CHECKPOINT")?;
     let final_seconds = start.elapsed().as_secs_f64();
     let mut samples = Vec::new();
-    let tx = results::transactions_observed(out, |end, latency| {
-        samples.push((end, latency));
+    let mut logged = Vec::new();
+    let tx = results::transactions_observed(out, |client, ordinal, end_us, latency_us| {
+        samples.push((end_us, latency_us));
+        if tail {
+            logged.push(tail::Tx {
+                client,
+                ordinal,
+                end_us,
+                latency_us,
+            });
+        }
         Ok(())
     })?;
     ensure!(tx.successful == TRANSACTIONS, "fixed update count mismatch");
     let span = transaction_span(&samples)?;
     let by_phase = phases(&windows, &samples, &span)?;
     let mut pgbench_pids = None;
-    if let Some(polls) = polls {
+    if let Some(polls) = &polls {
         write_json(&out.join("wait-samples.json"), &polls)?;
-        let waits = foreground::wait_phases(&polls, &windows, &span, options.clients, policy)?;
+        let waits = foreground::wait_phases(polls, &windows, &span, options.clients, policy)?;
         let io = foreground::io_deltas(&snapshot, &after_snapshot, tx.successful)?;
-        if trace_reads || fixture.capture_requests {
-            pgbench_pids = Some(foreground::measured_pids(&polls, &span, options.clients)?);
+        if trace_reads || fixture.capture_requests || tail {
+            pgbench_pids = Some(foreground::measured_pids(polls, &span, options.clients)?);
         }
         write_json(
             &out.join("foreground.json"),
@@ -406,8 +421,22 @@ fn measure_updates(
             "capture missed a checkpoint or a pgbench client"
         );
     }
-    if let Some((pids, checkpointer)) = pgbench_pids.zip(checkpointer) {
-        read_path::summarize(out, &pids, checkpointer, tx.successful, policy)?;
+    let trace = pgbench_pids
+        .as_ref()
+        .zip(checkpointer)
+        .map(|(pids, checkpointer)| {
+            read_path::summarize(out, pids, checkpointer, tx.successful, policy)
+        })
+        .transpose()?;
+    if tail {
+        tail::report(
+            out,
+            logged,
+            pgbench_pids.as_ref().context("missing tagged backends")?,
+            &windows,
+            polls.as_deref().context("missing wait samples")?,
+            trace.as_ref().zip(checkpointer),
+        )?;
     }
     let result = json!({"policy":policy.name(),"clients":options.clients,"seed":options.seed,"transactions":tx,
         "windows":windows,"phases":by_phase,"before":before,"after":after,"transaction_wall_seconds":seconds,
@@ -443,6 +472,15 @@ fn profile_foreground_waits() -> Result<()> {
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and read-trace-enabled file service"]
 fn profile_read_path() -> Result<()> {
     run_updates(&[(4, &[Policy::Buffered])], Instrumentation::ReadPath)
+}
+
+#[test]
+#[ignore = "requires matching checkpoint-hook PostgreSQL, extension and tracing service"]
+fn profile_transaction_tail() -> Result<()> {
+    run_updates(
+        &[(4, &[Policy::Native, Policy::BufferedScopedGrowth])],
+        Instrumentation::Tail,
+    )
 }
 
 #[test]
@@ -539,7 +577,7 @@ fn run_updates_with_baseline(
     };
     options.profile_io_every = u32::from(matches!(
         instrumentation,
-        Instrumentation::ReadPath | Instrumentation::Capture
+        Instrumentation::ReadPath | Instrumentation::Capture | Instrumentation::Tail
     ));
     let repetitions = if instrumentation == Instrumentation::Capture {
         1

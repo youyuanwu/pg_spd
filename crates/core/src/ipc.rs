@@ -108,17 +108,16 @@ pub(crate) struct PgWait {
 impl Wait for PgWait {
     fn sample_exchange(&mut self, header: Header) -> bool {
         let every = crate::PROFILE_IO_EVERY.get() as u64;
+        if every == 0 || !header.request_id.is_multiple_of(every) {
+            return false;
+        }
         let operation = match header.operation {
             Operation::Read => 0,
             Operation::Write | Operation::BufferedWrite => 1,
-            _ => return false,
+            _ => return crate::LOG_SAMPLED_EXCHANGES.get(),
         };
-        if every != 0 && header.request_id.is_multiple_of(every) {
-            crate::smgr::begin_io_sample(operation);
-            true
-        } else {
-            false
-        }
+        crate::smgr::begin_io_sample(operation);
+        true
     }
 
     fn record_exchange(
@@ -128,10 +127,20 @@ impl Wait for PgWait {
         elapsed: Duration,
         failed: bool,
     ) {
+        if !failed && crate::LOG_SAMPLED_EXCHANGES.get() && unsafe { pg_sys::CritSectionCount == 0 }
+        {
+            pgrx::log!(
+                "spd_rpc_return {:?} {} {} {}",
+                header.operation,
+                header.request_id,
+                elapsed.as_nanos(),
+                timings.response_wait.as_nanos()
+            );
+        }
         let operation = match header.operation {
             Operation::Read => 0,
             Operation::Write | Operation::BufferedWrite => 1,
-            _ => unreachable!("sampled page operation"),
+            _ => return,
         };
         crate::smgr::record_io_sample(
             operation,

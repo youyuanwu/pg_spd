@@ -1087,6 +1087,78 @@ TPS medians were essentially unchanged. This is not a new comparison with
 vanilla PG. Keep the option off by default; the data do not support
 loosening any more ordering constraints to improve overall p99.
 
+#### Attributing slow transactions outside checkpoints
+
+Run `checkpoint_writes::updates::profile_transaction_tail` with the same
+release test command and a matching extension and service. The control is
+the **patched server using native md, extension unloaded**, not an upstream
+build. The routed arm uses buffered writes and scoped growth syncs; neither
+read-overlap option is enabled. Both run the unchanged prepared `pgbench -N`
+script. These are diagnostic runs, not a new unprofiled TPS comparison.
+
+Only the four measured connections log Parse/Bind/Execute durations
+(`log_min_duration_statement=0`, parameter logging disabled). On the routed
+arm they also log successful sampled exchanges (every request). For each
+backend PID the probe requires exactly the five expected Execute completions
+in order for every transaction. It maps that PID to a pgbench client only
+if **one complete client log** matches all those ordinal and timestamp
+constraints. PostgreSQL's log prefix truncates epoch timestamps to whole
+milliseconds; no individual record is joined by nearest timestamp. The
+transaction timeline uses pgbench's client latency and epoch end, and
+PostgreSQL's measured Execute durations, including `END` (commit).
+
+Backend log order assigns each returned request to its protocol phase;
+Parse/Bind exchanges are not charged to Execute. On the service clock, read
+queue intervals are intersected with lifecycle holds; direct growth is the
+requester's own operation, not a read queued behind someone else's grow.
+The benchmark joins foreground reads and grows by **PID and request ID**,
+rejecting missing or duplicate matches rather than subtracting timestamps
+from different clocks. `statement-timeline.jsonl` retains the transaction,
+statement and request IDs/timings; `transaction-tail.json` gives the
+per-group breakdowns. Raw files identify backend PIDs and request metadata.
+
+Discard every transaction whose interval touches a requested checkpoint.
+Within each run compare the slowest 1% of the remaining transactions (round
+count up) with the other 99%. All reported stage means are per transaction,
+including transactions without that stage. `outside_logged_rpc_ms` remains
+unattributed within a statement; `mean_outside_execute_ms` includes binds,
+SQL round trips, logging and client scheduling, **not just IPC**. Host wait
+is nested in client exchange time and overlaps service work. The wait-event
+counts are observations from polls fully inside each transaction, not
+durations, and native rows have no file-service instrumentation.
+
+All six local cases reconciled after restart (18,432 transactions, 18
+in-workload checkpoints). The three routed cases joined 10,226 reads and
+144 growths. The table shows the median of three **per-run group means**,
+in ms per transaction, not the p99 threshold or an additive median budget.
+
+| Outside-checkpoint group | Whole transaction | `UPDATE` execute | History `INSERT` execute | `END` execute |
+| --- | ---: | ---: | ---: | ---: |
+| Native md, ordinary | 2.63 | 0.07 | 0.02 | 2.04 |
+| Native md, slowest 1% | 16.59 | 0.07 | 0.02 | 15.78 |
+| Scoped service, ordinary | 3.43 | 0.67 | 0.06 | 1.93 |
+| Scoped service, slowest 1% | 45.80 | 27.23 | 7.07 | 3.97 |
+
+`END` was the longest Execute in **87/87 native tail transactions**. In the
+81 routed tail transactions the longest was `UPDATE` in 58, `INSERT` in 19,
+and `END` in only four. Routed tail `UPDATE`s averaged **17.40 ms in read
+exchanges**, including 17.29 ms of caller wait. On the service clock, read
+queueing behind growth accounted for **12.73 ms per tail transaction**
+(ordinary: 0.11 ms); none overlapped checkpoint sync. File reads took only
+0.006 ms and coordinator reap through reply took 0.028 ms. The same group
+also spent **7.03 ms in its own `ZeroExtend` calls** during `UPDATE` (6.98 ms
+inside their growth workers). These are different requests; the nested
+host wait is not a third delay to add to them.
+
+The largest residuals were not evidence of message transit. Within routed
+tail `UPDATE` execution, 0.98 ms remained outside logged exchanges. Across
+the whole transaction 5.12 ms was Parse/Bind (almost entirely the four
+clients' first transactions), leaving 1.48 ms outside all logged PostgreSQL
+phases. Excluding each client's first transaction and reselecting the
+outside tail, `UPDATE` still averaged 27-35 ms per run versus 2-5 ms in
+`END`. This points to reducing the cost or frequency of durable logical
+growth, not tuning an already short file read or loosening checkpoint order.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

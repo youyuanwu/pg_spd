@@ -149,12 +149,12 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn transactions(directory: &Path) -> Result<Transactions> {
-    transactions_observed(directory, |_, _| Ok(()))
+    transactions_observed(directory, |_, _, _, _| Ok(()))
 }
 
 pub fn transactions_observed(
     directory: &Path,
-    mut observe: impl FnMut(u64, u64) -> Result<()>,
+    mut observe: impl FnMut(u32, usize, u64, u64) -> Result<()>,
 ) -> Result<Transactions> {
     let mut samples = Vec::new();
     let mut logs = 0;
@@ -189,7 +189,7 @@ pub fn transactions_observed(
                 samples.len() < 1_000_000,
                 "transaction sample budget exceeded"
             );
-            observe(end, latency)?;
+            observe(columns[0].parse()?, columns[1].parse()?, end, latency)?;
             samples.push(latency as f64 / 1000.0);
         }
     }

@@ -1,15 +1,31 @@
 use super::*;
 use std::{collections::BTreeMap, sync::mpsc, thread};
 
-pub(super) const DBNAME: &str = "dbname=postgres application_name=spd_update_profile options='-c track_io_timing=on -c track_wal_io_timing=on'";
+pub(super) fn dbname(tail: bool, service: bool) -> String {
+    let durations = if tail {
+        " -c log_min_duration_statement=0 -c log_parameter_max_length=0"
+    } else {
+        ""
+    };
+    let exchanges = if tail && service {
+        " -c pg_spd.log_sampled_exchanges=on"
+    } else {
+        ""
+    };
+    format!(
+        "dbname=postgres application_name=spd_update_profile options='-c track_io_timing=on -c track_wal_io_timing=on{durations}{exchanges}'"
+    )
+}
 const INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Serialize)]
 pub(super) struct Poll {
-    start_us: u64,
-    end_us: u64,
-    events: Vec<String>,
-    pids: Vec<i32>,
+    pub(super) start_us: u64,
+    pub(super) end_us: u64,
+    pub(super) events: Vec<String>,
+    pub(super) pids: Vec<i32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) commands: Vec<String>,
 }
 
 pub(super) fn measured_pids(
@@ -32,15 +48,21 @@ pub(super) fn measured_pids(
 
 pub(super) fn observe<T>(
     mut client: Client,
+    trace_commands: bool,
     run: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Vec<Poll>)> {
     ensure!(client.query_one("SELECT NOT current_setting('track_io_timing')::bool AND NOT current_setting('track_wal_io_timing')::bool", &[])?.try_get::<_,bool>(0)?,
         "only pgbench connections should enable I/O timing");
-    let activity = client.prepare(
-        "SELECT coalesce(wait_event_type || ':' || wait_event, 'no reported wait'), pid
+    let command = if trace_commands {
+        ", CASE WHEN state = 'active' THEN upper(trim(trailing ';' from split_part(query,' ',1))) ELSE 'idle' END"
+    } else {
+        ""
+    };
+    let activity = client.prepare(&format!(
+        "SELECT coalesce(wait_event_type || ':' || wait_event, 'no reported wait'), pid{command}
          FROM pg_stat_activity WHERE backend_type = 'client backend'
          AND datname = current_database() AND application_name = 'spd_update_profile'",
-    )?;
+    ))?;
     thread::scope(|scope| {
         let (end, done) = mpsc::channel::<()>();
         let observer = scope.spawn(move || -> Result<Vec<Poll>> {
@@ -57,6 +79,13 @@ pub(super) fn observe<T>(
                     start_us,
                     end_us,
                     events,
+                    commands: if trace_commands {
+                        rows.iter()
+                            .map(|r| r.try_get(2))
+                            .collect::<Result<_, _>>()?
+                    } else {
+                        vec![]
+                    },
                     pids: rows
                         .iter()
                         .map(|r| r.try_get(1))
@@ -259,6 +288,7 @@ mod tests {
             end_us: b,
             events: vec![event.into(), "no reported wait".into()],
             pids: vec![1, 2],
+            commands: vec![],
         };
         let result = wait_phases(
             &[
