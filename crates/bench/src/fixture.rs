@@ -98,6 +98,7 @@ impl Fixture {
         options: &Options,
         stop: &AtomicBool,
         checkpoint_writes: bool,
+        store_mib: Option<u32>,
     ) -> Result<Client> {
         process::run(
             Command::new(self.bin.join("initdb"))
@@ -183,7 +184,7 @@ impl Fixture {
                         &[],
                     )?
                     .get(0);
-                self.start_service(options, &identity, stop)?;
+                self.start_service(options, &identity, store_mib, stop)?;
                 client.query_one(
                     "SELECT pg_spd_service_ping($1)",
                     &[&self.ipc_path().to_str().context("IPC path")?],
@@ -231,7 +232,17 @@ impl Fixture {
     }
 
     pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
-        let mut client = self.provision_cluster(options, stop, false)?;
+        self.provision_pgbench(options, stop, false, None)
+    }
+
+    pub fn provision_pgbench(
+        &mut self,
+        options: &Options,
+        stop: &AtomicBool,
+        checkpoint_writes: bool,
+        store_mib: Option<u32>,
+    ) -> Result<()> {
+        let mut client = self.provision_cluster(options, stop, checkpoint_writes, store_mib)?;
         process::run(
             self.pgbench().args([
                 "-i",
@@ -368,13 +379,16 @@ impl Fixture {
         &mut self,
         options: &Options,
         identity: &str,
+        store_mib: Option<u32>,
         stop: &AtomicBool,
     ) -> Result<()> {
+        let capacity = store_mib.map(|mib| ["--store-mib".to_owned(), mib.to_string()]);
         process::run(
             Command::new(&options.service)
                 .arg("init")
                 .arg(self.path().join("store"))
-                .arg(identity),
+                .arg(identity)
+                .args(capacity.iter().flatten()),
             &self.output,
             "service-init",
             Duration::from_secs(30),
@@ -387,6 +401,7 @@ impl Fixture {
             .arg(self.path().join("store"))
             .arg(self.ipc_path())
             .arg(identity)
+            .args(capacity.iter().flatten())
             .arg("--max-clients")
             .arg(pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS.to_string())
             .stdin(Stdio::null())

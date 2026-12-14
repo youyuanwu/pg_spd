@@ -1,6 +1,8 @@
 use super::*;
 use postgres::Client;
 
+mod updates;
+
 const ROWS: i32 = 1536;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,7 +21,7 @@ impl Policy {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 struct Counters {
     calls: i64,
     blocks: i64,
@@ -109,7 +111,7 @@ fn measure(
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
-    let mut client = fixture.provision_cluster(options, stop, policy == Policy::Buffered)?;
+    let mut client = fixture.provision_cluster(options, stop, policy == Policy::Buffered, None)?;
     if policy == Policy::Buffered {
         ensure!(
             client
@@ -264,7 +266,7 @@ fn compare_sync_policies() -> Result<()> {
     ])
 }
 
-fn run(policies: &[(Policy, u32)]) -> Result<()> {
+fn probe_options() -> Result<(Options, PathBuf)> {
     let mut options = Cli::try_parse_from([
         "pg_spd_bench",
         "--modes",
@@ -297,6 +299,11 @@ fn run(policies: &[(Policy, u32)]) -> Result<()> {
     fs::create_dir_all(options.output.parent().context("benchmark result parent")?)?;
     fs::create_dir(&options.output)?;
     eprintln!("Checkpoint write results: {}", options.output.display());
+    Ok((options, bin))
+}
+
+fn run(policies: &[(Policy, u32)]) -> Result<()> {
+    let (mut options, bin) = probe_options()?;
     let stop = AtomicBool::new(false);
     for repetition in 1..=3 {
         let mut geometry = None;

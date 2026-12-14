@@ -8,7 +8,7 @@ use std::{
 };
 
 use pg_spd_io::{
-    Server, ServerOptions, file_options, file_runtime, profile::Profile, store_config,
+    DEFAULT_STORE_MIB, Server, ServerOptions, file_runtime, profile::Profile, store_options,
 };
 use pg_spd_protocol::shm;
 use pg_spd_storage::{file::FileBackend, store::PageStore};
@@ -29,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--max-clients N] [--profile-every N --profile-output NEW_FILE] (1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--profile-every N --profile-output NEW_FILE] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -48,11 +48,17 @@ async fn run() -> io::Result<()> {
     let mut profile_output = None;
     let mut seen_max = false;
     let mut seen_profile = false;
+    let mut store_mib = None;
     while let Some(flag) = args.next() {
-        if command != "serve" {
-            return Err(usage());
-        }
         match flag.to_str() {
+            Some("--store-mib") if store_mib.is_none() => {
+                store_mib = Some(
+                    args.next()
+                        .and_then(|value| value.to_str()?.parse::<u32>().ok())
+                        .ok_or_else(usage)?,
+                );
+            }
+            _ if command != "serve" => return Err(usage()),
             Some("--max-clients") if !seen_max => {
                 seen_max = true;
                 options.max_clients = args
@@ -79,8 +85,8 @@ async fn run() -> io::Result<()> {
     {
         return Err(usage());
     }
-    let backend = FileBackend::open(store, file_options())?;
-    let config = store_config(cluster_id);
+    let (config, limits) = store_options(cluster_id, store_mib.unwrap_or(DEFAULT_STORE_MIB))?;
+    let backend = FileBackend::open(store, limits)?;
     match ipc_directory {
         None => {
             PageStore::initialize(backend, config).await?;

@@ -36,21 +36,44 @@ impl Default for ServerOptions {
     }
 }
 
+pub const DEFAULT_STORE_MIB: u32 = 64;
+const RECORDS_PER_MIB: u32 = 64;
+
 pub fn store_config(cluster_id: u64) -> StoreConfig {
     StoreConfig {
         cluster_id,
         page_size: 8192,
         max_relations: 128,
-        journal_records: 4096,
+        journal_records: DEFAULT_STORE_MIB * RECORDS_PER_MIB,
     }
 }
 
 pub fn file_options() -> FileBackendOptions {
     FileBackendOptions {
         allocation_unit: 32768,
-        max_bytes: 64 * 1024 * 1024,
+        max_bytes: u64::from(DEFAULT_STORE_MIB) << 20,
         max_objects: 256,
     }
+}
+
+pub fn store_options(cluster_id: u64, mib: u32) -> io::Result<(StoreConfig, FileBackendOptions)> {
+    if !(1..=512).contains(&mib) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "store capacity must be 1..512 MiB",
+        ));
+    }
+    // The journal size is checked against the persistent header on every open.
+    Ok((
+        StoreConfig {
+            journal_records: mib * RECORDS_PER_MIB,
+            ..store_config(cluster_id)
+        },
+        FileBackendOptions {
+            max_bytes: u64::from(mib) << 20,
+            ..file_options()
+        },
+    ))
 }
 
 pub struct Server {

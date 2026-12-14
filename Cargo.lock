@@ -1110,6 +1110,7 @@ dependencies = [
  "clap",
  "iceoryx2",
  "libc",
+ "pg_spd_io",
  "pg_spd_protocol",
  "postgres",
  "serde",

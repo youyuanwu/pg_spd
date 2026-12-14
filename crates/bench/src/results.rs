@@ -149,6 +149,13 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 pub fn transactions(directory: &Path) -> Result<Transactions> {
+    transactions_observed(directory, |_, _| Ok(()))
+}
+
+pub fn transactions_observed(
+    directory: &Path,
+    mut observe: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Transactions> {
     let mut samples = Vec::new();
     let mut logs = 0;
     for entry in fs::read_dir(directory)? {
@@ -168,15 +175,22 @@ pub fn transactions(directory: &Path) -> Result<Transactions> {
                 columns.len() == 6,
                 "unexpected pgbench transaction log: {line}"
             );
-            let latency: f64 = columns[2]
+            let latency: u64 = columns[2]
                 .parse()
                 .with_context(|| format!("unsuccessful or malformed transaction: {line}"))?;
-            ensure!(latency.is_finite() && latency >= 0.0, "invalid latency");
+            let micros: u64 = columns[5].parse()?;
+            ensure!(micros < 1_000_000, "invalid transaction timestamp");
+            let end = columns[4]
+                .parse::<u64>()?
+                .checked_mul(1_000_000)
+                .and_then(|secs| secs.checked_add(micros))
+                .context("timestamp overflow")?;
             ensure!(
                 samples.len() < 1_000_000,
                 "transaction sample budget exceeded"
             );
-            samples.push(latency / 1000.0);
+            observe(end, latency)?;
+            samples.push(latency as f64 / 1000.0);
         }
     }
     ensure!(
@@ -184,8 +198,17 @@ pub fn transactions(directory: &Path) -> Result<Transactions> {
         "missing transaction samples"
     );
     let summary = fs::read_to_string(directory.join("pgbench.stdout"))?;
-    let processed: usize =
-        field(&summary, "number of transactions actually processed:")?.parse()?;
+    let count = field(&summary, "number of transactions actually processed:")?;
+    let processed: usize = if let Some((actual, expected)) = count.split_once('/') {
+        let actual = actual.parse()?;
+        ensure!(
+            actual == expected.parse::<usize>()?,
+            "incomplete fixed transaction count"
+        );
+        actual
+    } else {
+        count.parse()?
+    };
     let failed: usize = field(&summary, "number of failed transactions:")?
         .split_whitespace()
         .next()

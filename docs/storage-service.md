@@ -38,6 +38,13 @@ opening remain distinct: `serve` never initializes missing/corrupt metadata,
 and repeated `init` fails instead of overwriting storage. The CLI uses 8192-byte
 pages; library users can construct another supported page size.
 
+For a larger or smaller disposable store, pass `--store-mib N` to **both**
+`init` and `serve` (1-512, default 64). This caps aggregate object lengths,
+not resident memory, and provisions 64 journal records per MiB. The persisted
+journal size uniquely identifies the chosen capacity: a different value on
+reopen is an error, not a resize. Omitting the flag opens existing default
+stores without a format change.
+
 `serve --max-clients N` configures 1-128 client ports (default 8). This bounds
 registered connections, not just concurrent requests. Size it for every
 PostgreSQL process that may use external storage, including idle ordinary

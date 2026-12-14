@@ -723,6 +723,64 @@ cargo test --locked -p pg_spd_e2e --test smgr \
     ipc_wait::buffered_checkpoint_recovery_on_either_side_of_barrier -- --exact --ignored
 ```
 
+#### Transaction updates across checkpoints
+
+The fixed-work update diagnostic runs `pgbench -N`: every transaction updates
+one account by a seeded delta, reads it back and inserts a history row. It
+compares native `md`, durable service, and buffered service, each on a fresh
+permanent scale-1 dataset with 4 MiB shared buffers, synchronous commit,
+checksums, fsync, and ordinary local WAL. Run it with the same release
+binaries/environment as `compare_sync_policies`, selecting
+`checkpoint_writes::updates::compare_update_policies`. It runs cases
+sequentially, at 1 and 4 clients, with three rotated repetitions per policy.
+
+Each case has **3,072 transactions total**, one pgbench worker, prepared
+queries, seed 42, no warmup and no service profiling. As the raw transaction
+log passes 20%, 40% and 60% of the fixed work, a separate connection requests
+`CHECKPOINT` while clients keep running. Log buffering and polling make these
+thresholds approximate; timing uses actual request-to-return intervals, not
+the thresholds. Each interval must finish inside the measured workload, flush
+pages and have exactly one successful callback barrier in buffered mode, none
+in durable mode. Extra or missing completed checkpoints invalidate the case.
+This tests explicit checkpoints, not the pacing of automatic checkpoints.
+
+`updates.json` reports overall pgbench TPS, separate final-checkpoint time,
+and completion counts, TPS and p95/p99 latency for transactions **finishing**
+during versus between the three windows. Phase TPS divides completions by
+wall time in that phase, not by the sum of overlapping client latencies.
+`any_overlap` also counts transactions spanning a boundary, so a stall that
+ends just after `CHECKPOINT` returns is not lost. Phase samples differ in size;
+use the counts when interpreting tails. Raw pgbench logs, checkpoint windows,
+resolved settings, binary hashes and SQL counter snapshots are retained.
+After a PostgreSQL restart the probe reconciles history against individual
+account balances, checks row counts, and requires identical balance digests
+across policies and repetitions at each client count.
+
+On the local ext4, assertion-enabled PG19 fixture, all 18 cases completed:
+55,296 transactions, 54 measured checkpoints, no transaction failures, and
+matching balances after restart. Each cell below is the median of three
+per-case measurements (latency in milliseconds), not pooled percentiles.
+
+| Clients | Policy | Overall TPS | During: TPS | During: p95 / p99 | Between: TPS | Between: p95 / p99 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Native md | 561 | 200 | 19.9 / 39.1 | 594 | 2.2 / 5.5 |
+| 1 | Durable service | 254 | 223 | 11.3 / 19.3 | 274 | 9.2 / 15.8 |
+| 1 | Buffered service | 451 | 228 | 3.8 / 94.1 | 471 | 2.6 / 9.1 |
+| 4 | Native md | 1,212 | 381 | 39.1 / 58.1 | 1,466 | 3.3 / 7.7 |
+| 4 | Durable service | 336 | 307 | 30.4 / 42.0 | 376 | 27.6 / 39.8 |
+| 4 | Buffered service | 973 | 598 | 19.9 / 96.2 | 1,068 | 7.3 / 32.8 |
+
+Buffering raised overall update throughput **1.77x** at one client and
+**2.90x** at four, to about **80% of native TPS** in both cases. Including
+the final checkpoint did not change the ranking: median elapsed seconds at
+four clients were 2.74 native, 10.03 durable, and 3.36 buffered. Checkpoint
+windows are shorter with buffering and sample different numbers of completed
+transactions; the higher during-window TPS is not evidence that the buffered
+service has lower tail latency than md. Its four-client p99 was worse both
+during and between checkpoints. Profile foreground relation reads/writes,
+WAL flush waits and stalls at the service barrier separately before attributing
+the remaining gap to IPC or changing the checkpoint write loop.
+
 ### Runner limits and outputs
 
 Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,
@@ -748,8 +806,9 @@ CSV has one row per attempted case; `result.json` includes failure reasons and
 retained fixture paths. A suite manifest starts as incomplete, and failures
 produce a nonzero exit. SIGINT/SIGTERM requests owned cleanup.
 
-Not implemented yet: write workloads, storage capacity configuration, cache-profile
-selection, physical-allocation tracking, point-read query-plan capture, general SQL counter
+Outside the separate fixed-work update diagnostic, the CLI workloads remain
+read-only. Not implemented yet: a general sustained-write runner, cache-profile
+selection, point-read query-plan capture, general SQL counter
 deltas, and detailed lifecycle-barrier timing.
 Missing resource/timing instrumentation is explicitly marked in the manifest.
 SQL statistics are asynchronous snapshots, not exact per-request measurements.
@@ -843,15 +902,15 @@ kernel settings, rebind devices, or stop unrelated processes. Require explicit
 operator authorization for any future dedicated-device hardware experiment.
 Use bounded build concurrency outside measurement and bound monitor/log output.
 
-The current service CLI has fixed limits, not capacity flags:
+The service defaults are unchanged:
 
 | Limit | Current value |
 | --- | --- |
-| Aggregate object capacity | 64 MiB, including metadata and retained objects |
+| Aggregate object capacity | 64 MiB, including metadata and retained objects; `--store-mib` accepts 1-512 |
 | Allocation unit | 32 KiB |
 | Physical objects | 256, including metadata object zero |
 | Relation-fork identities | 128, including tombstones |
-| Journal records | 4,096, without compaction |
+| Journal records | 4,096, without compaction; scales at 64 per configured MiB |
 | Service clients | 8 total, including background/recovery clients |
 | File page workers | 2, plus one housekeeping slot |
 | Payload per request | 256 KiB |
@@ -872,10 +931,17 @@ Disable parallel query in the initial comparison to avoid hidden client demand.
 The read-only runner supports scale 1 and a fresh scale-2 scan fixture under
 these unchanged limits. Provisioning and content/placement checks must succeed
 before timing. Neither size guarantees that a sustained write run fits.
-Before exceeding these validated read-only sizes or running sustained writes, add explicit, bounded service
-capacity/journal configuration, preserve defaults, and validate exact settings
-on reopen. Do not silently enlarge compiled-in limits or shrink the workload.
-If the requested case cannot fit, mark it blocked before timing.
+The fixed-work update probe passes `--store-mib 448` on init and reopen:
+28,672 journal records, without preallocating 448 MiB of data. Before timing
+it checks actual setup object lengths and a conservative journal-record bound
+from routed lifecycle counters against the original 64 MiB / 4,096-record
+setup allowance. It budgets eight further pages and length records per
+transaction for heap, index, history and auxiliary growth. This allowance is
+for this fixed dataset and transaction count, not a guarantee for other
+schemas or an unbounded duration. Disk preflight also reserves space for the
+cluster/WAL and bounded logs. A setup or projection that does not fit blocks
+timing; the service enforces actual capacity throughout the run. Neither path
+silently enlarges limits, shrinks work or reports partial success.
 
 Use the debug/assertion-enabled development PostgreSQL build only for smoke
 validation unless clearly labeled. Publish performance results from a separately

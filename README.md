@@ -32,6 +32,9 @@ probes; `just bench-attribution 32` groups 32 point reads per transaction to
 diagnose transaction-scoped setup costs.
 Use `--workload seq-scan --profile-io-every 64` for [scan throughput,
 read batch sizes, and service concurrency](docs/benchmark-infrastructure.md#sequential-scans-and-batching).
+The [fixed-work update comparison](docs/benchmark-infrastructure.md#transaction-updates-across-checkpoints)
+measures native, durable-service and buffered-service TPS and tail latency
+during and between checkpoints.
 
 ## Setup
 

@@ -78,6 +78,40 @@ const OTHER: RelationId = RelationId {
 };
 const TIMEOUT: Duration = Duration::from_secs(3);
 
+#[test]
+fn cli_capacity_rejects_reconfiguration_before_serving() -> io::Result<()> {
+    let store = tempfile::tempdir()?;
+    let binary = env!("CARGO_BIN_EXE_pg_spd_io");
+    for invalid in ["0", "513"] {
+        let output = Command::new(binary)
+            .arg("init")
+            .arg(store.path())
+            .args(["12345", "--store-mib", invalid])
+            .output()?;
+        assert!(!output.status.success());
+        assert_eq!(fs::read_dir(store.path())?.count(), 0);
+    }
+    let init = Command::new(binary)
+        .arg("init")
+        .arg(store.path())
+        .args(["12345", "--store-mib", "2"])
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let rejected = Command::new(binary)
+        .arg("serve")
+        .arg(store.path())
+        .arg(store.path().join("format/ipc"))
+        .args(["12345", "--store-mib", "1"])
+        .output()?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("configuration differs"));
+    Ok(())
+}
+
 struct Service {
     binary: PathBuf,
     child: Option<Child>,
