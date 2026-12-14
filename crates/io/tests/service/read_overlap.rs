@@ -13,8 +13,8 @@ fn signal(service: &Service, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn measure(clients: usize, same_fork: bool) -> io::Result<Value> {
-    let mut service = Service::configured(3, true)?;
+fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> {
+    let mut service = Service::with_binary(3, true, binary)?;
     let ranges = [
         (MAIN, 0),
         if same_fork {
@@ -102,9 +102,20 @@ fn measure(clients: usize, same_fork: bool) -> io::Result<Value> {
         reads["requests_by_page_count"],
         json!({PAGES.to_string(): REQUESTS})
     );
+    let read = &report["operations"]["read"];
+    let submit = &read["stages"]["worker_queue"];
+    let reap = &report["successful_read_replies"]["exact_128k"]["worker_to_coordinator"];
+    assert_eq!(read["failed"], 0);
+    assert_eq!(read["unfinished"], 0);
+    assert!(read["attempted"].as_u64().expect("sampled reads") > 0);
+    assert_eq!(submit["samples"], read["attempted"]);
+    assert_eq!(reap["samples"], read["attempted"]);
     let mib = (REQUESTS * PAGES * PAGE) as f64 / (1024.0 * 1024.0);
     Ok(json!({
         "clients": clients, "same_fork": same_fork, "reads": reads,
+        "service": binary, "handoff_samples": read["attempted"],
+        "submit_to_worker_ns": submit["total_ns"].as_u64().expect("dispatch total"),
+        "worker_to_coordinator_ns": reap["total_ns"].as_u64().expect("completion total"),
         "seconds": elapsed.as_secs_f64(), "payload_mib_per_second": mib / elapsed.as_secs_f64(),
     }))
 }
@@ -113,13 +124,25 @@ fn measure(clients: usize, same_fork: bool) -> io::Result<Value> {
 #[ignore = "opt-in fixed-work release read-overlap benchmark; see benchmark-infrastructure.md"]
 fn fixed_work_16_page_reads() -> io::Result<()> {
     let mut cases = [(1, true), (2, true), (1, false), (2, false)];
+    let mut binaries = vec![Path::new(env!("CARGO_BIN_EXE_pg_spd_io")).canonicalize()?];
+    if let Some(comparison) = env::var_os("PG_SPD_COMPARE_SERVICE") {
+        let comparison = Path::new(&comparison).canonicalize()?;
+        assert_ne!(
+            comparison, binaries[0],
+            "comparison must be a different service"
+        );
+        binaries.push(comparison);
+    }
     for repetition in 1..=3 {
         for (clients, same_fork) in cases {
-            let mut row = measure(clients, same_fork)?;
-            row["repetition"] = json!(repetition);
-            println!("read_overlap {row}");
+            for binary in &binaries {
+                let mut row = measure(clients, same_fork, binary)?;
+                row["repetition"] = json!(repetition);
+                println!("read_overlap {row}");
+            }
         }
         cases.reverse();
+        binaries.reverse();
     }
     Ok(())
 }

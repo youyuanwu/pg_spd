@@ -79,6 +79,7 @@ const OTHER: RelationId = RelationId {
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Service {
+    binary: PathBuf,
     child: Option<Child>,
     ipc: PathBuf,
     store: PathBuf,
@@ -100,14 +101,18 @@ impl Service {
     }
 
     fn with_capacity(max_clients: usize) -> io::Result<Self> {
-        Self::configured(max_clients, false)
+        Self::with_binary(
+            max_clients,
+            false,
+            Path::new(env!("CARGO_BIN_EXE_pg_spd_io")),
+        )
     }
 
-    fn configured(max_clients: usize, profile: bool) -> io::Result<Self> {
+    fn with_binary(max_clients: usize, profile: bool, binary: &Path) -> io::Result<Self> {
         let directory = TestDirectory::new()?;
         let ipc = directory.ipc().to_path_buf();
         let store = support::private_dir(directory.path(), "store")?;
-        let initialized = Command::new(env!("CARGO_BIN_EXE_pg_spd_io"))
+        let initialized = Command::new(binary)
             .arg("init")
             .arg(&store)
             .arg(IDENTITY.cluster_id.to_string())
@@ -118,6 +123,7 @@ impl Service {
             ));
         }
         let mut service = Self {
+            binary: binary.to_owned(),
             child: None,
             ipc,
             store,
@@ -131,7 +137,7 @@ impl Service {
     fn start(&mut self, profile: bool) -> io::Result<()> {
         assert!(self.child.is_none());
         let log = File::create(self.directory.path().join("service.log"))?;
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pg_spd_io"));
+        let mut command = Command::new(&self.binary);
         command
             .arg("serve")
             .arg(&self.store)

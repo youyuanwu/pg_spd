@@ -409,6 +409,14 @@ payload MiB/s and the service's observed peak queued-plus-submitted and
 submitted-but-not-reaped reads. Case order reverses on alternate repetitions.
 This tests overlapping **independent clients**, not PostgreSQL async scans.
 
+To compare two service builds, set `PG_SPD_COMPARE_SERVICE` to the absolute
+path to a second optimized `pg_spd_io` executable and run the same command.
+Both builds need service profile schema 3. The test pairs the executables in
+each cell and reverses their order on the middle repetition. Rows identify
+the executable and include sampled read counts and nanosecond totals for
+submission-to-worker-start and worker-finish-to-coordinator. Pool each total
+over the corresponding sample count before converting to microseconds.
+
 | Disjoint ranges | 1 client, payload MiB/s | 2 clients, payload MiB/s | Speedup | 2-client peak outstanding / submitted |
 | --- | ---: | ---: | ---: | --- |
 | Same fork | 1,402 | 1,697 | 1.21x | 2 / 1 |
@@ -524,6 +532,55 @@ from -2.7% to +3.7%; on-vs-off changes ranged from -2.8% to +2.6%. Three
 alternating point-read pairs with profiling off gave 7,633 vs 7,557 reads/s
 and the same median p95 (201 us). The runs do not establish a speedup or a
 consistent profiling penalty.
+
+#### Dedicated file workers versus Tokio dispatch
+
+The comparison changed only the service's file-job dispatch: the candidate
+used two long-lived threads, one bounded input channel per worker and a
+bounded completion channel back to the coordinator. As before, only prepared
+jobs and owned buffers crossed threads. Same-fork ordering, lifecycle barriers,
+housekeeping, and ownership of IPC loans did not change.
+
+Both services ran the fixed-work diagnostic above. Per arm and cell: three
+runs of 16,384 verified 128 KiB reads, with 768 timed reads in total. Values
+below are **Tokio / dedicated**; throughput is the median, handoff times are
+pooled means.
+
+| Clients and ranges | Payload MiB/s | Submit to worker (us) | Worker to coordinator (us) | Peak outstanding / submitted (both) |
+| --- | ---: | ---: | ---: | ---: |
+| 1, same fork | 1,407 / 1,372 | 8.51 / 9.16 | 9.34 / 9.84 | 1 / 1 |
+| 1, different forks | 1,413 / 1,406 | 8.57 / 8.99 | 9.36 / 9.28 | 1 / 1 |
+| 2, same fork | 1,801 / 1,757 | 17.88 / 14.72 | 8.98 / 9.53 | 2 / 1 |
+| 2, different forks | 1,876 / 1,814 | 16.32 / 13.21 | 11.82 / 11.37 | 2 / 2 |
+
+With two independent clients, dedicated workers reduced submission latency by
+about 3 us, but did not increase median verified throughput. With one client
+neither handoff improved consistently. These are warm-file wall times, not
+isolated kernel scheduling costs or device timings.
+
+For the SQL check, three paired release runs used identical PostgreSQL,
+direct-scatter extension and runner binaries; only the service changed
+(`7498535d15` Tokio, `d18198cbcc` dedicated). Profiling was off. The order
+reversed in pair two. Scans used the restarted scale-2, 16 MiB buffer fixture
+with a 16-page limit, 20 s warmup and 10 s measurement. Point reads used the
+default scale-1 fixture, 2 s warmup and 10 s measurement.
+
+| Median | Tokio | Dedicated |
+| --- | ---: | ---: |
+| 1-client scan, logical MiB/s | 1,320 | 1,323 |
+| 2-client scan, logical MiB/s | 1,704 | 1,593 |
+| Point reads/s | 7,790 | 7,724 |
+| Point-read p95 (us) | 198 | 196 |
+
+At one client, the arms both read 9.876 MiB/scan and averaged 14.57 pages
+per callback (medians). Paired throughput changes were -0.1%, +5.5%, and
+-1.7%: no repeatable gain. The two-client candidate was slower in every pair,
+but also read more (5.303 vs 5.139 MiB/scan) in smaller batches (8.42 vs
+9.75 pages/call). That is an end-to-end observation, **not** a fixed-I/O
+dispatch penalty. Keep Tokio dispatch: lower sampled submission latency alone
+did not justify a second worker implementation. The local run retained its
+fixed-work rows, SQL manifests and prototype patch under
+`.pgrx/bench-results/worker-dispatch/`; the dedicated pool is not in the service.
 
 ### Runner limits and outputs
 
