@@ -87,11 +87,14 @@ fn enqueue(
     header.request_id = 1;
     if !matches!(
         operation,
-        Operation::Hello | Operation::Ping | Operation::Sync
+        Operation::Hello | Operation::Ping | Operation::Sync | Operation::CheckpointSyncWithReads
     ) {
         header.relation = Some(relation);
     }
-    if matches!(operation, Operation::Read | Operation::Write) {
+    if matches!(
+        operation,
+        Operation::Read | Operation::Write | Operation::BufferedWrite
+    ) {
         header.count = 1;
     }
     enqueue_header(owner, client, header, payload)
@@ -239,6 +242,130 @@ fn completion(pending: &shm::Pending) -> io::Result<Header> {
 
 fn status(pending: &shm::Pending) -> io::Result<Status> {
     Ok(completion(pending)?.status)
+}
+
+#[test]
+fn checkpoint_drains_earlier_writes_allows_stable_reads_and_orders_later_writes() -> io::Result<()>
+{
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let clients = (0..4)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = Arc::new(Gate::default());
+        let checkpoint = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![first.clone(), checkpoint.clone()]);
+        let (started, starts) = mpsc::channel();
+        owner.io_hook = Some(Arc::new(move |h| match h.operation {
+            Operation::BufferedWrite => first.wait(),
+            Operation::CheckpointSyncWithReads => {
+                started.send(()).unwrap();
+                checkpoint.wait();
+            }
+            _ => {}
+        }));
+        let before = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::BufferedWrite,
+            MAIN,
+            &[37; PAGE],
+        )?;
+        let sync = enqueue(
+            &mut owner,
+            &clients[1],
+            2,
+            Operation::CheckpointSyncWithReads,
+            MAIN,
+            &[],
+        )?;
+        let early = enqueue(&mut owner, &clients[2], 3, Operation::Read, MAIN, &[])?;
+        let after = enqueue(
+            &mut owner,
+            &clients[3],
+            4,
+            Operation::Write,
+            MAIN,
+            &[49; PAGE],
+        )?;
+        owner.schedule()?;
+        assert!(owner.lifecycle.is_none());
+        release.0[0].release();
+        finish_one(&mut owner).await?;
+        assert_eq!(status(&before)?, Status::Ok);
+        drop(before);
+        owner.schedule()?;
+        starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+        finish_one(&mut owner).await?;
+        let response = early.receive().map_err(io::Error::other)?.unwrap();
+        assert_eq!(decode_message(response.payload())?.payload, vec![37; PAGE]);
+        let later = enqueue(&mut owner, &clients[0], 1, Operation::Read, MAIN, &[])?;
+        owner.schedule()?;
+        assert!(owner.active.is_empty());
+        for pending in [&sync, &after, &later] {
+            assert!(pending.receive().map_err(io::Error::other)?.is_none());
+        }
+        release.0[1].release();
+        let result = (&mut owner.lifecycle.as_mut().unwrap().task).await;
+        owner.finish_lifecycle(result)?;
+        owner.run(Arc::new(AtomicBool::new(true))).await?;
+        assert_eq!(status(&sync)?, Status::Ok);
+        assert_eq!(status(&after)?, Status::Ok);
+        let response = later.receive().map_err(io::Error::other)?.unwrap();
+        assert_eq!(decode_message(response.payload())?.payload, vec![49; PAGE]);
+        Ok(())
+    })
+}
+
+#[test]
+fn lost_checkpoint_worker_fences_an_outstanding_read() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let clients = (0..2)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let read_started = Arc::new(Gate::default());
+        let finish_read = Arc::new(Gate::default());
+        let release = ReleaseOnDrop(vec![read_started.clone(), finish_read.clone()]);
+        owner.io_hook = Some(Arc::new(move |h| match h.operation {
+            Operation::CheckpointSyncWithReads => {
+                read_started.wait();
+                panic!("injected checkpoint worker failure");
+            }
+            Operation::Read => {
+                read_started.release();
+                finish_read.wait();
+            }
+            _ => {}
+        }));
+        let sync = enqueue(
+            &mut owner,
+            &clients[0],
+            1,
+            Operation::CheckpointSyncWithReads,
+            MAIN,
+            &[],
+        )?;
+        let read = enqueue(&mut owner, &clients[1], 2, Operation::Read, MAIN, &[])?;
+        owner.schedule()?;
+        tokio::time::timeout(TIMEOUT, async {
+            while !owner.lifecycle.as_ref().unwrap().task.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(io::Error::other)?;
+        release.0[1].release();
+        finish_one(&mut owner).await?;
+        let result = (&mut owner.lifecycle.as_mut().unwrap().task).await;
+        assert!(owner.finish_lifecycle(result).is_err());
+        assert_eq!(status(&sync)?, Status::Fenced);
+        assert_eq!(status(&read)?, Status::Fenced);
+        Ok(())
+    })
 }
 
 #[test]

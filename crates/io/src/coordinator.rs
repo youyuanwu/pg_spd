@@ -13,7 +13,7 @@ use pg_spd_protocol::{Frame, Header, Operation, Status, decode_message, shm};
 use pg_spd_storage::{
     PageIo,
     file::{FileBackend, FileIo, WriteTimings},
-    store::file_growth::{FinishedGrowth, GrowthRead, GrowthReads},
+    store::file_barrier::{BarrierOp, BarrierRead, BarrierReads, FinishedBarrier},
     store::{IoTicket, PageStore},
 };
 use tokio::{
@@ -61,19 +61,19 @@ struct Active {
 
 enum PageJob {
     Normal(FileIo),
-    GrowthRead(GrowthRead),
+    BarrierRead(BarrierRead),
 }
 
 enum Returned {
     Whole(PageStore<FileBackend>),
-    Growth(FinishedGrowth),
+    Barrier(FinishedBarrier),
 }
 
 impl Returned {
-    fn restore(self, reads: Option<GrowthReads>) -> io::Result<PageStore<FileBackend>> {
+    fn restore(self, reads: Option<BarrierReads>) -> io::Result<PageStore<FileBackend>> {
         match (self, reads) {
             (Self::Whole(store), None) => Ok(store),
-            (Self::Growth(growth), Some(reads)) => growth.resume(reads),
+            (Self::Barrier(barrier), Some(reads)) => barrier.resume(reads),
             _ => Err(io::Error::other("lifecycle ownership mismatch")),
         }
     }
@@ -86,7 +86,7 @@ struct Lifecycle {
     header: Header,
     trace_start: Option<Instant>,
     sync_dirty_objects: Option<usize>,
-    reads: Option<GrowthReads>,
+    reads: Option<BarrierReads>,
     task: JoinHandle<LifecycleResult>,
 }
 
@@ -261,33 +261,7 @@ impl Coordinator {
                 }
                 result = async { (&mut self.lifecycle.as_mut().expect("lifecycle job").task).await },
                     if self.lifecycle.is_some() && self.active.is_empty() => {
-                    let lifecycle = self.lifecycle.take().expect("lifecycle job");
-                    match result {
-                        Ok((returned, mut response, worker)) => {
-                            let store = returned.restore(lifecycle.reads)?;
-                            if store.is_fenced() && response.header.status == Status::Ok {
-                                response = Frame::error(lifecycle.header, Status::Fenced,"store fenced during growth");
-                            }
-                            self.store = Some(store);
-                            if let Some(start) = lifecycle.trace_start
-                                && let Some(profile) = &self.profile
-                                && profile.started.load(Ordering::Relaxed)
-                                && let Some(trace) = &profile.read_trace
-                            {
-                                let end = Instant::now();
-                                let growth = self.store.as_mut().expect("restored store").take_growth_profile()
-                                    .filter(|_| response.header.status == Status::Ok);
-                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), end, growth, lifecycle.sync_dirty_objects)?;
-                            }
-                            self.respond(&lifecycle.request, &response);
-                        }
-                        Err(error) => {
-                            self.respond(&lifecycle.request, &Frame::error(
-                                lifecycle.header, Status::Fenced, "lifecycle worker failed; reopen for recovery",
-                            ));
-                            return Err(io::Error::other(format!("lifecycle worker failed: {error}")));
-                        }
-                    }
+                    self.finish_lifecycle(result)?;
                 }
                 result = async { self.housekeeping.as_mut().expect("cleanup job").await },
                     if self.housekeeping.is_some() => {
@@ -302,6 +276,49 @@ impl Coordinator {
                 _ = tick.tick() => {}
             }
         }
+    }
+
+    fn finish_lifecycle(&mut self, result: Result<LifecycleResult, JoinError>) -> io::Result<()> {
+        let lifecycle = self.lifecycle.take().expect("lifecycle job");
+        let (returned, mut response, worker) = result.map_err(|error| {
+            self.respond(
+                &lifecycle.request,
+                &Frame::error(
+                    lifecycle.header,
+                    Status::Fenced,
+                    "lifecycle worker failed; reopen for recovery",
+                ),
+            );
+            io::Error::other(format!("lifecycle worker failed: {error}"))
+        })?;
+        let store = self.store.insert(returned.restore(lifecycle.reads)?);
+        if store.is_fenced() && response.header.status == Status::Ok {
+            response = Frame::error(
+                lifecycle.header,
+                Status::Fenced,
+                "store fenced during lifecycle barrier",
+            );
+        }
+        if let Some(start) = lifecycle.trace_start
+            && let Some(profile) = &self.profile
+            && profile.started.load(Ordering::Relaxed)
+            && let Some(trace) = &profile.read_trace
+        {
+            let end = Instant::now();
+            let growth = store
+                .take_growth_profile()
+                .filter(|_| response.header.status == Status::Ok);
+            trace.lifecycle(
+                response.header,
+                start,
+                worker.expect("traced lifecycle"),
+                end,
+                growth,
+                lifecycle.sync_dirty_objects,
+            )?;
+        }
+        self.respond(&lifecycle.request, &response);
+        Ok(())
     }
 
     fn start_cleanup(&mut self) {
@@ -380,7 +397,7 @@ impl Coordinator {
         if let Some(lifecycle) = &self.lifecycle {
             if lifecycle.reads.is_some() && !lifecycle.task.is_finished() && self.active.is_empty()
             {
-                self.schedule_growth_read()?;
+                self.schedule_barrier_read()?;
             }
             return Ok(());
         }
@@ -445,16 +462,21 @@ impl Coordinator {
                                 }))
                     })
                     .map(|_| Instant::now());
-                let parallel = self.growth_reads
+                let parallel_growth = self.growth_reads
                     && matches!(header.operation, Operation::Extend | Operation::ZeroExtend);
-                if parallel && let Err(error) = crate::validate_growth(store, header) {
+                let parallel =
+                    parallel_growth || header.operation == Operation::CheckpointSyncWithReads;
+                if parallel_growth && let Err(error) = crate::validate_growth(store, header) {
                     self.respond(&queued.request, &failure(header, &error, store.is_fenced()));
                     continue;
                 }
                 let mut store = self.store.take().expect("exclusive lifecycle store");
                 let sync_dirty_objects = (trace_start.is_some()
-                    && header.operation == Operation::Sync)
-                    .then(|| store.dirty_objects());
+                    && matches!(
+                        header.operation,
+                        Operation::Sync | Operation::CheckpointSyncWithReads
+                    ))
+                .then(|| store.dirty_objects());
                 if trace_start.is_some()
                     && self.profile.as_ref().is_some_and(|p| p.window_open())
                     && matches!(header.operation, Operation::Extend | Operation::ZeroExtend)
@@ -465,8 +487,18 @@ impl Coordinator {
                 }
                 let runtime = tokio::runtime::Handle::current();
                 let (task, reads) = if parallel {
-                    let (growth, reads) =
-                        store.into_file_growth(header.relation.expect("validated growth"))?;
+                    let op = if parallel_growth {
+                        BarrierOp::Grow {
+                            relation: header.relation.expect("validated growth"),
+                            block: header.block,
+                            count: header.count,
+                            pages: (header.operation == Operation::Extend)
+                                .then_some(queued.frame.payload),
+                        }
+                    } else {
+                        BarrierOp::CheckpointSync
+                    };
+                    let (barrier, reads) = store.into_readable_barrier(op)?;
                     #[cfg(test)]
                     let hook = self.io_hook.clone();
                     (
@@ -476,14 +508,7 @@ impl Coordinator {
                             if let Some(hook) = hook {
                                 hook(header);
                             }
-                            let (finished, result) = runtime.block_on(
-                                growth.run(
-                                    header.block,
-                                    header.count,
-                                    (header.operation == Operation::Extend)
-                                        .then_some(queued.frame.payload.as_slice()),
-                                ),
-                            );
+                            let (finished, result) = runtime.block_on(barrier.run());
                             let worker = start.map(|s| (s, Instant::now()));
                             let response = match result {
                                 Ok(()) => Frame {
@@ -492,7 +517,7 @@ impl Coordinator {
                                 },
                                 Err(error) => failure(header, &error, finished.is_fenced()),
                             };
-                            (Returned::Growth(finished), response, worker)
+                            (Returned::Barrier(finished), response, worker)
                         }),
                         Some(reads),
                     )
@@ -519,7 +544,7 @@ impl Coordinator {
                     task,
                 });
                 if parallel {
-                    self.schedule_growth_read()?;
+                    self.schedule_barrier_read()?;
                 }
                 return Ok(());
             }
@@ -576,9 +601,9 @@ impl Coordinator {
         Ok(())
     }
 
-    fn schedule_growth_read(&mut self) -> io::Result<()> {
-        let lifecycle = self.lifecycle.as_ref().expect("growth");
-        let reads = lifecycle.reads.as_ref().expect("growth view");
+    fn schedule_barrier_read(&mut self) -> io::Result<()> {
+        let lifecycle = self.lifecycle.as_ref().expect("barrier");
+        let reads = lifecycle.reads.as_ref().expect("barrier read view");
         // Never pass a write, control, or another lifecycle request. Deferred reads
         // on the same fork retain their original queue order.
         let mut deferred = Vec::new();
@@ -600,7 +625,7 @@ impl Coordinator {
                     q.admitted,
                     selected,
                     None,
-                    PageJob::GrowthRead(job),
+                    PageJob::BarrierRead(job),
                 );
             }
             deferred.push(relation);
@@ -631,7 +656,7 @@ impl Coordinator {
                 (sampled && header.operation != Operation::Read).then(WriteTimings::default);
             let result = match io {
                 PageJob::Normal(io) => io.execute_with_write_timings(write.as_mut()),
-                PageJob::GrowthRead(read) => read.execute(),
+                PageJob::BarrierRead(read) => read.execute(),
             };
             JobResult {
                 result,
@@ -672,7 +697,7 @@ impl Coordinator {
                     self.lifecycle
                         .as_ref()
                         .and_then(|l| l.reads.as_ref())
-                        .expect("growth scope")
+                        .expect("barrier read scope")
                         .fence();
                 }
                 (
@@ -702,9 +727,9 @@ impl Coordinator {
                 .lifecycle
                 .as_ref()
                 .and_then(|l| l.reads.as_ref())
-                .expect("growth scope");
+                .expect("barrier read scope");
             if reads.is_fenced() {
-                (Err(io::Error::other("growth scope fenced")), true)
+                (Err(io::Error::other("barrier read scope fenced")), true)
             } else {
                 (job.result, false)
             }

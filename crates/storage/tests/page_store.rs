@@ -10,6 +10,7 @@ use std::{
 };
 
 use futures_executor::block_on;
+use pg_spd_storage::store::file_barrier::BarrierOp;
 use pg_spd_storage::{
     ObjectId, PageIo, StorageBackendOps,
     file::{FileBackend, FileBackendOptions},
@@ -83,8 +84,13 @@ fn growth_profile_separates_allocation_hits_gap_writes_and_both_sync_sets() -> i
             store.complete_io(ticket, job.execute())?;
 
             store.start_growth_profile(Some(4))?;
-            let (growth, reads) = store.into_file_growth(MAIN)?;
-            let (done, result) = growth.run(4, 1, Some(&[29; PAGE])).await;
+            let (growth, reads) = store.into_readable_barrier(BarrierOp::Grow {
+                relation: MAIN,
+                block: 4,
+                count: 1,
+                pages: Some(vec![29; PAGE]),
+            })?;
+            let (done, result) = growth.run().await;
             result?;
             let mut store = done.resume(reads)?;
             let t = store.take_growth_profile().expect("traced payload growth");
@@ -149,12 +155,18 @@ fn growth_read_leases_check_eof_and_fence_on_uncertain_growth_or_lost_owner() ->
             store.create(relation, OperationMode::Normal).await?;
             store.extend(relation, 0, &[73; PAGE]).await?;
         }
-        let (growth, reads) = store.into_file_growth(MAIN)?;
+        let grow = |count| BarrierOp::Grow {
+            relation: MAIN,
+            block: 1,
+            count,
+            pages: None,
+        };
+        let (growth, reads) = store.into_readable_barrier(grow(300))?;
         assert!(reads.prepare(MAIN, 0, 1).is_none());
         assert!(reads.prepare(OTHER, 1, 1).is_none());
         assert!(reads.prepare(OTHER, u32::MAX, 2).is_none());
         let outstanding = reads.prepare(OTHER, 0, 1).expect("committed page");
-        let (done, result) = growth.run(1, 300, None).await;
+        let (done, result) = growth.run().await;
         assert_error(result, ErrorKind::StorageFull);
         assert!(reads.is_fenced());
         assert!(outstanding.execute().is_err());
@@ -163,7 +175,7 @@ fn growth_read_leases_check_eof_and_fence_on_uncertain_growth_or_lost_owner() ->
         let store =
             PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
         assert_eq!(store.nblocks(MAIN)?, 1);
-        let (growth, reads) = store.into_file_growth(MAIN)?;
+        let (growth, reads) = store.into_readable_barrier(grow(1))?;
         let job = reads.prepare(OTHER, 0, 1).expect("live unrelated fork");
         drop(growth);
         assert!(job.execute().is_err());
@@ -172,9 +184,9 @@ fn growth_read_leases_check_eof_and_fence_on_uncertain_growth_or_lost_owner() ->
 
         let store =
             PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
-        let (growth, reads) = store.into_file_growth(MAIN)?;
+        let (growth, reads) = store.into_readable_barrier(grow(1))?;
         let job = reads.prepare(OTHER, 0, 1).unwrap();
-        let (done, result) = growth.run(1, 1, None).await;
+        let (done, result) = growth.run().await;
         result?;
         assert!(
             done.resume(reads).is_err(),

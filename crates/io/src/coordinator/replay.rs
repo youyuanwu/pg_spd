@@ -66,7 +66,7 @@ fn pattern(ordinal: usize, page: usize) -> u64 {
 fn apply(image: &mut Image, h: Header, ordinal: Option<usize>) -> io::Result<(u32, Vec<u64>)> {
     if matches!(
         h.operation,
-        Operation::Hello | Operation::Ping | Operation::Sync
+        Operation::Hello | Operation::Ping | Operation::Sync | Operation::CheckpointSyncWithReads
     ) {
         return Ok((0, vec![]));
     }

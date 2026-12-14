@@ -1051,6 +1051,42 @@ The gap also exists between checkpoints: 1,160 vs 1,481 TPS and 26.50 vs
 These are fixed-work, four-client `pgbench -N` results, not estimates of
 production throughput, scan performance, or pure IPC overhead.
 
+#### Serving foreground reads during checkpoint sync
+
+Select `checkpoint_writes::updates::checkpoint_read_comparison` with the
+release test command above (no upstream install needed). Both arms use
+buffered writes, scoped growth syncs, and exclusive growth. Only the
+experimental arm enables `pg_spd.checkpoint_read_overlap`. The probe
+alternates the two arms over three repetitions with profiling off, then
+repeats in separate traced fixtures. Performance is measured on the
+unprofiled runs, including the final checkpoint. In each enabled trace, at
+least one foreground read must be selected and replied to *within* the
+checkpointer's sync worker interval; selection during an ordinary sync or
+any other lifecycle operation is rejected.
+
+| Four clients, profiling off (median of three cases) | Exclusive checkpoint | Read overlap |
+| --- | ---: | ---: |
+| TPS | 983 | 1,029 |
+| Overall transaction p95 / p99, ms | 7.79 / 37.57 | 8.10 / 40.37 |
+| p99 for transactions finishing during a checkpoint, ms | 114.53 | 85.68 |
+| Final checkpoint alone, ms | 177 | 179 |
+| Transactions plus final checkpoint, s | 3.333 | 3.197 |
+
+At least one read completed inside each enabled run's checkpoint work:
+25, 33 and 36 foreground replies across the three traced runs, versus none
+in the controls. The median mean service read queue fell from 528 to
+241 us/read; the part overlapping checkpointer sync fell from 0.295 to
+0.048 ms/transaction. TPS and total time improved in each of the three
+unprofiled pairs. All 12 cases reconciled after restart (36,864 updates,
+36 requested in-workload checkpoints).
+
+Overlap removed a measured source of queueing, but not the overall tail:
+unprofiled TPS rose 4.7% by the medians and total time fell 4.1%, while
+overall p99 did not improve (individual run ranges overlapped). The traced
+TPS medians were essentially unchanged. This is not a new comparison with
+vanilla PG. Keep the option off by default; the data do not support
+loosening any more ordering constraints to improve overall p99.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

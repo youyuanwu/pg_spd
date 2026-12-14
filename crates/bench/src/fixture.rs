@@ -37,6 +37,7 @@ pub struct Fixture {
     pub trace_reads: bool,
     pub growth_reads: bool,
     pub scoped_growth_sync: bool,
+    pub checkpoint_read_overlap: bool,
     pub capture_requests: bool,
 }
 
@@ -71,6 +72,7 @@ impl Fixture {
             trace_reads: false,
             growth_reads: false,
             scoped_growth_sync: false,
+            checkpoint_read_overlap: false,
             capture_requests: false,
         };
         for name in ["socket", "tablespace", "store"] {
@@ -206,6 +208,9 @@ impl Fixture {
                 client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
                 if checkpoint_writes {
                     client.batch_execute("ALTER SYSTEM SET pg_spd.checkpoint_writes = on")?;
+                }
+                if self.checkpoint_read_overlap {
+                    client.batch_execute("ALTER SYSTEM SET pg_spd.checkpoint_read_overlap = on")?;
                 }
                 if options.profile_io_every > 0 {
                     client.batch_execute(&format!(

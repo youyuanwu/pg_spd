@@ -274,6 +274,11 @@ impl<W: shm::Wait> Client<W> {
             .map(|_| ())
     }
 
+    pub fn checkpoint_sync_with_reads(&mut self) -> io::Result<()> {
+        self.exchange(self.header(Operation::CheckpointSyncWithReads, None), &[])
+            .map(|_| ())
+    }
+
     pub fn create(&mut self, relation: RelationId, mode: OperationMode) -> io::Result<()> {
         let mut header = self.header(Operation::Create, Some(relation));
         header.mode = mode;

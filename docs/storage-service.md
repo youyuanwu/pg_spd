@@ -227,7 +227,7 @@ Before PostgreSQL can finish **each** checkpoint or recovery restartpoint,
 the hook issues a synchronous, store-wide `Sync` to the bound owner, even if
 the checkpointer did not write any routed buffers itself. This covers earlier
 foreground and background writes without a backend-local dirty list. The
-coordinator drains preceding file jobs and holds later jobs behind that
+coordinator drains preceding file jobs and by default holds later jobs behind that
 barrier; only dirty objects and a changed namespace need filesystem sync.
 The hook does not change WAL flush ordering, WAL commit acknowledgement, or
 turn buffered writes into an atomic group. A lost owner, failed fsync, timeout
@@ -235,6 +235,17 @@ or ambiguous reply is not success; the existing fence and PostgreSQL
 data-sync error severity apply. Never switch modes to bypass a failed
 checkpoint. Switch after clean shutdown; after an unclean stop use the same
 store and mode for controlled recovery before changing configuration.
+
+With `pg_spd.checkpoint_read_overlap=on` (restart required, off by default),
+the checkpoint hook instead sends `CheckpointSyncWithReads`. This requires
+`pg_spd.checkpoint_writes=on` and matching service and extension binaries.
+It performs the same store-wide barrier, but while the worker syncs, the
+coordinator may serve one read at a time from already-open files within
+committed EOF. A read cannot pass a queued write or control request. No
+mutation or metadata lookup runs during the barrier, and checkpoint success
+still requires the sync to succeed and outstanding reads to be accounted for.
+The read view shares the worker's failure fence. Ordinary `Sync` requests,
+including immediate-sync and register-sync, remain strictly exclusive.
 
 Clients are created lazily, only after fork and on first external-storage I/O.
 Each PostgreSQL process retains at most one successful client until process
@@ -427,7 +438,8 @@ growing object, journal, other objects, and directory. These are elapsed
 times, not bytes flushed or device service times. A failed operation does not
 publish a successful growth breakdown; its lifecycle status remains visible.
 Ordinary runs do not allocate a growth probe or take these timestamps.
-Schema 9 adds `sync_dirty_objects` to traced `Sync` spans. This is the dirty
+Schema 9 adds `sync_dirty_objects` to traced store-wide sync spans (including
+`CheckpointSyncWithReads` when requested). This is the dirty
 file count at dispatch after earlier jobs drained. On success each such file
 was synced; it is not a byte count and does not include directory sync.
 For a disposable store served from initialization, `--capture-requests NEW_FILE`
@@ -606,10 +618,11 @@ executing storage; well-formed failing requests receive explicit status/diagnost
 | 10 Drop | Relation and mode / empty result |
 | 11 Sync | No range/body / empty result after a real barrier |
 | 12 BufferedWrite | Same shape as Write / empty result after writing; caller owes a successful Sync |
+| 13 CheckpointSyncWithReads | Same durability and response as Sync, but eligible reads may complete before the barrier |
 
-The new wire-v2 tag is appended; tag 6 still means durable `Write`. Use
-matching binaries for the prototype. An older service cannot interpret tag
-12 as a durable or buffered success; there is no fallback or retry.
+Tags 12 and 13 are appended; tag 6 still means durable `Write`, and tag 11
+still means exclusive `Sync`. Use matching binaries for the prototype. An
+older service cannot report success for an unknown tag; there is no fallback or retry.
 
 Growth's 256 KiB work limit includes zero-initialized gaps, not just supplied
 pages. Larger operations must be split deliberately by the caller. Status tags

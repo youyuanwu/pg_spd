@@ -90,6 +90,7 @@ pub enum Operation {
     Drop = 11,
     Sync = 12,
     BufferedWrite = 13,
+    CheckpointSyncWithReads = 14,
 }
 
 impl Operation {
@@ -207,7 +208,10 @@ impl Header {
         }
         let global = matches!(
             self.operation,
-            Operation::Hello | Operation::Ping | Operation::Sync
+            Operation::Hello
+                | Operation::Ping
+                | Operation::Sync
+                | Operation::CheckpointSyncWithReads
         );
         if global != self.relation.is_none() {
             return Err(invalid("operation has an invalid relation target"));

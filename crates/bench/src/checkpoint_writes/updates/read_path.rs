@@ -36,8 +36,8 @@ fn stages(r: &TracedRead) -> Result<[u64; 6]> {
 fn kind(l: &LifecycleSpan, checkpointer: u64) -> usize {
     match l.operation.as_str() {
         "Extend" | "ZeroExtend" => 0,
-        "Sync" if l.client_id == checkpointer => 1,
-        "Sync" => 2,
+        "Sync" | "CheckpointSyncWithReads" if l.client_id == checkpointer => 1,
+        "Sync" | "CheckpointSyncWithReads" => 2,
         _ => 3,
     }
 }
@@ -84,6 +84,7 @@ pub(super) fn summarize(
     policy: Policy,
 ) -> Result<()> {
     let growth_reads = policy == Policy::BufferedGrowthReads;
+    let checkpoint_reads = policy == Policy::BufferedCheckpointReads;
     let mut service: Value = serde_json::from_slice(&fs::read(out.join("service-profile.json"))?)?;
     let trace: ReadTrace = serde_json::from_value(service["read_trace"].take())
         .context("missing service read trace")?;
@@ -127,6 +128,11 @@ pub(super) fn summarize(
         last = l.released_ns;
         operations[kind(l, checkpointer)] += 1;
         ensure!(
+            (l.operation == "CheckpointSyncWithReads")
+                == (checkpoint_reads && kind(l, checkpointer) == 1),
+            "unexpected read-permitting checkpoint barrier"
+        );
+        ensure!(
             kind(l, checkpointer) != 0 || l.fork.is_some(),
             "missing fork for growth span"
         );
@@ -137,12 +143,7 @@ pub(super) fn summarize(
     );
     write_json(
         &out.join("growth-cost.json"),
-        &growth_cost::summarize(
-            &trace.lifecycle,
-            tx,
-            checkpointer,
-            policy == Policy::BufferedScopedGrowth,
-        )?,
+        &growth_cost::summarize(&trace.lifecycle, tx, checkpointer, policy.scoped_growth())?,
     )?;
     let mut all = [0; 6];
     let mut foreground = [0; 6];
@@ -153,6 +154,7 @@ pub(super) fn summarize(
     let mut pages = 0u64;
     let mut queue_ms = Vec::new();
     let mut replies_during_growth = 0;
+    let mut replies_during_checkpoint = 0;
     for r in &trace.reads {
         let ns = stages(r)?;
         for (sum, t) in all.iter_mut().zip(ns) {
@@ -168,11 +170,16 @@ pub(super) fn summarize(
             .find(|l| l.selected_ns <= r.selected_ns && r.selected_ns < l.released_ns)
         {
             ensure!(
-                growth_reads && kind(l, checkpointer) == 0 && Some(r.fork) != l.fork,
+                (growth_reads && kind(l, checkpointer) == 0 && Some(r.fork) != l.fork)
+                    || (checkpoint_reads && l.operation == "CheckpointSyncWithReads"),
                 "read selected across a forbidden lifecycle boundary"
             );
             if l.worker_started_ns <= r.selected_ns && r.replied_ns < l.worker_finished_ns {
-                replies_during_growth += 1;
+                if l.operation == "CheckpointSyncWithReads" {
+                    replies_during_checkpoint += 1;
+                } else {
+                    replies_during_growth += 1;
+                }
             }
         }
         pages += u64::from(r.pages);
@@ -221,6 +228,10 @@ pub(super) fn summarize(
         !growth_reads || replies_during_growth > 0,
         "no foreground read completed while a growth worker ran"
     );
+    ensure!(
+        !checkpoint_reads || replies_during_checkpoint > 0,
+        "no foreground read completed while a checkpoint sync worker ran"
+    );
     let metrics = |ns: u64| {
         json!({"total_ns":ns, "us_per_read":ns as f64 / (1000. * count as f64),
         "ms_per_transaction":ns as f64 / (1e6 * tx as f64)})
@@ -238,6 +249,7 @@ pub(super) fn summarize(
         &json!({
             "foreground_reads":count,"other_reads":samples-count as u64,"foreground_pages":pages,
             "replies_during_growth_worker":replies_during_growth,
+            "replies_during_checkpoint_worker":replies_during_checkpoint,
             "reads_by_pgbench_pid":by_pid,"checkpointer_pid":checkpointer,"stages":stages,
             "total":metrics(foreground.iter().sum()),"queue_overlap":holds,
             "growth_overlap_by_read_fork":growth,

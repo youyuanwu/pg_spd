@@ -63,12 +63,18 @@ impl FileBackend {
             .count()
     }
 
-    pub(crate) fn growth_read_handles(&self) -> (Arc<File>, Arc<AtomicBool>) {
+    pub(crate) fn barrier_read_handles(&self) -> (Arc<File>, Arc<AtomicBool>) {
         (self._lock.clone(), self.failed.clone())
     }
 
     pub(crate) fn cached_file(&self, id: ObjectId) -> Option<Arc<File>> {
         self.objects.get(&id)?.file.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_unsyncable_file(&mut self, id: ObjectId) -> io::Result<()> {
+        self.object(id)?.file = Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+        Ok(())
     }
 
     /// Open or initialize an existing private directory, taking a nonblocking
@@ -703,8 +709,7 @@ mod tests {
                     backend.ensure_capacity(id, 4096).await?;
                 }
                 backend.barrier().await?;
-                backend.object(bad)?.file =
-                    Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+                backend.inject_unsyncable_file(bad)?;
                 for id in [target, other] {
                     backend.write_at(id, 0, &[73]).await?;
                 }
@@ -758,8 +763,7 @@ mod tests {
             for close in [false, true] {
                 let mut backend = FileBackend::open(directory.path(), options)?;
                 backend.barrier().await?;
-                backend.object(id)?.file =
-                    Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+                backend.inject_unsyncable_file(id)?;
                 backend.prepare_io(id, 0, write(37))?.execute()?;
                 let result = if close {
                     backend.close_object(id).await
@@ -819,8 +823,7 @@ mod tests {
             job.execute()?;
             let mut backend = FileBackend::open(directory.path(), options)?;
             // A positional write to /dev/null succeeds, but syncing it does not.
-            backend.object(id)?.file =
-                Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+            backend.inject_unsyncable_file(id)?;
             let job = backend.prepare_io(id, 0, PageIo::Write { pages: vec![37] })?;
             let mut timings = WriteTimings::default();
             assert!(job.execute_with_write_timings(Some(&mut timings)).is_err());

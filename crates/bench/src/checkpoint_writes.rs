@@ -12,6 +12,7 @@ enum Policy {
     Buffered,
     BufferedGrowthReads,
     BufferedScopedGrowth,
+    BufferedCheckpointReads,
 }
 impl Policy {
     fn name(self) -> &'static str {
@@ -21,13 +22,24 @@ impl Policy {
             Self::Buffered => "buffered",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
+            Self::BufferedCheckpointReads => "buffered-checkpoint-reads",
         }
     }
 
     fn buffered(self) -> bool {
         matches!(
             self,
-            Self::Buffered | Self::BufferedGrowthReads | Self::BufferedScopedGrowth
+            Self::Buffered
+                | Self::BufferedGrowthReads
+                | Self::BufferedScopedGrowth
+                | Self::BufferedCheckpointReads
+        )
+    }
+
+    fn scoped_growth(self) -> bool {
+        matches!(
+            self,
+            Self::BufferedScopedGrowth | Self::BufferedCheckpointReads
         )
     }
 }

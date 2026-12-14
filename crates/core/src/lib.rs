@@ -14,6 +14,7 @@ static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 static SERVICE: GucSetting<bool> = GucSetting::<bool>::new(false);
 static CHECKPOINT_WRITES: GucSetting<bool> = GucSetting::<bool>::new(false);
+static CHECKPOINT_READ_OVERLAP: GucSetting<bool> = GucSetting::<bool>::new(false);
 static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
 static PROFILE_IO_EVERY: GucSetting<i32> = GucSetting::<i32>::new(0);
@@ -70,6 +71,17 @@ pub extern "C-unwind" fn _PG_init() {
         error!(
             "pg_spd.checkpoint_writes requires service mode and a build with the checkpoint sync hook"
         );
+    }
+    GucRegistry::define_bool_guc(
+        c"pg_spd.checkpoint_read_overlap",
+        c"Allow reads of existing pages during the checkpoint's file-service sync.",
+        c"Experimental; requires pg_spd.checkpoint_writes. Ordinary syncs remain exclusive.",
+        &CHECKPOINT_READ_OVERLAP,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    if CHECKPOINT_READ_OVERLAP.get() && !CHECKPOINT_WRITES.get() {
+        error!("pg_spd.checkpoint_read_overlap requires pg_spd.checkpoint_writes");
     }
     GucRegistry::define_int_guc(
         c"pg_spd.service_timeout_ms",

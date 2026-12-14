@@ -192,7 +192,7 @@ fn validate_growth(store: &PageStore<FileBackend>, request: Header) -> io::Resul
 async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result<(u32, Vec<u8>)> {
     let request = frame.header;
     match request.operation {
-        Operation::Sync => {
+        Operation::Sync | Operation::CheckpointSyncWithReads => {
             store.sync().await?;
             return Ok((0, vec![]));
         }
@@ -237,6 +237,7 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
         | Operation::Exists
         | Operation::Nblocks
         | Operation::Sync
+        | Operation::CheckpointSyncWithReads
         | Operation::Read
         | Operation::Write
         | Operation::BufferedWrite => {

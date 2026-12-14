@@ -620,8 +620,14 @@ unsafe extern "C-unwind" fn writeback(
 unsafe extern "C-unwind" fn checkpoint_sync() {
     let level = PgLogLevel::from(unsafe { pg_sys::data_sync_elevel(pg_sys::ERROR as c_int) });
     smgr::injection_point(c"pg-spd-checkpoint-sync-before");
-    call_client("checkpoint sync", None, level, |client| client.sync())
-        .expect("checkpoint sync failure must not return");
+    call_client("checkpoint sync", None, level, |client| {
+        if crate::CHECKPOINT_READ_OVERLAP.get() {
+            client.checkpoint_sync_with_reads()
+        } else {
+            client.sync()
+        }
+    })
+    .expect("checkpoint sync failure must not return");
     smgr::injection_point(c"pg-spd-checkpoint-sync-after");
     smgr::checkpoint_synced();
 }

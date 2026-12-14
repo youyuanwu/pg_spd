@@ -171,10 +171,22 @@ fn measure_updates(
     fixture.trace_reads = trace_reads;
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
-    fixture.scoped_growth_sync = policy == Policy::BufferedScopedGrowth;
+    fixture.scoped_growth_sync = policy.scoped_growth();
+    fixture.checkpoint_read_overlap = policy == Policy::BufferedCheckpointReads;
     eprintln!("Update fixture: {}", fixture.path().display());
     fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
     let mut client = fixture.connect()?;
+    if fixture.checkpoint_read_overlap {
+        ensure!(
+            client
+                .query_one(
+                    "SELECT current_setting('pg_spd.checkpoint_read_overlap')::bool",
+                    &[]
+                )?
+                .try_get::<_, bool>(0)?,
+            "checkpoint read overlap not enabled"
+        );
+    }
     let checkpointer = if trace_reads {
         Some(u64::try_from(
             client
@@ -273,7 +285,8 @@ fn measure_updates(
                                     Policy::Durable => Some(0),
                                     Policy::Buffered
                                     | Policy::BufferedGrowthReads
-                                    | Policy::BufferedScopedGrowth => Some(1),
+                                    | Policy::BufferedScopedGrowth
+                                    | Policy::BufferedCheckpointReads => Some(1),
                                 },
                         "checkpoint did not exercise the requested write policy"
                     );
@@ -450,6 +463,20 @@ fn growth_read_comparison() -> Result<()> {
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
 fn scoped_growth_comparison() -> Result<()> {
     let arms: &[(u32, &[Policy])] = &[(4, &[Policy::Buffered, Policy::BufferedScopedGrowth])];
+    run_updates(arms, Instrumentation::Off)?;
+    run_updates(arms, Instrumentation::ReadPath)
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
+fn checkpoint_read_comparison() -> Result<()> {
+    let arms: &[(u32, &[Policy])] = &[(
+        4,
+        &[
+            Policy::BufferedScopedGrowth,
+            Policy::BufferedCheckpointReads,
+        ],
+    )];
     run_updates(arms, Instrumentation::Off)?;
     run_updates(arms, Instrumentation::ReadPath)
 }
