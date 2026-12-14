@@ -34,7 +34,9 @@ use iceoryx2_cal::{
     named_concept::{NamedConceptBuilder, NamedConceptConfiguration, NamedConceptMgmt},
 };
 
-use crate::{Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message, encode_message};
+use crate::{
+    Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message_parts, encode_message,
+};
 
 pub const DEFAULT_MAX_CLIENTS: usize = 8;
 pub const MAX_CLIENTS: usize = 128;
@@ -93,6 +95,7 @@ pub struct ExchangeTimings {
     pub request_send: Duration,
     pub notification: Duration,
     pub response_poll: Duration,
+    pub response_payload_copy: Duration,
     pub response_wait: Duration,
 }
 
@@ -105,10 +108,7 @@ impl ExchangeTimings {
     }
 }
 
-pub(crate) fn timed<T>(
-    elapsed: Option<&mut Duration>,
-    operation: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
+pub(crate) fn timed<T>(elapsed: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T {
     let started = elapsed.as_ref().map(|_| Instant::now());
     let result = operation();
     if let Some((elapsed, started)) = elapsed.zip(started) {
@@ -130,6 +130,7 @@ type OwnerMonitoring = <ipc::Service as iceoryx2::service::Service>::Monitoring;
 type OwnerMonitor = <OwnerMonitoring as Monitoring>::Monitor;
 pub type Request = ActiveRequest<ipc::Service, [u8], RequestTarget, [u8], ()>;
 pub type Pending = PendingResponse<ipc::Service, [u8], RequestTarget, [u8], ()>;
+type Response = iceoryx2::response::Response<ipc::Service, [u8], ()>;
 
 fn owner_monitor(config: &Config, node: UniqueNodeId) -> io::Result<OwnerMonitor> {
     // Match the pinned iceoryx2 node-monitor layout, without loading node details.
@@ -601,7 +602,7 @@ impl Client {
         )?;
         let (server_id, server_monitor) = timed(
             timings.as_deref_mut().map(|value| &mut value.owner_binding),
-            || {
+            || -> io::Result<_> {
                 let mut server = None;
                 factory.dynamic_config().list_servers(|details| {
                     server = Some((details.server_id, details.node_id));
@@ -740,45 +741,59 @@ impl Client {
         deadline: Instant,
         wait: &mut impl Wait,
     ) -> io::Result<Frame> {
-        self.exchange_using(header, payload, deadline, wait, None)
+        self.exchange_using(
+            header,
+            payload,
+            deadline,
+            wait,
+            None,
+            |header, bytes, copy| Frame {
+                header,
+                payload: timed(copy, || bytes.to_vec()),
+            },
+        )
     }
 
-    pub(crate) fn exchange_using(
+    pub(crate) fn exchange_using<T>(
         &self,
         header: Header,
         payload: &[u8],
         deadline: Instant,
         wait: &mut impl Wait,
         timings: Option<&mut ExchangeTimings>,
-    ) -> io::Result<Frame> {
-        let sampled = timings.is_none() && wait.sample_exchange(header);
-        let mut host_timings = sampled.then(ExchangeTimings::default);
+        consume: impl FnOnce(Header, &[u8], Option<&mut Duration>) -> T,
+    ) -> io::Result<T> {
+        let sampled = wait.sample_exchange(header);
+        let mut host_timings = (sampled && timings.is_none()).then(ExchangeTimings::default);
+        let mut timings = timings.or(host_timings.as_mut());
         let started = sampled.then(Instant::now);
         let result = self.exchange_inner(
             header,
             payload,
             deadline,
             wait,
-            timings.or(host_timings.as_mut()),
+            timings.as_deref_mut(),
+            consume,
         );
-        if let Some((timings, started)) = host_timings.zip(started) {
+        if let Some((timings, started)) = timings.zip(started) {
             let failed = match &result {
-                Ok(frame) => frame.header.status != crate::Status::Ok,
+                Ok((status, _)) => *status != crate::Status::Ok,
                 Err(_) => true,
             };
-            wait.record_exchange(header, &timings, started.elapsed(), failed);
+            wait.record_exchange(header, timings, started.elapsed(), failed);
         }
-        result
+        result.map(|(_, value)| value)
     }
 
-    fn exchange_inner(
+    fn exchange_inner<T>(
         &self,
         header: Header,
         payload: &[u8],
         deadline: Instant,
         wait: &mut impl Wait,
         mut timings: Option<&mut ExchangeTimings>,
-    ) -> io::Result<Frame> {
+        consume: impl FnOnce(Header, &[u8], Option<&mut Duration>) -> T,
+    ) -> io::Result<(crate::Status, T)> {
         wait.check_interrupts()?;
         remaining(deadline)?;
         timed(
@@ -836,19 +851,13 @@ impl Client {
             timings.as_deref_mut().map(|value| &mut value.notification),
             || self.wake.notify("storage-owner"),
         )?;
-        loop {
+        let response = loop {
             wait.check_interrupts()?;
             remaining(deadline)?;
             // External reactors observe readiness but do not consume event data.
-            let response = timed(
-                timings.as_deref_mut().map(|value| &mut value.response_poll),
-                || {
-                    self.wake.drain()?;
-                    self.receive_response(&pending)
-                },
-            )?;
+            let response = self.poll_response(&pending, true, timings.as_deref_mut())?;
             if let Some(response) = response {
-                return Ok(response);
+                break response;
             }
             // The first empty poll follows a fresh pre-send probe. Keep the ID and
             // connection checks, but don't reopen the token files back-to-back.
@@ -862,11 +871,10 @@ impl Client {
             };
             if server_state.is_err() || !pending.is_connected() {
                 // A final response can arrive between checking the queue and disconnection.
-                if let Some(response) = timed(
-                    timings.as_deref_mut().map(|value| &mut value.response_poll),
-                    || self.receive_response(&pending),
-                )? {
-                    return Ok(response);
+                if let Some(response) =
+                    self.poll_response(&pending, false, timings.as_deref_mut())?
+                {
+                    break response;
                 }
                 return server_state.and(Err(io::Error::new(
                     ErrorKind::ConnectionAborted,
@@ -875,7 +883,7 @@ impl Client {
             }
             timed(
                 timings.as_deref_mut().map(|value| &mut value.response_wait),
-                || {
+                || -> io::Result<()> {
                     let mut timeout = remaining(deadline)?.min(WAKE_INTERVAL);
                     if let Some(due) = first_wait_until {
                         timeout = timeout.min(due.saturating_duration_since(Instant::now()));
@@ -886,10 +894,31 @@ impl Client {
                     Ok(())
                 },
             )?;
-        }
+        };
+        let (poll, copy) = timings
+            .map(|t| (&mut t.response_poll, &mut t.response_payload_copy))
+            .unzip();
+        timed(poll, || {
+            let (reply, bytes) = decode_message_parts(response.payload())?;
+            Ok((reply.status, consume(reply, bytes, copy)))
+        })
     }
 
-    fn receive_response(&self, pending: &Pending) -> io::Result<Option<Frame>> {
+    fn poll_response(
+        &self,
+        pending: &Pending,
+        drain: bool,
+        timings: Option<&mut ExchangeTimings>,
+    ) -> io::Result<Option<Response>> {
+        timed(timings.map(|t| &mut t.response_poll), || {
+            if drain {
+                self.wake.drain()?;
+            }
+            self.receive_response(pending)
+        })
+    }
+
+    fn receive_response(&self, pending: &Pending) -> io::Result<Option<Response>> {
         let Some(response) = pending
             .receive()
             .map_err(|error| ipc_error("receive IPC response", error))?
@@ -902,7 +931,7 @@ impl Client {
                 "response came from a replacement storage owner",
             ));
         }
-        decode_message(response.payload()).map(Some)
+        Ok(Some(response))
     }
 }
 

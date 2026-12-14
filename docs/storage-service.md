@@ -370,6 +370,8 @@ The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter
 records returned exchange stages outside iceoryx2 library frames. Sampling
+also times direct loan-to-page scatter for successful 128 KiB read chunks.
+The client never scatters an unvalidated response into PostgreSQL buffers. Profiling
 adds clocks/counter updates, not new wait sets, IPC ports, or storage work.
 Keep it off for ordinary runs and compare matched profiling-off/on runs.
 See [profiling units and limitations](benchmark-infrastructure.md#optional-steady-state-profiling).
@@ -399,8 +401,9 @@ an underlying blocking write.
 
 Only shared-memory-compatible fixed metadata and `[u8]` payloads are placed in
 shared memory, never `Vec`, `String`, process-local pointers, or SPDK handles.
-The current adapter copies bytes into loans and decodes into service-owned
-buffers. Shared-memory IPC is not direct DMA or end-to-end zero-copy. File
+The service still uses owned buffers and copies replies into IPC loans. The
+PostgreSQL adapter reads directly from validated response loans; writes still
+gather into contiguous staging. IPC is not direct DMA or end-to-end zero-copy. File
 syscalls remain synchronous inside bounded blocking jobs. A future SPDK backend
 must use its own owner-thread reactor and DMA buffers rather than sending
 thread-affine channels through the Tokio blocking pool.
@@ -412,6 +415,16 @@ cluster ID, page size, and healthy storage state. It holds a persistent client
 port, uses increasing request IDs, and permits one outstanding request at a
 time. iceoryx2 supplies transport correlation; the adapter additionally checks
 the echoed application request, identity, operation, and result shape.
+
+For each read chunk, validate the transport origin, complete frame, echoed
+request fields, OK status, page count and exact byte length before consuming
+the payload. A scoped consumer sees a borrowed slice only for that call.
+The adapter copies it once into the possibly discontiguous PostgreSQL pages;
+no PostgreSQL API, wait or reentrant exchange runs in the consumer. Response
+and pending loans drop before host timing observers, AIO completion or
+PostgreSQL error reporting. A malformed reply never reaches the consumer;
+an unwind drops the loans and leaves the client unusable. A well-formed
+remote rejection returns its error without running the consumer.
 
 Each client binds to the original iceoryx2 server/node incarnation. Requests
 also target that server ID, preventing a race with service replacement from

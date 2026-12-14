@@ -21,6 +21,12 @@ pub const CLIENT_STAGES: [&str; 12] = [
     "response_poll",
     "host_wait",
 ];
+pub const READ_COPY_BYTES: usize = 128 * 1024;
+pub const READ_COPY_STAGES: [&str; 3] = [
+    "read_128k_chunk",
+    "read_128k_typed_exchange",
+    "read_128k_direct_scatter",
+];
 pub const SERVER_STAGES: [&str; 6] = [
     "queue",
     "prepare",

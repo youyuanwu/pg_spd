@@ -1,6 +1,8 @@
 //! Native smgr callbacks, md delegation, and PostgreSQL-shared diagnostics/fences.
 
-use pg_spd_protocol::profile::{CLIENT_STAGES, OWNER_STAGES, ProfileData};
+use pg_spd_protocol::profile::{
+    CLIENT_STAGES, Histogram, OWNER_STAGES, ProfileData, READ_COPY_STAGES,
+};
 use std::ffi::{CStr, c_int, c_void};
 
 use pgrx::{
@@ -74,6 +76,7 @@ struct Counter {
 pub(super) struct SharedIoProfile {
     pub data: ProfileData<{ CLIENT_STAGES.len() }>,
     pub owner_calls: [[u64; OWNER_STAGES.len()]; 2],
+    pub read_copy: [Histogram; READ_COPY_STAGES.len()],
 }
 
 // Fixed-size integer fields only, with no process-local pointers.
@@ -174,6 +177,13 @@ pub(super) fn record_io_sample(
 
 pub(super) fn io_profile() -> SharedIoProfile {
     *unsafe { &(*state()).io_profile }.lock()
+}
+
+pub(super) fn record_read_copy(durations: [std::time::Duration; READ_COPY_STAGES.len()]) {
+    let mut profile = unsafe { &(*state()).io_profile }.lock();
+    for (histogram, duration) in profile.read_copy.iter_mut().zip(durations) {
+        histogram.observe(duration);
+    }
 }
 
 fn count(operation: Operation, blocks: BlockNumber) {

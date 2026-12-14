@@ -5,8 +5,8 @@ use std::{
 };
 
 use crate::{
-    Frame, Header, Kind, MAX_ERROR_BYTES, Operation, OperationMode, RelationId, Status,
-    StoreIdentity, malformed, shm,
+    Header, Kind, MAX_ERROR_BYTES, Operation, OperationMode, RelationId, Status, StoreIdentity,
+    malformed, shm,
 };
 
 #[derive(Default)]
@@ -14,6 +14,13 @@ pub struct ConnectionTimings {
     pub transport: shm::ConnectionTimings,
     pub hello: Duration,
     pub exchange: shm::ExchangeTimings,
+}
+
+#[derive(Default)]
+pub struct ReadCopyTimings {
+    pub typed_exchange: Duration,
+    pub transport: shm::ExchangeTimings,
+    pub copy_out: Duration,
 }
 
 pub struct Client<W = shm::EventWait> {
@@ -67,6 +74,11 @@ impl Client<shm::EventWait> {
 }
 
 impl<W: shm::Wait> Client<W> {
+    /// Select instrumentation for the next request without reserving or advancing its ID.
+    pub fn next_request_is_sampled(&self, every: u64) -> bool {
+        every != 0 && self.next_request.is_multiple_of(every)
+    }
+
     pub fn server_incarnation(&self) -> u128 {
         self.transport.server_incarnation()
     }
@@ -146,7 +158,7 @@ impl<W: shm::Wait> Client<W> {
         client.wait.check_interrupts()?;
         let header = client.header(Operation::Hello, None);
         shm::timed(hello, || {
-            client.exchange_until(header, &[], deadline, exchange)
+            client.exchange_until(header, &[], deadline, exchange, |_| {})
         })?;
         Ok(client)
     }
@@ -157,11 +169,14 @@ impl<W: shm::Wait> Client<W> {
         header
     }
 
-    fn exchange(&mut self, header: Header, payload: &[u8]) -> io::Result<Frame> {
-        let deadline = Instant::now()
+    fn exchange(&mut self, header: Header, payload: &[u8]) -> io::Result<Header> {
+        self.exchange_until(header, payload, self.deadline()?, None, |_| {})
+    }
+
+    fn deadline(&self) -> io::Result<Instant> {
+        Instant::now()
             .checked_add(self.timeout)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "timeout overflow"))?;
-        self.exchange_until(header, payload, deadline, None)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "timeout overflow"))
     }
 
     fn exchange_until(
@@ -170,7 +185,8 @@ impl<W: shm::Wait> Client<W> {
         payload: &[u8],
         deadline: Instant,
         timings: Option<&mut shm::ExchangeTimings>,
-    ) -> io::Result<Frame> {
+        consume: impl FnOnce(&[u8]),
+    ) -> io::Result<Header> {
         if self.broken {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
@@ -186,10 +202,31 @@ impl<W: shm::Wait> Client<W> {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("request ID exhausted"))?;
         self.broken = true;
-        let response =
-            self.transport
-                .exchange_using(header, payload, deadline, &mut self.wait, timings)?;
-        let result = response.header;
+        // Only a well-formed remote rejection is recoverable. Transport, validation,
+        // or unwinding failures leave the client broken, including during observation.
+        let (reply, rejection) = self.transport.exchange_using(
+            header,
+            payload,
+            deadline,
+            &mut self.wait,
+            timings,
+            |result, bytes, copy| -> io::Result<_> {
+                let rejection = Self::validate_response(header, result, bytes)?;
+                if rejection.is_none() && header.operation == Operation::Read {
+                    shm::timed(copy, || consume(bytes));
+                }
+                Ok((result, rejection))
+            },
+        )??;
+        self.broken = false;
+        rejection.map_or(Ok(reply), Err)
+    }
+
+    fn validate_response(
+        header: Header,
+        result: Header,
+        payload: &[u8],
+    ) -> io::Result<Option<io::Error>> {
         if result.kind != Kind::Response
             || result.operation != header.operation
             || result.client_id != header.client_id
@@ -202,31 +239,29 @@ impl<W: shm::Wait> Client<W> {
             return Err(malformed("response does not match the active request"));
         }
         if result.status != Status::Ok {
-            if result.count != 0 || response.payload.len() > MAX_ERROR_BYTES {
+            if result.count != 0 || payload.len() > MAX_ERROR_BYTES {
                 return Err(malformed("invalid error completion"));
             }
-            let message = std::str::from_utf8(&response.payload)
+            let message = std::str::from_utf8(payload)
                 .map_err(|_| malformed("invalid error message encoding"))?;
-            self.broken = false;
-            return Err(io::Error::new(
+            return Ok(Some(io::Error::new(
                 result.status.error_kind(),
                 format!("{:?}: {message}", result.status),
-            ));
+            )));
         }
         let valid = match header.operation {
             Operation::Read => {
                 result.count == header.count
-                    && response.payload.len() == self.identity.page_bytes(header.count)?
+                    && payload.len() == header.identity.page_bytes(header.count)?
             }
-            Operation::Exists => result.count <= 1 && response.payload.is_empty(),
-            Operation::Nblocks => response.payload.is_empty(),
-            _ => result.count == 0 && response.payload.is_empty(),
+            Operation::Exists => result.count <= 1 && payload.is_empty(),
+            Operation::Nblocks => payload.is_empty(),
+            _ => result.count == 0 && payload.is_empty(),
         };
         if !valid {
             return Err(malformed("invalid successful completion shape"));
         }
-        self.broken = false;
-        Ok(response)
+        Ok(None)
     }
 
     pub fn ping(&mut self) -> io::Result<()> {
@@ -253,12 +288,12 @@ impl<W: shm::Wait> Client<W> {
 
     pub fn exists(&mut self, relation: RelationId) -> io::Result<bool> {
         self.exchange(self.header(Operation::Exists, Some(relation)), &[])
-            .map(|response| response.header.count == 1)
+            .map(|response| response.count == 1)
     }
 
     pub fn nblocks(&mut self, relation: RelationId) -> io::Result<u32> {
         self.exchange(self.header(Operation::Nblocks, Some(relation)), &[])
-            .map(|response| response.header.count)
+            .map(|response| response.count)
     }
 
     pub fn read_pages(
@@ -267,12 +302,50 @@ impl<W: shm::Wait> Client<W> {
         block: u32,
         buffer: &mut [u8],
     ) -> io::Result<()> {
+        self.read_pages_with_timings(relation, block, buffer, None)
+    }
+
+    /// Copy-out is nested within the scoped exchange; host observers run after release.
+    pub fn read_pages_with_timings(
+        &mut self,
+        relation: RelationId,
+        block: u32,
+        buffer: &mut [u8],
+        timings: Option<&mut ReadCopyTimings>,
+    ) -> io::Result<()> {
+        self.read_pages_scoped(relation, block, buffer.len(), timings, |bytes| {
+            buffer.copy_from_slice(bytes)
+        })
+    }
+
+    /// Consume the complete validated payload while its shared-memory response is
+    /// borrowed. The consumer must only copy data, not wait, reenter the client or
+    /// call host APIs. No borrowed data can escape the callback.
+    pub fn read_pages_scoped(
+        &mut self,
+        relation: RelationId,
+        block: u32,
+        byte_len: usize,
+        mut timings: Option<&mut ReadCopyTimings>,
+        consume: impl FnOnce(&[u8]),
+    ) -> io::Result<()> {
         let mut header = self.header(Operation::Read, Some(relation));
         header.block = block;
-        header.count = self.page_count(buffer.len())?;
-        let response = self.exchange(header, &[])?;
-        buffer.copy_from_slice(&response.payload);
-        Ok(())
+        let (exchange, transport) = timings
+            .as_deref_mut()
+            .map(|t| {
+                *t = ReadCopyTimings::default();
+                (&mut t.typed_exchange, &mut t.transport)
+            })
+            .unzip();
+        header.count = self.page_count(byte_len)?;
+        let result = shm::timed(exchange, || {
+            self.exchange_until(header, &[], self.deadline()?, transport, consume)
+        });
+        if let Some(t) = timings {
+            t.copy_out = t.transport.response_payload_copy;
+        }
+        result.map(|_| ())
     }
 
     pub fn write_pages(

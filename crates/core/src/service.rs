@@ -5,11 +5,13 @@ use std::{
     ffi::{CStr, c_int, c_void},
     io::{self, ErrorKind},
     panic::AssertUnwindSafe,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pg_spd_protocol::{
-    Fork, MAX_PAYLOAD_BYTES, OperationMode, RelationId, StoreIdentity, client::Client,
+    Fork, MAX_PAYLOAD_BYTES, OperationMode, RelationId, StoreIdentity,
+    client::{Client, ReadCopyTimings},
+    profile::READ_COPY_BYTES,
 };
 use pgrx::{
     pg_sys::panic::{CaughtError, ErrorReport},
@@ -459,17 +461,32 @@ unsafe fn read_pages(
         |client, relation| {
             validate_range(block, count)?;
             let buffers = unsafe { std::slice::from_raw_parts(buffers, count as usize) };
-            // PostgreSQL pages can be discontiguous; IPC needs owned, bounded payloads.
             for (index, pages) in buffers.chunks(MAX_PAGES as usize).enumerate() {
-                let mut bytes = vec![0; pages.len() * pg_sys::BLCKSZ as usize];
-                client.read_pages(relation, block + index as u32 * MAX_PAGES, &mut bytes)?;
-                for (&page, bytes) in pages
-                    .iter()
-                    .zip(bytes.as_chunks::<{ pg_sys::BLCKSZ as usize }>().0)
-                {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.cast(), bytes.len())
-                    };
+                let len = pages.len() * pg_sys::BLCKSZ as usize;
+                let sampled = len == READ_COPY_BYTES
+                    && client.next_request_is_sampled(crate::PROFILE_IO_EVERY.get() as u64);
+                let mut timings = sampled.then(ReadCopyTimings::default);
+                let started = sampled.then(Instant::now);
+                client.read_pages_scoped(
+                    relation,
+                    block + index as u32 * MAX_PAGES,
+                    len,
+                    timings.as_mut(),
+                    |bytes| {
+                        // The loan is validated for exactly this many pages. Only copy;
+                        // PostgreSQL callbacks and error reporting run after release.
+                        for (&page, src) in pages
+                            .iter()
+                            .zip(bytes.as_chunks::<{ pg_sys::BLCKSZ as usize }>().0)
+                        {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(src.as_ptr(), page.cast(), src.len())
+                            };
+                        }
+                    },
+                )?;
+                if let Some((t, started)) = timings.zip(started) {
+                    smgr::record_read_copy([started.elapsed(), t.typed_exchange, t.copy_out]);
                 }
             }
             Ok(())

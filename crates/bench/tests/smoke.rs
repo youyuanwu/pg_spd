@@ -21,7 +21,7 @@ struct Run {
 }
 
 impl Run {
-    fn new(modes: &str, seconds: &str, service: &Path) -> Result<Self> {
+    fn new(modes: &str, seconds: &str, service: &Path, extra: &[&str]) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let log = fs::File::create(root.path().join("runner.log"))?;
         let child = Command::new(env!("CARGO_BIN_EXE_pg_spd_bench"))
@@ -52,6 +52,7 @@ impl Run {
                 "--profile-io-every",
                 "32",
             ])
+            .args(extra)
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log))
             .spawn()?;
@@ -166,7 +167,7 @@ impl Drop for Run {
 #[ignore = "requires installed patched PostgreSQL, extension, and pg_spd_io; run just bench-lifecycle-test"]
 fn owned_success_setup_failure_and_interruption() -> Result<()> {
     let service = Path::new(env!("CARGO_BIN_EXE_pg_spd_bench")).with_file_name("pg_spd_io");
-    let mut success = Run::new("md,file-service", "1", &service)?;
+    let mut success = Run::new("md,file-service", "1", &service, &[])?;
     ensure!(
         success.wait()?.success(),
         "smoke benchmark failed; see {}",
@@ -218,6 +219,10 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
         "client samples were lost"
     );
     let read = &profile["operations"]["read"];
+    ensure!(
+        read["stages"]["read_128k_chunk"]["samples"] == 0,
+        "single-page point reads counted as full-size chunks"
+    );
     for stage in ["pre_send_owner_token", "pre_send_server_id"] {
         ensure!(
             read["stages"][stage]["check_calls"] == read["returned"],
@@ -354,7 +359,57 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
         "successful separate IPC fixture leaked"
     );
 
-    let mut failure = Run::new("file-service,md", "1", Path::new("/bin/false"))?;
+    let mut scan = Run::new(
+        "file-service",
+        "1",
+        &service,
+        &[
+            "--workload",
+            "seq-scan",
+            "--scan-scale",
+            "2",
+            "--scan-buffers-mib",
+            "16",
+            "--scan-combine-pages",
+            "16",
+        ],
+    )?;
+    ensure!(scan.wait()?.success(), "batched scan profiling failed");
+    let profile: Value = serde_json::from_slice(&fs::read(
+        scan.path()
+            .join("results/file-service/seq-scan-2-1/client-profile.json"),
+    )?)?;
+    let read = &profile["operations"]["read"];
+    let stages = &read["stages"];
+    let samples = stages["read_128k_chunk"]["samples"]
+        .as_u64()
+        .context("missing full-size samples")?;
+    ensure!(
+        samples > 0 && samples <= read["returned"].as_u64().context("returned reads")?,
+        "invalid full-size sample count"
+    );
+    for label in pg_spd_protocol::profile::READ_COPY_STAGES {
+        ensure!(
+            stages[label]["samples"] == samples
+                && stages[label]["total_ns"]
+                    .as_u64()
+                    .context("missing stage time")?
+                    > 0,
+            "missing {label} timing"
+        );
+    }
+    let ns = |label: &str| {
+        stages[label]["total_ns"]
+            .as_u64()
+            .expect("checked read stage")
+    };
+    ensure!(
+        ns("read_128k_direct_scatter") <= ns("read_128k_typed_exchange")
+            && ns("read_128k_typed_exchange") <= ns("read_128k_chunk"),
+        "read-copy timers exceed their enclosing stages"
+    );
+
+    let mut failure = Run::new("file-service,md", "1", Path::new("/bin/false"), &[])?;
     ensure!(
         !failure.wait()?.success(),
         "service initialization failure was hidden"
@@ -365,7 +420,7 @@ fn owned_success_setup_failure_and_interruption() -> Result<()> {
         "suite continued provisioning after failure"
     );
 
-    let mut interrupted = Run::new("file-service", "30", &service)?;
+    let mut interrupted = Run::new("file-service", "30", &service, &[])?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while !interrupted
         .result("file-service")

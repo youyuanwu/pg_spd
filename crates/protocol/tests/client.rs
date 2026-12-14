@@ -18,7 +18,11 @@ use std::{
 
 use pg_spd_protocol::{
     Fork, Frame, Header, MAX_MESSAGE_BYTES, Operation, OperationMode, RelationId, Status,
-    StoreIdentity, client::Client, decode_message, shm,
+    StoreIdentity,
+    client::{Client, ReadCopyTimings},
+    decode_message,
+    profile::READ_COPY_BYTES,
+    shm,
 };
 use support::TestDirectory;
 
@@ -104,6 +108,7 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
         replied: mpsc::Receiver<()>,
         reading: bool,
         waits: usize,
+        copied: Arc<AtomicBool>,
     }
     impl shm::Wait for SampleWait {
         fn sample_exchange(&mut self, header: Header) -> bool {
@@ -119,11 +124,13 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
         ) {
             assert_eq!(header.operation, Operation::Read);
             assert!(!failed);
+            assert!(self.copied.load(Ordering::Relaxed));
             assert_eq!(self.waits, 2);
             assert_eq!(timings.pre_send.token.calls, 1);
             assert_eq!(timings.pre_send.server_id.calls, 1);
             assert_eq!(timings.pending.server_id.calls, 2);
             assert_eq!(timings.pending.token.calls, 1);
+            assert!(timings.response_payload_copy <= timings.response_poll);
             assert!(
                 timings.wait_preparation
                     + timings.encoding
@@ -172,8 +179,8 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
             server.respond(
                 &request,
                 &Frame {
-                    header: frame.header.response(Status::Ok, 1, 8192),
-                    payload: vec![37; 8192],
+                    header: frame.header.response(Status::Ok, 16, READ_COPY_BYTES),
+                    payload: (0..READ_COPY_BYTES).map(|i| (i / 8192) as u8).collect(),
                 },
             )?;
             reply.send(()).map_err(io::Error::other)?;
@@ -188,6 +195,7 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
             Ok(())
         },
         move |root| {
+            let copied = Arc::new(AtomicBool::new(false));
             let mut client = Client::connect_with_wait(
                 root,
                 IDENTITY,
@@ -200,12 +208,142 @@ fn sampled_host_observer_runs_after_pending_release_without_changing_response() 
                     replied,
                     reading: false,
                     waits: 0,
+                    copied: copied.clone(),
                 },
             )?;
-            let mut page = [0; 8192];
-            client.read_pages(RELATION, 0, &mut page)?;
-            assert_eq!(page, [37; 8192]);
+            let mut pages = (0..16).map(|_| vec![255; 8192]).collect::<Vec<_>>();
+            let mut t = ReadCopyTimings::default();
+            t.transport.pre_send.token.calls = 11;
+            assert!(client.next_request_is_sampled(2));
+            client.read_pages_scoped(RELATION, 0, READ_COPY_BYTES, Some(&mut t), |bytes| {
+                for (src, dst) in bytes.as_chunks::<8192>().0.iter().zip(&mut pages) {
+                    dst.copy_from_slice(src);
+                }
+                copied.store(true, Ordering::Relaxed);
+            })?;
+            assert!(!client.next_request_is_sampled(2));
+            for (i, dst) in pages.iter().enumerate() {
+                assert!(dst.iter().all(|&b| b == i as u8));
+            }
+            assert_eq!(t.transport.pre_send.token.calls, 1);
+            assert!(t.transport.response_payload_copy <= t.transport.response_poll);
+            assert!(t.transport.response_poll <= t.typed_exchange);
             Ok(())
+        },
+    )
+}
+
+#[test]
+fn rejected_read_skips_consumer_but_allows_next_request() -> io::Result<()> {
+    with_peer(
+        |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let frame = decode_message(request.payload())?;
+            server.respond(
+                &request,
+                &Frame::error(frame.header, Status::NotFound, "missing relation"),
+            )?;
+            drop(request);
+            let ping = receive(server)?;
+            let frame = decode_message(ping.payload())?;
+            assert_eq!(frame.header.operation, Operation::Ping);
+            server.respond(
+                &ping,
+                &Frame {
+                    header: frame.header.response(Status::Ok, 0, 0),
+                    payload: vec![],
+                },
+            )
+        },
+        |root| {
+            let mut client = Client::connect(root, IDENTITY, 1, TIMEOUT)?;
+            let error = client
+                .read_pages_scoped(RELATION, 0, 8192, None, |_| {
+                    panic!("rejected data reached consumer")
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            client.ping()
+        },
+    )
+}
+
+#[test]
+fn copy_profiling_never_exposes_a_mismatched_read() -> io::Result<()> {
+    for wrong_id in [false, true] {
+        with_peer(
+            move |server| {
+                hello(server)?;
+                let request = receive(server)?;
+                let frame = decode_message(request.payload())?;
+                let mut reply =
+                    frame
+                        .header
+                        .response(Status::Ok, frame.header.count, READ_COPY_BYTES);
+                if wrong_id {
+                    reply.request_id += 1;
+                } else {
+                    reply.count -= 1;
+                }
+                server.respond(
+                    &request,
+                    &Frame {
+                        header: reply,
+                        payload: vec![3; READ_COPY_BYTES],
+                    },
+                )
+            },
+            |root| {
+                let mut client = Client::connect(root, IDENTITY, 1, TIMEOUT)?;
+                let mut pages = vec![17; READ_COPY_BYTES];
+                let mut timings = ReadCopyTimings::default();
+                assert_eq!(
+                    client
+                        .read_pages_with_timings(RELATION, 0, &mut pages, Some(&mut timings))
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::InvalidData
+                );
+                assert!(pages.iter().all(|&b| b == 17));
+                assert_eq!(timings.copy_out, Duration::ZERO);
+                assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unwinding_a_scoped_copy_releases_the_loan_and_poisoned_client_never_replays() -> io::Result<()> {
+    let (done, unwound) = mpsc::sync_channel(1);
+    with_peer(
+        move |server| {
+            hello(server)?;
+            let request = receive(server)?;
+            let header = decode_message(request.payload())?.header;
+            server.respond(
+                &request,
+                &Frame {
+                    header: header.response(Status::Ok, 1, 8192),
+                    payload: vec![3; 8192],
+                },
+            )?;
+            unwound.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            assert!(!request.is_connected());
+            assert!(server.receive()?.is_none());
+            Ok(())
+        },
+        |root| {
+            let mut client = Client::connect(root, IDENTITY, 1, TIMEOUT)?;
+            let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                client
+                    .read_pages_scoped(RELATION, 0, 8192, None, |_| panic!("injected copy unwind"))
+            }));
+            assert!(panic.is_err());
+            assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
+            done.send(()).map_err(io::Error::other)
         },
     )
 }

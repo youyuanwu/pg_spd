@@ -161,8 +161,9 @@ The runner records:
   measurement snapshots. Stages cover transport total, wait preparation, encoding,
   owner checks, request loan/send, notification, polling/decoding, and actual
   PostgreSQL host waiting (including its interrupt/descriptor checks).
-  Connection creation, typed-client validation/copy-out, adapter scatter, and
-  later SQL/page validation are outside these exchange timings. Concurrent background
+  In schema 4, typed response validation and read copy-out take place inside
+  `response_poll` and `exchange_total`. Connection creation and later PostgreSQL
+  page validation/SQL work remain outside. Concurrent background
   page I/O is included. Attempted, returned, and failed counter deltas plus
   unreturned counts at both boundaries expose errors and unwinding/in-flight
   work. A completion-counter delta can include the full duration of an exchange
@@ -176,6 +177,25 @@ The runner records:
   check may repeat; an unsuccessful token check does not perform an ID lookup.
   Compare the sum of these four **totals** with the old aggregate, not their
   percentiles. Standalone Hello attribution retains its cumulative owner-check field.
+  Schema 4 also reports three `read_128k_` stages, **only for successful adapter
+  chunks of exactly 128 KiB** selected by the same request-ID rule. Smaller
+  requests do not contribute zeros. On this 8 KiB PostgreSQL build that means
+  16 pages per sample, not the average batch size:
+
+  | Stage suffix | Timed work |
+  | --- | --- |
+  | `chunk` | From immediately before the typed read until it returns, before PG buffer completion. |
+  | `typed_exchange` | Request/response round trip including PgWait, validation, scatter, loan release and transport observation. **Inside** `chunk`. |
+  | `direct_scatter` | Copy the validated response loan into PG's possibly discontiguous pages. **Inside** `response_poll` and `typed_exchange`. |
+
+  The chunk stages are published together after scatter. A snapshot can fall
+  between transport completion and chunk publication, so their window counts
+  need not line up exactly with transport counts. Do not add these nested
+  stages. They do not measure service copies, later PostgreSQL checksum/page
+  validation, or SQL time. The staged adapter (schema 3) instead reported
+  separate staging allocation, reply-to-owned, owned-to-staging, and final
+  scatter timings. Its `typed_exchange` excluded the last two copies. Compare
+  whole chunks across schemas, not differently scoped individual stages.
 - `service-profile.json`: sampled page jobs admitted after validation in a
   one-shot profiling window. The runner sends SIGUSR1 to its own service after
   warmup and SIGUSR2 after measurement. Queue, preparation, blocking-worker queue,
@@ -377,8 +397,73 @@ These are medians of three fixed-work release runs per cell. Overlap helped
 even when both reads could not enter the file workers together. Conversely,
 seeing two submitted jobs did not double throughput. Neither result predicts
 what a PostgreSQL backend would gain from pipelining, or how a slower device
-would behave. A useful next comparison is the cost of staging/copying a 128 KiB
-reply on the SQL path before changing the async or same-fork ordering contract.
+would behave.
+
+#### Where a 128 KiB SQL read spends time
+
+For the staged adapter baseline (schema 3), using the settled scale-2 configuration above,
+compare `--modes file-service`
+and `--scan-combine-pages 16` with `--profile-io-every 0` versus `64`. Run
+three fresh pairs, reversing the off/on order for the middle pair. Both arms
+read 9.88 MiB/scan and averaged about 14.55 pages per RPC. Median logical
+throughput was 979 MiB/s off and 982 MiB/s on; the paired changes ranged
+from -0.9% to +2.0%. This does not resolve a throughput penalty from profiling.
+
+Pooling stage totals for **1,387 successful exact-size samples** across the
+three profiled runs (not mixing smaller RPCs):
+
+| PostgreSQL-side stage | Mean wall time per 128 KiB chunk |
+| --- | ---: |
+| Whole adapter chunk | 178.54 us |
+| Staging allocation | 2.63 us |
+| Typed exchange, including the reply copy below | 167.00 us |
+| Shared-memory reply to owned frame | 52.08 us |
+| Validated owned frame to staging | 3.32 us |
+| Scatter into PostgreSQL buffers | 5.09 us |
+
+Staging allocation plus owned-to-staging copy took 5.96 us (3.3% of the
+chunk). All three payload copies plus staging allocation accounted for 63.13 us
+(35.4%). The largest was **materializing the shared-memory reply**, not the
+last scatter. Its 52.08 us includes allocating the destination and touching the
+source and destination memory; this is neither pure CPU memcpy time nor time
+that a different implementation would necessarily save.
+
+#### Direct scatter comparison
+
+The direct adapter copies each successful reply from shared memory into the
+PostgreSQL pages, without allocating an owned frame or staging vector.
+It still reads the shared memory and writes all destination bytes. The
+[validation and lifetime contract](storage-service.md#client-behavior-and-recovery)
+applies before any destination in that request is touched.
+
+Three staged/direct pairs used the same PostgreSQL, file service, and
+unprofiled runner binaries. The extension hashes were `f40854109c` (staged)
+and `2f799b6af8` (direct). The order reversed in the middle pair. Each scan
+used the scale-2, 16 MiB buffer fixture, a clean restart, 20 s warmup, and
+10 s measurement. Point reads used the default scale-1 fixture, 2 s warmup,
+and 10 s measurement. Medians with profiling **off**:
+
+| Metric | Staged | Direct |
+| --- | ---: | ---: |
+| Scan logical MiB/s | 955 | 1,289 |
+| Whole scan p95 (ms) | 30.36 | 21.69 |
+| Actual service MiB read/scan | 9.879 | 9.876 |
+| Pages/read request | 14.57 | 14.57 |
+| Point reads/s | 7,504 | 7,619 |
+| Point-read p95 (us) | 204 | 200 |
+
+Scan throughput rose **35%** (paired gains 23-41%). The point-read difference
+was small (+1.5%); this is primarily a multiblock scan improvement. Neither
+the number of outstanding reads nor the file service was changed.
+
+Separate matched runs sampled every 64th request, using the corresponding
+schema 3/4 runner for profile decoding. Both arms peaked at one outstanding
+read; 88.4% of requests carried 16 pages. Pooled whole-chunk means were
+175.77 us staged (1,405 exact-size samples) and 113.63 us direct (1,798
+samples). The staged reply-to-owned step alone took 51.57 us; the direct
+loan-to-destination scatter took 5.25 us. PostgreSQL CPU fell from 0.750
+to 0.543 ms per logical MiB. These are elapsed timings and sampled CPU on a
+warm file service, not device bandwidth, async I/O, or a zero-copy claim.
 
 ### Runner limits and outputs
 

@@ -288,6 +288,14 @@ pub(crate) fn header_len(prefix: [u8; HEADER_PREFIX_BYTES]) -> io::Result<usize>
 }
 
 pub fn decode_message(bytes: &[u8]) -> io::Result<Frame> {
+    let (header, payload) = decode_message_parts(bytes)?;
+    Ok(Frame {
+        header,
+        payload: payload.to_vec(),
+    })
+}
+
+fn decode_message_parts(bytes: &[u8]) -> io::Result<(Header, &[u8])> {
     let prefix = bytes
         .get(..HEADER_PREFIX_BYTES)
         .ok_or_else(|| malformed("message has no header prefix"))?;
@@ -302,10 +310,7 @@ pub fn decode_message(bytes: &[u8]) -> io::Result<Frame> {
             "message length differs from its declared payload",
         ));
     }
-    Ok(Frame {
-        header,
-        payload: payload.to_vec(),
-    })
+    Ok((header, payload))
 }
 
 pub fn encode_message<'a>(

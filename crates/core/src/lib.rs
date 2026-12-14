@@ -144,8 +144,16 @@ fn pg_spd_io_profile() -> TableIterator<
     let count = |value| i64::try_from(value).expect("pg_spd profile exceeded SQL bigint");
     let mut rows = Vec::new();
     for (operation, name) in ["read", "write"].iter().enumerate() {
-        for (stage, label) in pg_spd_protocol::profile::CLIENT_STAGES.iter().enumerate() {
-            let histogram = &data.stages[operation][stage];
+        use pg_spd_protocol::profile::{CLIENT_STAGES, READ_COPY_STAGES};
+        let copy_stages = READ_COPY_STAGES
+            .iter()
+            .zip(&profile.read_copy)
+            .filter(|_| operation == 0);
+        for (label, histogram) in CLIENT_STAGES
+            .iter()
+            .zip(&data.stages[operation])
+            .chain(copy_stages)
+        {
             rows.push((
                 (*name).to_owned(),
                 (*label).to_owned(),

@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pg_spd_protocol::profile::{BUCKETS, CLIENT_STAGES, Histogram};
+use pg_spd_protocol::profile::{BUCKETS, CLIENT_STAGES, Histogram, READ_COPY_STAGES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -28,18 +28,26 @@ fn bucket_count(buckets: &[u64]) -> Result<u64> {
     })
 }
 
+fn client_stages(operation: &str) -> impl Iterator<Item = &'static str> {
+    CLIENT_STAGES.into_iter().chain(
+        READ_COPY_STAGES
+            .into_iter()
+            .filter(move |_| operation == "read"),
+    )
+}
+
 fn profile_rows(snapshot: &Value) -> Result<BTreeMap<(String, String), ProfileRow>> {
     let rows: Vec<ProfileRow> = serde_json::from_value(snapshot["io_profile"].clone())
         .context("missing PostgreSQL I/O profile snapshot")?;
     ensure!(
-        rows.len() == CLIENT_STAGES.len() * 2,
+        rows.len() == CLIENT_STAGES.len() * 2 + READ_COPY_STAGES.len(),
         "unexpected profile row count"
     );
     let mut result = BTreeMap::new();
     for row in rows {
         ensure!(
             ["read", "write"].contains(&row.operation.as_str())
-                && CLIENT_STAGES.contains(&row.stage.as_str()),
+                && client_stages(&row.operation).any(|s| s == row.stage),
             "unknown profile operation/stage"
         );
         ensure!(row.buckets.len() == BUCKETS, "unexpected histogram size");
@@ -70,7 +78,7 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
         let mut returned = 0;
         let mut unreturned_before = 0;
         let mut unreturned_after = 0;
-        for stage in CLIENT_STAGES {
+        for stage in client_stages(operation) {
             let key = (operation.to_owned(), stage.to_owned());
             let before = before.get(&key).context("missing before stage")?;
             let after = after.get(&key).context("missing after stage")?;
@@ -164,9 +172,9 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
         );
     }
     Ok(json!({
-        "schema_version": 2, "operations": operations,
+        "schema_version": 4, "operations": operations,
         "scope": "shared PostgreSQL completion-counter deltas between measurement snapshots; full durations of exchanges started before the first snapshot can be included, as can concurrent background page I/O",
-        "timing": "transport exchanges with actual PgWait; excludes connection creation, typed-client validation/copy-out and adapter scatter, and does not classify later SQL/page validation errors",
+        "timing": "exchange_total includes PgWait, decoding, typed validation and scoped copy. read_128k stages cover only successful sampled 128 KiB adapter chunks; direct_scatter is nested in response_poll and typed_exchange, which is nested in chunk. Chunk ends before PostgreSQL buffer completion.",
         "percentiles": "power-of-two microsecond histogram upper bounds; do not subtract percentile values",
     }))
 }
@@ -421,7 +429,7 @@ mod tests {
     fn snapshot(attempted: u64, returned: u64) -> Value {
         let mut rows = Vec::new();
         for operation in ["read", "write"] {
-            for stage in CLIENT_STAGES {
+            for stage in client_stages(operation) {
                 let (nanos, bucket) = match stage {
                     "exchange_total" => (17000, 5),
                     "host_wait" => (7000, 3),
