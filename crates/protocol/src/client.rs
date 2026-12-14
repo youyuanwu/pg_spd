@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     Header, Kind, MAX_ERROR_BYTES, Operation, OperationMode, RelationId, Status, StoreIdentity,
-    malformed, shm,
+    malformed, profile::timed, shm,
 };
 
 #[derive(Default)]
@@ -157,7 +157,7 @@ impl<W: shm::Wait> Client<W> {
         };
         client.wait.check_interrupts()?;
         let header = client.header(Operation::Hello, None);
-        shm::timed(hello, || {
+        timed(hello, || {
             client.exchange_until(header, &[], deadline, exchange, |_| {})
         })?;
         Ok(client)
@@ -213,7 +213,7 @@ impl<W: shm::Wait> Client<W> {
             |result, bytes, copy| -> io::Result<_> {
                 let rejection = Self::validate_response(header, result, bytes)?;
                 if rejection.is_none() && header.operation == Operation::Read {
-                    shm::timed(copy, || consume(bytes));
+                    timed(copy, || consume(bytes));
                 }
                 Ok((result, rejection))
             },
@@ -339,7 +339,7 @@ impl<W: shm::Wait> Client<W> {
             })
             .unzip();
         header.count = self.page_count(byte_len)?;
-        let result = shm::timed(exchange, || {
+        let result = timed(exchange, || {
             self.exchange_until(header, &[], self.deadline()?, transport, consume)
         });
         if let Some(t) = timings {

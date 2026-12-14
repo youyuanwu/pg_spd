@@ -36,6 +36,7 @@ use iceoryx2_cal::{
 
 use crate::{
     Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message_parts, encode_message,
+    profile::timed,
 };
 
 pub const DEFAULT_MAX_CLIENTS: usize = 8;
@@ -114,15 +115,6 @@ impl ExchangeTimings {
             + self.pending.token.elapsed
             + self.pending.server_id.elapsed
     }
-}
-
-pub(crate) fn timed<T>(elapsed: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T {
-    let started = elapsed.as_ref().map(|_| Instant::now());
-    let result = operation();
-    if let Some((elapsed, started)) = elapsed.zip(started) {
-        *elapsed += started.elapsed();
-    }
-    result
 }
 
 #[derive(Debug, Default, ZeroCopySend)]

@@ -12,7 +12,7 @@ use std::{
 use pg_spd_protocol::{Frame, Header, Operation, Status, decode_message, shm};
 use pg_spd_storage::{
     PageIo,
-    file::FileBackend,
+    file::{FileBackend, WriteTimings},
     store::{IoTicket, PageStore},
 };
 use tokio::{
@@ -36,6 +36,7 @@ struct JobResult {
     result: io::Result<Vec<u8>>,
     started: Option<Instant>,
     finished: Option<Instant>,
+    write: Option<WriteTimings>,
 }
 
 struct JobTiming {
@@ -272,10 +273,10 @@ impl Coordinator {
         self.queue.len() + self.active.len() + usize::from(self.lifecycle.is_some())
     }
 
-    fn submitted_reads(&self) -> usize {
+    fn submitted(&self, operation: Operation) -> usize {
         self.active
             .values()
-            .filter(|job| job.header.operation == Operation::Read)
+            .filter(|job| job.header.operation == operation)
             .count()
     }
 
@@ -284,15 +285,16 @@ impl Coordinator {
             .profile
             .as_ref()
             .filter(|profile| profile.window_open());
-        if frame.header.operation == Operation::Read
+        let operation = frame.header.operation;
+        if matches!(operation, Operation::Read | Operation::Write)
             && let Some(profile) = profile
         {
             let queued = self
                 .queue
                 .iter()
-                .filter(|q| q.frame.header.operation == Operation::Read)
+                .filter(|q| q.frame.header.operation == operation)
                 .count();
-            profile.admit_read(frame.header.count, self.submitted_reads() + queued + 1)?;
+            profile.admit_pages(frame.header, self.submitted(operation) + queued + 1)?;
         }
         let admitted =
             if let Some(profile) = profile.filter(|profile| profile.samples(frame.header)) {
@@ -400,11 +402,14 @@ impl Coordinator {
                         if let Some(hook) = hook {
                             hook(header);
                         }
-                        let result = io.execute();
+                        let mut write = (sampled && header.operation == Operation::Write)
+                            .then(WriteTimings::default);
+                        let result = io.execute_with_write_timings(write.as_mut());
                         JobResult {
                             result,
                             started,
                             finished: sampled.then(Instant::now),
+                            write,
                         }
                     });
                     self.active.insert(
@@ -420,10 +425,8 @@ impl Coordinator {
                             }),
                         },
                     );
-                    if header.operation == Operation::Read
-                        && let Some(profile) = self.profile.as_ref().filter(|p| p.window_open())
-                    {
-                        profile.submit_read(self.submitted_reads())?;
+                    if let Some(profile) = self.profile.as_ref().filter(|p| p.window_open()) {
+                        profile.submit_pages(header, self.submitted(header.operation))?;
                     }
                 }
                 Err(error) => {
@@ -461,6 +464,7 @@ impl Coordinator {
                         result: Err(io::Error::other(format!("file worker failed: {error}"))),
                         started: None,
                         finished: None,
+                        write: None,
                     },
                 )
             }
@@ -497,6 +501,12 @@ impl Coordinator {
             let end = Instant::now();
             let profile = self.profile.as_ref().expect("enabled profile");
             let completion = job.finished.map(|finished| end - finished);
+            if delivered
+                && response.header.status == Status::Ok
+                && let Some(write) = job.write
+            {
+                profile.write_job(write)?;
+            }
             if delivered
                 && let Some(((reply, handoff), completion)) = reply.zip(handoff).zip(completion)
             {

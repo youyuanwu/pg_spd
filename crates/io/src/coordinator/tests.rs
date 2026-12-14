@@ -312,6 +312,36 @@ fn read_reply_timings_select_successful_deliveries_by_payload_size() -> io::Resu
 }
 
 #[test]
+fn write_stage_profile_excludes_an_undelivered_completion() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        let profile = Arc::new(Profile::new(1)?);
+        profile.started.store(true, Ordering::Relaxed);
+        owner.profile = Some(profile.clone());
+        let client = shm::Client::open(directory.ipc())?;
+        let submit = |owner: &mut Coordinator| {
+            enqueue(owner, &client, 1, Operation::Write, MAIN, &[11; PAGE])
+        };
+        let first = submit(&mut owner)?;
+        owner.schedule()?;
+        finish_one(&mut owner).await?;
+        assert_eq!(status(&first)?, Status::Ok);
+        drop(first);
+        drop(submit(&mut owner)?);
+        drop(client);
+        owner.schedule()?;
+        finish_one(&mut owner).await?;
+        let report = profile.report()?;
+        assert_eq!(report["operations"]["write"]["attempted"], 2);
+        for stage in ["write_all_at", "sync_all"] {
+            assert_eq!(report["successful_write_jobs"][stage]["samples"], 1);
+        }
+        owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
 fn inline_controls_complete_without_workers_and_preserve_errors_and_fencing() -> io::Result<()> {
     file_runtime()?.block_on(async {
         let directory = support::TestDirectory::new()?;
@@ -407,6 +437,9 @@ fn independent_forks_overlap_but_never_exceed_two_file_workers() -> io::Result<(
     file_runtime()?.block_on(async {
         let directory = support::TestDirectory::new()?;
         let mut owner = fixture(&directory).await?;
+        let profile = Arc::new(Profile::new(64)?);
+        profile.started.store(true, Ordering::Relaxed);
+        owner.profile = Some(profile.clone());
         let first = Arc::new(Gate::default());
         let second = Arc::new(Gate::default());
         let release = ReleaseOnDrop(vec![first.clone(), second.clone()]);
@@ -459,6 +492,15 @@ fn independent_forks_overlap_but_never_exceed_two_file_workers() -> io::Result<(
         );
         assert_eq!(owner.active.len(), FILE_WORKERS);
         assert_eq!(owner.queue.len(), 1);
+        let report = profile.report()?;
+        assert_eq!(report["writes"]["peak_outstanding"], 3);
+        assert_eq!(report["writes"]["peak_submitted"], 2);
+        assert_eq!(
+            report["writes"]["requests_by_page_count"],
+            serde_json::json!({"1": 3})
+        );
+        assert_eq!(report["reads"]["requests"], 0);
+        assert_eq!(report["operations"]["write"]["attempted"], 0);
         assert!(starts.try_recv().is_err(), "third job must stay queued");
         release.0[0].release();
         finish_one(&mut owner).await?;

@@ -12,6 +12,7 @@ use pg_spd_protocol::{
     Header, Operation,
     profile::{Histogram, ProfileData, READ_COPY_BYTES, SERVER_STAGES},
 };
+use pg_spd_storage::file::WriteTimings;
 use serde_json::{Value, json};
 
 pub struct Profile {
@@ -19,14 +20,34 @@ pub struct Profile {
     pub started: Arc<AtomicBool>,
     pub stopped: Arc<AtomicBool>,
     data: Mutex<ProfileData<{ SERVER_STAGES.len() }>>,
-    reads: Mutex<ReadShape>,
+    shapes: Mutex<[PageShape; 2]>,
+    read_timings: Mutex<ReadTimings>,
+    writes: Mutex<[Histogram; 2]>,
 }
 
 #[derive(Default)]
-struct ReadShape {
+struct PageShape {
     by_page_count: BTreeMap<u32, u64>,
     peak_outstanding: usize,
     peak_submitted: usize,
+}
+
+impl PageShape {
+    fn report(&self) -> Value {
+        let requests: u64 = self.by_page_count.values().sum();
+        let pages: u64 = self
+            .by_page_count
+            .iter()
+            .map(|(pages, n)| u64::from(*pages) * n)
+            .sum();
+        json!({ "requests": requests, "pages": pages, "requests_by_page_count": self.by_page_count,
+            "pages_per_request": (requests > 0).then(|| pages as f64 / requests as f64),
+            "peak_outstanding": self.peak_outstanding, "peak_submitted": self.peak_submitted })
+    }
+}
+
+#[derive(Default)]
+struct ReadTimings {
     replies: [Histogram; REPLY_STAGES.len()],
     replies_128k: [Histogram; REPLY_STAGES.len()],
 }
@@ -66,7 +87,9 @@ impl Profile {
             started: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
             data: Mutex::new(ProfileData::default()),
-            reads: Mutex::default(),
+            shapes: Mutex::default(),
+            read_timings: Mutex::default(),
+            writes: Mutex::default(),
         })
     }
 
@@ -79,22 +102,24 @@ impl Profile {
             && header.request_id.is_multiple_of(self.every)
     }
 
-    pub(crate) fn admit_read(&self, pages: u32, outstanding: usize) -> io::Result<()> {
-        let mut reads = self
-            .reads
+    pub(crate) fn admit_pages(&self, header: Header, outstanding: usize) -> io::Result<()> {
+        let mut shapes = self
+            .shapes
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
-        *reads.by_page_count.entry(pages).or_default() += 1;
-        reads.peak_outstanding = reads.peak_outstanding.max(outstanding);
+        let shape = &mut shapes[Self::operation(header)];
+        *shape.by_page_count.entry(header.count).or_default() += 1;
+        shape.peak_outstanding = shape.peak_outstanding.max(outstanding);
         Ok(())
     }
 
-    pub(crate) fn submit_read(&self, submitted: usize) -> io::Result<()> {
-        let mut reads = self
-            .reads
+    pub(crate) fn submit_pages(&self, header: Header, submitted: usize) -> io::Result<()> {
+        let mut shapes = self
+            .shapes
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
-        reads.peak_submitted = reads.peak_submitted.max(submitted);
+        let shape = &mut shapes[Self::operation(header)];
+        shape.peak_submitted = shape.peak_submitted.max(submitted);
         Ok(())
     }
 
@@ -106,7 +131,7 @@ impl Profile {
         completion_and_reply: Duration,
     ) -> io::Result<()> {
         let mut reads = self
-            .reads
+            .read_timings
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         let durations = [
@@ -132,6 +157,16 @@ impl Profile {
             Operation::Write => 1,
             _ => unreachable!("profiled page operation"),
         }
+    }
+
+    pub(crate) fn write_job(&self, timings: WriteTimings) -> io::Result<()> {
+        let mut writes = self
+            .writes
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        writes[0].observe(timings.write_all_at);
+        writes[1].observe(timings.sync_all);
+        Ok(())
     }
 
     pub(crate) fn begin(&self, header: Header) -> io::Result<()> {
@@ -169,24 +204,26 @@ impl Profile {
             }));
         }
         let reads = self
-            .reads
+            .read_timings
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
-        let requests: u64 = reads.by_page_count.values().sum();
-        let pages: u64 = reads
-            .by_page_count
-            .iter()
-            .map(|(pages, n)| u64::from(*pages) * n)
-            .sum();
+        let shapes = self
+            .shapes
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let writes = self
+            .writes
+            .lock()
+            .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(json!({
-            "schema_version": 3, "sample_every": self.every,
+            "schema_version": 5, "sample_every": self.every,
+            "successful_write_jobs": stage_report(["write_all_at", "sync_all"], &writes),
             "successful_read_replies": {
                 "all": stage_report(REPLY_STAGES, &reads.replies),
                 "exact_128k": stage_report(REPLY_STAGES, &reads.replies_128k),
             },
-            "reads": { "requests": requests, "pages": pages, "requests_by_page_count": reads.by_page_count,
-                "pages_per_request": (requests > 0).then(|| pages as f64 / requests as f64),
-                "peak_outstanding": reads.peak_outstanding, "peak_submitted": reads.peak_submitted },
+            "reads": shapes[0].report(),
+            "writes": shapes[1].report(),
             "started": self.started.load(Ordering::Relaxed),
             "stopped": self.stopped.load(Ordering::Relaxed),
             "scope": "validated page requests admitted between one SIGUSR1/SIGUSR2 window; accepted jobs may complete after the stop signal",

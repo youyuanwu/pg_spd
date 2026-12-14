@@ -371,6 +371,13 @@ to coordinator handoff, response loan acquisition/initialization, payload copy,
 send, and targeted notification. It reports both all sizes and exactly 128 KiB.
 These timers do not measure client scheduling latency. File workers still own
 their buffers; no response loan leaves the coordinator.
+Service schema 4 also times the file worker's `write_all_at` and `sync_all`
+separately for sampled existing-page writes. Both must succeed before the
+service sends OK; the two timings are published only when send and notification
+also succeed. Profiling neither adds a sync nor defers one.
+Schema 5 also records **all** validated write admissions by request size and
+peak queued-plus-submitted and submitted-but-not-reaped writes. Reads and
+writes are counted separately; these are service depths, not device depths.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter

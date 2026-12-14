@@ -233,6 +233,17 @@ The runner records:
   enclosing total to get the uninstrumented remainder (ticket completion,
   frame/header handling and other coordinator work). Do not add the enclosing
   stage to its parts or add service time to PostgreSQL host wait: they overlap.
+  Service schema 4 adds `successful_write_jobs.write_all_at` and `.sync_all`.
+  These disjoint wall times sit inside `operations.write.stages.file_job`.
+  Only sampled existing-page writes whose file work, response send, and
+  notification all succeeded contribute. Thus their counts are not counts of
+  every attempted syscall or hardware flush, nor do they include growth,
+  journal mutations, or explicit barriers.
+  Service schema 5 adds `writes`, the write counterpart to `reads`: request
+  and page totals, `requests_by_page_count`, `pages_per_request`,
+  `peak_outstanding`, and `peak_submitted`. It counts **all** validated
+  `Write` requests in the admission window regardless of timing sampling;
+  extension and explicit sync operations are not page writes.
 - `resources.json`: 250 ms `/proc` samples of only the owned PostgreSQL process
   tree, service process (including its threads), pgbench, and runner. CPU is
   sampled user+system time; 100% means one core. Short-lived processes and CPU
@@ -411,7 +422,7 @@ This tests overlapping **independent clients**, not PostgreSQL async scans.
 
 To compare two service builds, set `PG_SPD_COMPARE_SERVICE` to the absolute
 path to a second optimized `pg_spd_io` executable and run the same command.
-Both builds need service profile schema 3. The test pairs the executables in
+Both builds need the read timing fields from service profile schema 3 or later. The test pairs the executables in
 each cell and reverses their order on the middle repetition. Rows identify
 the executable and include sampled read counts and nanosecond totals for
 submission-to-worker-start and worker-finish-to-coordinator. Pool each total
@@ -581,6 +592,90 @@ dispatch penalty. Keep Tokio dispatch: lower sampled submission latency alone
 did not justify a second worker implementation. The local run retained its
 fixed-work rows, SQL manifests and prototype patch under
 `.pgrx/bench-results/worker-dispatch/`; the dedicated pool is not in the service.
+
+#### Durable overwrites at fixed byte count
+
+On Linux, choose a **disk-backed** temporary directory; `/tmp` can be tmpfs.
+The diagnostic checks the actual store filesystem with GNU `stat` and refuses
+tmpfs/ramfs. For example, on a disk-backed checkout:
+
+```sh
+TMPDIR="$PWD/.pgrx" cargo test --release --locked -p pg_spd_io --test service \
+    durable_write::fixed_work_overwrites -- --exact --ignored --nocapture
+```
+
+Each cell fills and syncs a fresh 16 MiB relation before timing. One persistent
+typed client then overwrites all 2,048 pages sequentially, with one request
+outstanding, using identical block-specific bytes. The only change in work is
+the number of adjacent pages per request. Each OK still follows the file sync
+for its entire request. No growth, retry or final barrier is part of the timed
+phase. After clean shutdown the service reopens the store, checks EOF and
+compares every byte before reporting a `durable_write` row. This checks reopen,
+not power-loss recovery. It is not a PostgreSQL update or WAL benchmark.
+
+Two series of three paired repetitions on ext4, with size and profiling
+order reversed in the middle repetition of each series:
+
+| Metric | 8 KiB request | 128 KiB request |
+| --- | ---: | ---: |
+| Acknowledgements per 16 MiB overwrite | 2,048 | 128 |
+| Payload MiB/s (profiling off, median) | 2.56 | 34.59 |
+| Per-request acknowledgement p95 (ms, median of runs, off) | 3.815 | 4.287 |
+| Successful file-job `sync_all` calls/MiB (observed, profiling every write) | 128 | 8 |
+| Mean `write_all_at` per request (us, profiled) | 15.8 | 30.1 |
+| Mean `sync_all` per request (ms, profiled) | 2.93 | 3.40 |
+
+The profiled runs timed 12,288 small and 768 large writes. With no overlap,
+`sync_all` occupied about **95% of the measured client wall time** in both
+arms. Batching delivered **13.2-14.1x** as many bytes per second across the
+unprofiled pairs, not lower acknowledgement latency. It amortized the sync
+and IPC round trip over 16 pages already available to the caller. This is not
+group commit across independent requests, nor evidence that PostgreSQL has
+16 adjacent dirty pages ready at once. Check actual PostgreSQL write sizes and
+concurrency before designing a shared flush; never acknowledge a mutation
+before its durability barrier completes.
+
+#### What a PostgreSQL checkpoint actually sends
+
+The fixed-work checkpoint diagnostic uses a fresh file-service cluster per
+repetition, not pgbench. Select a disk-backed `PGRX_HOME` and release
+binaries for the patched PostgreSQL, extension, and service:
+
+```sh
+PG_SPD_BENCH_TEST_PG_CONFIG="$PGRX_HOME/pg19/bin/pg_config" \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_io" \
+    cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+    checkpoint_writes::fixed_dirty_heap -- --exact --ignored --nocapture
+```
+
+In the routed tablespace the diagnostic creates an unindexed permanent heap
+with room for in-page updates (`fillfactor=40`), inserts 1,536 rows, freezes
+it, and checkpoints setup. It changes every row without growing the occupied
+block range and verifies no routed writes occurred during that update. Only
+then does it open the service window, time one explicit `CHECKPOINT`, and
+close the window. It requires exactly one requested, completed checkpoint
+and no timed checkpoint in that interval. Routed write callbacks must all
+belong to the checkpointer; their block total must match the service's size
+histogram, and each request must have a successful sync and reply. After
+restarting PostgreSQL it verifies the updated rows and heap geometry.
+Each case saves `settings.json`, `service-profile.json` and `checkpoint.json`.
+
+All three release runs on ext4 had **86 occupied heap pages** and the same
+checkpoint shape: **88 routed write callbacks, 88 blocks, 88 one-page requests
+(704 KiB), and 88 successful file-job syncs**. Peak admitted and submitted
+write depth were both **one**. The checkpoints took 276-286 ms (median 282 ms).
+With no file jobs overlapping, the 264 timed `sync_all` calls averaged 2.87 ms
+and occupied 89.9% of checkpoint wall time. These are profiled measurements
+of a small, explicit checkpoint on an otherwise idle assertion-enabled PG19.
+
+This matches PostgreSQL's [buffer checkpoint loop](../postgres/src/backend/storage/buffer/bufmgr.c),
+which flushes one buffer at a time, and the adapter waits for its durable
+reply. The service never had a second write from this checkpoint to share a
+flush with. Waiting longer at the service cannot make that requester submit
+its next page. Measure contiguous same-fork runs before considering a
+PostgreSQL-side vectored checkpoint write. Concurrent foreground writers or
+a buffer-pressure workload could present different opportunities; this probe
+does not justify acknowledging writes before sync.
 
 ### Runner limits and outputs
 

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod checkpoint_writes;
 mod fixture;
 mod probes;
 mod process;

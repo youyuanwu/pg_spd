@@ -4,17 +4,8 @@ use serde_json::{Value, json};
 const PAGES: usize = 16;
 const REQUESTS: usize = 16_384;
 
-fn signal(service: &Service, signal: libc::c_int) -> io::Result<()> {
-    let pid = service.child.as_ref().expect("owned service").id();
-    if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> {
-    let mut service = Service::with_binary(3, true, binary)?;
+    let mut service = Service::with_binary(3, 64, binary)?;
     let ranges = [
         (MAIN, 0),
         if same_fork {
@@ -76,7 +67,7 @@ fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> 
             }
             starters.push(go);
         }
-        signal(&service, libc::SIGUSR1)?;
+        service.signal(libc::SIGUSR1)?;
         control.ping()?;
         let start = Instant::now();
         for go in starters {
@@ -88,7 +79,7 @@ fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> 
         }
         Ok(last - start)
     })?;
-    signal(&service, libc::SIGUSR2)?;
+    service.signal(libc::SIGUSR2)?;
     drop(control);
     service.stop(false)?;
     let report: Value =

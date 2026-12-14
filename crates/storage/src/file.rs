@@ -11,7 +11,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+use pg_spd_protocol::profile::timed;
 
 use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
 
@@ -378,16 +381,31 @@ pub struct FileIo {
     completed: bool,
 }
 
+#[derive(Default)]
+pub struct WriteTimings {
+    pub write_all_at: Duration,
+    pub sync_all: Duration,
+}
+
 impl FileIo {
     /// Execute on a blocking worker, retaining the object and store lock.
-    pub fn execute(mut self) -> io::Result<Vec<u8>> {
+    pub fn execute(self) -> io::Result<Vec<u8>> {
+        self.execute_with_write_timings(None)
+    }
+
+    pub fn execute_with_write_timings(
+        mut self,
+        mut timings: Option<&mut WriteTimings>,
+    ) -> io::Result<Vec<u8>> {
         let result = (|| {
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("file store is fenced"));
             }
             if self.write {
-                self.file.write_all_at(&self.pages, self.offset)?;
-                self.file.sync_all()?;
+                timed(timings.as_deref_mut().map(|t| &mut t.write_all_at), || {
+                    self.file.write_all_at(&self.pages, self.offset)
+                })?;
+                timed(timings.map(|t| &mut t.sync_all), || self.file.sync_all())?;
                 self.dirty.store(false, Ordering::Release);
                 Ok(Vec::new())
             } else {
@@ -627,7 +645,18 @@ mod tests {
                 ErrorKind::WouldBlock
             );
             job.execute()?;
-            FileBackend::open(directory.path(), options)?;
+            let mut backend = FileBackend::open(directory.path(), options)?;
+            // A positional write to /dev/null succeeds, but syncing it does not.
+            backend.object(id)?.file =
+                Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
+            let job = backend.prepare_io(id, 0, PageIo::Write { pages: vec![37] })?;
+            let mut timings = WriteTimings::default();
+            assert!(job.execute_with_write_timings(Some(&mut timings)).is_err());
+            assert!(
+                timings.sync_all > Duration::ZERO,
+                "the write reached the sync"
+            );
+            assert!(backend.is_fenced());
             Ok(())
         })
     }

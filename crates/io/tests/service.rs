@@ -101,14 +101,10 @@ impl Service {
     }
 
     fn with_capacity(max_clients: usize) -> io::Result<Self> {
-        Self::with_binary(
-            max_clients,
-            false,
-            Path::new(env!("CARGO_BIN_EXE_pg_spd_io")),
-        )
+        Self::with_binary(max_clients, 0, Path::new(env!("CARGO_BIN_EXE_pg_spd_io")))
     }
 
-    fn with_binary(max_clients: usize, profile: bool, binary: &Path) -> io::Result<Self> {
+    fn with_binary(max_clients: usize, profile_every: u32, binary: &Path) -> io::Result<Self> {
         let directory = TestDirectory::new()?;
         let ipc = directory.ipc().to_path_buf();
         let store = support::private_dir(directory.path(), "store")?;
@@ -130,11 +126,11 @@ impl Service {
             directory,
             max_clients,
         };
-        service.start(profile)?;
+        service.start(profile_every)?;
         Ok(service)
     }
 
-    fn start(&mut self, profile: bool) -> io::Result<()> {
+    fn start(&mut self, profile_every: u32) -> io::Result<()> {
         assert!(self.child.is_none());
         let log = File::create(self.directory.path().join("service.log"))?;
         let mut command = Command::new(&self.binary);
@@ -143,9 +139,11 @@ impl Service {
             .arg(&self.store)
             .arg(&self.ipc)
             .arg(IDENTITY.cluster_id.to_string());
-        if profile {
+        if profile_every != 0 {
             command
-                .args(["--profile-every", "64", "--profile-output"])
+                .arg("--profile-every")
+                .arg(profile_every.to_string())
+                .arg("--profile-output")
                 .arg(self.directory.path().join("profile.json"));
         }
         self.child = Some(
@@ -195,14 +193,20 @@ impl Service {
             .unwrap_or_else(|error| format!("cannot read service log: {error}"))
     }
 
+    fn signal(&self, signal: libc::c_int) -> io::Result<()> {
+        let pid = self.child.as_ref().expect("owned service").id();
+        if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
     fn stop(&mut self, crash: bool) -> io::Result<()> {
         if crash {
             self.child.as_mut().expect("running service").kill()?;
         } else {
-            let pid = self.child.as_ref().expect("running service").id();
-            if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
+            self.signal(libc::SIGTERM)?;
         }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -321,7 +325,7 @@ fn shared_memory_lifecycle_and_durable_contents_survive_service_restarts() -> io
     service.stop(false)?;
     assert_eq!(client.ping().unwrap_err().kind(), ErrorKind::NotConnected);
 
-    service.start(false)?;
+    service.start(0)?;
     let mut writer = service.client(4)?;
     writer.read_pages(OTHER, 0, &mut actual)?;
     assert_eq!(actual, payload);
@@ -333,7 +337,7 @@ fn shared_memory_lifecycle_and_durable_contents_survive_service_restarts() -> io
         ErrorKind::NotConnected,
         "a killed owner must be rejected before attempting another request"
     );
-    service.start(false)?;
+    service.start(0)?;
     assert!(
         writer
             .create(
@@ -831,3 +835,7 @@ mod support;
 
 #[path = "service/read_overlap.rs"]
 mod read_overlap;
+
+#[cfg(target_os = "linux")]
+#[path = "service/durable_write.rs"]
+mod durable_write;

@@ -93,7 +93,7 @@ impl Fixture {
         }
     }
 
-    pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
+    pub fn provision_cluster(&mut self, options: &Options, stop: &AtomicBool) -> Result<Client> {
         process::run(
             Command::new(self.bin.join("initdb"))
                 .arg("-D")
@@ -219,6 +219,11 @@ impl Fixture {
             })
             .collect();
         write_json(&self.output.join("settings.json"), &settings)?;
+        Ok(client)
+    }
+
+    pub fn provision(&mut self, options: &Options, stop: &AtomicBool) -> Result<()> {
+        let mut client = self.provision_cluster(options, stop)?;
         process::run(
             self.pgbench().args([
                 "-i",
@@ -246,10 +251,14 @@ impl Fixture {
         drop(client);
         self.verify(options.scale)?;
         if options.scan_restart_before_warmup {
-            self.stop_pg()?;
-            self.start_pg(stop)?;
+            self.restart_pg(stop)?;
         }
         Ok(())
+    }
+
+    pub fn restart_pg(&mut self, stop: &AtomicBool) -> Result<()> {
+        self.stop_pg()?;
+        self.start_pg(stop)
     }
 
     pub fn connect(&self) -> Result<Client> {

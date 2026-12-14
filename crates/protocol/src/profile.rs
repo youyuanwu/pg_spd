@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const BUCKETS: usize = 56;
 pub const OWNER_STAGES: [&str; 4] = [
@@ -35,6 +35,16 @@ pub const SERVER_STAGES: [&str; 6] = [
     "completion_and_reply",
     "total",
 ];
+
+/// Accumulate elapsed time when sampling, without reading the clock otherwise.
+pub fn timed<T>(elapsed: Option<&mut Duration>, operation: impl FnOnce() -> T) -> T {
+    let started = elapsed.as_ref().map(|_| Instant::now());
+    let result = operation();
+    if let Some((elapsed, started)) = elapsed.zip(started) {
+        *elapsed += started.elapsed();
+    }
+    result
+}
 
 #[derive(Clone, Copy)]
 pub struct Histogram {
