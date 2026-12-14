@@ -48,6 +48,14 @@ pub struct FileBackend {
 }
 
 impl FileBackend {
+    pub(crate) fn growth_read_handles(&self) -> (Arc<File>, Arc<AtomicBool>) {
+        (self._lock.clone(), self.failed.clone())
+    }
+
+    pub(crate) fn cached_file(&self, id: ObjectId) -> Option<Arc<File>> {
+        self.objects.get(&id)?.file.clone()
+    }
+
     /// Open or initialize an existing private directory, taking a nonblocking
     /// exclusive lock. The directory must not be modified by other software.
     pub fn open(root: impl AsRef<Path>, options: FileBackendOptions) -> io::Result<Self> {

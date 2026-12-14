@@ -54,6 +54,52 @@ fn assert_error<T>(result: io::Result<T>, expected: ErrorKind) {
     assert_eq!(result.err().expect("operation must fail").kind(), expected);
 }
 
+#[test]
+fn growth_read_leases_check_eof_and_fence_on_uncertain_growth_or_lost_owner() -> io::Result<()> {
+    block_on(async {
+        let directory = tempdir()?;
+        let backend = FileBackend::open(directory.path(), options())?;
+        let mut store = PageStore::initialize(backend, config()).await?;
+        for relation in [MAIN, OTHER] {
+            store.create(relation, OperationMode::Normal).await?;
+            store.extend(relation, 0, &[73; PAGE]).await?;
+        }
+        let (growth, reads) = store.into_file_growth(MAIN)?;
+        assert!(reads.prepare(MAIN, 0, 1).is_none());
+        assert!(reads.prepare(OTHER, 1, 1).is_none());
+        assert!(reads.prepare(OTHER, u32::MAX, 2).is_none());
+        let outstanding = reads.prepare(OTHER, 0, 1).expect("committed page");
+        let (done, result) = growth.run(1, 300, None).await;
+        assert_error(result, ErrorKind::StorageFull);
+        assert!(reads.is_fenced());
+        assert!(outstanding.execute().is_err());
+        assert!(done.resume(reads)?.is_fenced());
+
+        let store =
+            PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
+        assert_eq!(store.nblocks(MAIN)?, 1);
+        let (growth, reads) = store.into_file_growth(MAIN)?;
+        let job = reads.prepare(OTHER, 0, 1).expect("live unrelated fork");
+        drop(growth);
+        assert!(job.execute().is_err());
+        assert!(reads.is_fenced());
+        drop(reads);
+
+        let store =
+            PageStore::open(FileBackend::open(directory.path(), options())?, config()).await?;
+        let (growth, reads) = store.into_file_growth(MAIN)?;
+        let job = reads.prepare(OTHER, 0, 1).unwrap();
+        let (done, result) = growth.run(1, 1, None).await;
+        result?;
+        assert!(
+            done.resume(reads).is_err(),
+            "must not reclaim with a live read lease"
+        );
+        assert!(job.execute().is_err());
+        Ok(())
+    })
+}
+
 async fn page_contract(store: &mut PageStore<impl StorageBackendOps>) -> io::Result<()> {
     for fork in [Fork::Main, Fork::FreeSpaceMap, Fork::VisibilityMap] {
         store

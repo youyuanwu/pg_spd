@@ -12,7 +12,8 @@ use std::{
 use pg_spd_protocol::{Frame, Header, Operation, Status, decode_message, shm};
 use pg_spd_storage::{
     PageIo,
-    file::{FileBackend, WriteTimings},
+    file::{FileBackend, FileIo, WriteTimings},
+    store::file_growth::{FinishedGrowth, GrowthRead, GrowthReads},
     store::{IoTicket, PageStore},
 };
 use tokio::{
@@ -48,14 +49,38 @@ struct JobTiming {
 struct Active {
     request: shm::Request,
     header: Header,
-    ticket: IoTicket,
+    ticket: Option<IoTicket>,
     timing: Option<JobTiming>,
 }
+
+enum PageJob {
+    Normal(FileIo),
+    GrowthRead(GrowthRead),
+}
+
+enum Returned {
+    Whole(PageStore<FileBackend>),
+    Growth(FinishedGrowth),
+}
+
+impl Returned {
+    fn restore(self, reads: Option<GrowthReads>) -> io::Result<PageStore<FileBackend>> {
+        match (self, reads) {
+            (Self::Whole(store), None) => Ok(store),
+            (Self::Growth(growth), Some(reads)) => growth.resume(reads),
+            _ => Err(io::Error::other("lifecycle ownership mismatch")),
+        }
+    }
+}
+
+type LifecycleResult = (Returned, Frame, Option<(Instant, Instant)>);
 
 struct Lifecycle {
     request: shm::Request,
     header: Header,
-    task: JoinHandle<(PageStore<FileBackend>, Frame)>,
+    trace_start: Option<Instant>,
+    reads: Option<GrowthReads>,
+    task: JoinHandle<LifecycleResult>,
 }
 
 pub(super) struct Coordinator {
@@ -68,6 +93,7 @@ pub(super) struct Coordinator {
     housekeeping: Option<JoinHandle<io::Result<shm::CleanupReport>>>,
     limit: usize,
     pub(super) profile: Option<Arc<Profile>>,
+    pub(super) growth_reads: bool,
     #[cfg(test)]
     pub io_hook: Option<Arc<dyn Fn(Header) + Send + Sync>>,
     #[cfg(test)]
@@ -86,6 +112,7 @@ impl Coordinator {
             lifecycle: None,
             housekeeping: None,
             profile: None,
+            growth_reads: false,
             #[cfg(test)]
             io_hook: None,
             #[cfg(test)]
@@ -106,6 +133,9 @@ impl Coordinator {
             if let Some(store) = &mut self.store {
                 store.fence();
             }
+            if let Some(reads) = self.lifecycle.as_ref().and_then(|job| job.reads.as_ref()) {
+                reads.fence();
+            }
             self.queue.clear();
             // Blocking work cannot be cancelled by dropping its future. Account for all jobs.
             while let Some(result) = self.jobs.join_next_with_id().await {
@@ -115,10 +145,15 @@ impl Coordinator {
             }
             if let Some(lifecycle) = self.lifecycle.take() {
                 match lifecycle.task.await {
-                    Ok((mut store, _)) => {
-                        store.fence();
-                        self.store = Some(store);
-                    }
+                    Ok((returned, _, _)) => match returned.restore(lifecycle.reads) {
+                        Ok(mut store) => {
+                            store.fence();
+                            self.store = Some(store);
+                        }
+                        Err(error) => {
+                            eprintln!("pg_spd_io: reclaiming failed lifecycle work: {error}")
+                        }
+                    },
                     Err(error) => eprintln!("pg_spd_io: draining lifecycle work: {error}"),
                 }
             }
@@ -214,11 +249,22 @@ impl Coordinator {
                     self.finish_io(result)?;
                 }
                 result = async { (&mut self.lifecycle.as_mut().expect("lifecycle job").task).await },
-                    if self.lifecycle.is_some() => {
+                    if self.lifecycle.is_some() && self.active.is_empty() => {
                     let lifecycle = self.lifecycle.take().expect("lifecycle job");
                     match result {
-                        Ok((store, response)) => {
+                        Ok((returned, mut response, worker)) => {
+                            let store = returned.restore(lifecycle.reads)?;
+                            if store.is_fenced() && response.header.status == Status::Ok {
+                                response = Frame::error(lifecycle.header, Status::Fenced,"store fenced during growth");
+                            }
                             self.store = Some(store);
+                            if let Some(start) = lifecycle.trace_start
+                                && let Some(profile) = &self.profile
+                                && profile.started.load(Ordering::Relaxed)
+                                && let Some(trace) = &profile.read_trace
+                            {
+                                trace.lifecycle(response.header, start, worker.expect("traced lifecycle"), Instant::now())?;
+                            }
                             self.respond(&lifecycle.request, &response);
                         }
                         Err(error) => {
@@ -311,7 +357,11 @@ impl Coordinator {
     }
 
     fn schedule(&mut self) -> io::Result<()> {
-        if self.lifecycle.is_some() {
+        if let Some(lifecycle) = &self.lifecycle {
+            if lifecycle.reads.is_some() && !lifecycle.task.is_finished() && self.active.is_empty()
+            {
+                self.schedule_growth_read()?;
+            }
             return Ok(());
         }
         let store = self.store.as_ref().expect("coordinator store");
@@ -362,17 +412,83 @@ impl Coordinator {
                     self.respond(&queued.request, &response);
                     continue;
                 }
+                // Include holds spanning window start, or blocking an earlier sampled read after stop.
+                let trace_start = self
+                    .profile
+                    .as_ref()
+                    .filter(|p| {
+                        p.read_trace.is_some()
+                            && (!p.stopped.load(Ordering::Relaxed)
+                                || self.queue.iter().any(|q| {
+                                    q.admitted.is_some()
+                                        && q.frame.header.operation == Operation::Read
+                                }))
+                    })
+                    .map(|_| Instant::now());
+                let parallel = self.growth_reads
+                    && matches!(header.operation, Operation::Extend | Operation::ZeroExtend);
+                if parallel && let Err(error) = crate::validate_growth(store, header) {
+                    self.respond(&queued.request, &failure(header, &error, store.is_fenced()));
+                    continue;
+                }
                 let mut store = self.store.take().expect("exclusive lifecycle store");
                 let runtime = tokio::runtime::Handle::current();
-                let task = tokio::task::spawn_blocking(move || {
-                    let response = runtime.block_on(dispatch(&mut store, queued.frame));
-                    (store, response)
-                });
+                let (task, reads) = if parallel {
+                    let (growth, reads) =
+                        store.into_file_growth(header.relation.expect("validated growth"))?;
+                    #[cfg(test)]
+                    let hook = self.io_hook.clone();
+                    (
+                        tokio::task::spawn_blocking(move || {
+                            let start = trace_start.map(|_| Instant::now());
+                            #[cfg(test)]
+                            if let Some(hook) = hook {
+                                hook(header);
+                            }
+                            let (finished, result) = runtime.block_on(
+                                growth.run(
+                                    header.block,
+                                    header.count,
+                                    (header.operation == Operation::Extend)
+                                        .then_some(queued.frame.payload.as_slice()),
+                                ),
+                            );
+                            let worker = start.map(|s| (s, Instant::now()));
+                            let response = match result {
+                                Ok(()) => Frame {
+                                    header: header.response(Status::Ok, 0, 0),
+                                    payload: vec![],
+                                },
+                                Err(error) => failure(header, &error, finished.is_fenced()),
+                            };
+                            (Returned::Growth(finished), response, worker)
+                        }),
+                        Some(reads),
+                    )
+                } else {
+                    (
+                        tokio::task::spawn_blocking(move || {
+                            let start = trace_start.map(|_| Instant::now());
+                            let response = runtime.block_on(dispatch(&mut store, queued.frame));
+                            (
+                                Returned::Whole(store),
+                                response,
+                                start.map(|s| (s, Instant::now())),
+                            )
+                        }),
+                        None,
+                    )
+                };
                 self.lifecycle = Some(Lifecycle {
                     request: queued.request,
                     header,
+                    trace_start,
+                    reads,
                     task,
                 });
+                if parallel {
+                    self.schedule_growth_read()?;
+                }
                 return Ok(());
             }
             let store = self.store.as_mut().expect("coordinator store");
@@ -395,45 +511,14 @@ impl Coordinator {
                 operation,
             ) {
                 Ok((ticket, io)) => {
-                    let submitted = queued.admitted.map(|_| Instant::now());
-                    let sampled = queued.admitted.is_some();
-                    #[cfg(test)]
-                    let hook = self.io_hook.clone();
-                    let task = self.jobs.spawn_blocking(move || {
-                        let started = sampled.then(Instant::now);
-                        #[cfg(test)]
-                        if let Some(hook) = hook {
-                            hook(header);
-                        }
-                        let mut write = (sampled && header.operation != Operation::Read)
-                            .then(WriteTimings::default);
-                        let result = io.execute_with_write_timings(write.as_mut());
-                        JobResult {
-                            result,
-                            started,
-                            finished: sampled.then(Instant::now),
-                            write,
-                        }
-                    });
-                    self.active.insert(
-                        task.id(),
-                        Active {
-                            ticket,
-                            header,
-                            request: queued.request,
-                            timing: queued.admitted.map(|admitted| JobTiming {
-                                admitted,
-                                selected: selected.expect("sampled selection"),
-                                submitted: submitted.expect("sampled submission"),
-                            }),
-                        },
-                    );
-                    if let Some(profile) = self.profile.as_ref().filter(|p| p.window_open()) {
-                        profile.submit_pages(
-                            header,
-                            self.submitted(header.operation.page_operation().expect("page job")),
-                        )?;
-                    }
+                    self.submit_page(
+                        queued.request,
+                        header,
+                        queued.admitted,
+                        selected,
+                        Some(ticket),
+                        PageJob::Normal(io),
+                    )?;
                 }
                 Err(error) => {
                     let response = failure(header, &error, store.is_fenced());
@@ -459,11 +544,105 @@ impl Coordinator {
         Ok(())
     }
 
+    fn schedule_growth_read(&mut self) -> io::Result<()> {
+        let lifecycle = self.lifecycle.as_ref().expect("growth");
+        let reads = lifecycle.reads.as_ref().expect("growth view");
+        // Never pass a write, control, or another lifecycle request. Deferred reads
+        // on the same fork retain their original queue order.
+        let mut deferred = Vec::new();
+        for (i, q) in self.queue.iter().enumerate() {
+            let h = q.frame.header;
+            if h.operation != Operation::Read {
+                break;
+            }
+            let relation = h.relation.expect("validated read");
+            if deferred.contains(&relation) {
+                continue;
+            }
+            let selected = q.admitted.map(|_| Instant::now());
+            if let Some(job) = reads.prepare(relation, h.block, h.count) {
+                let q = self.queue.remove(i).expect("selected read");
+                return self.submit_page(
+                    q.request,
+                    h,
+                    q.admitted,
+                    selected,
+                    None,
+                    PageJob::GrowthRead(job),
+                );
+            }
+            deferred.push(relation);
+        }
+        Ok(())
+    }
+
+    fn submit_page(
+        &mut self,
+        request: shm::Request,
+        header: Header,
+        admitted: Option<Instant>,
+        selected: Option<Instant>,
+        ticket: Option<IoTicket>,
+        io: PageJob,
+    ) -> io::Result<()> {
+        let submitted = admitted.map(|_| Instant::now());
+        let sampled = admitted.is_some();
+        #[cfg(test)]
+        let hook = self.io_hook.clone();
+        let task = self.jobs.spawn_blocking(move || {
+            let started = sampled.then(Instant::now);
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(header);
+            }
+            let mut write =
+                (sampled && header.operation != Operation::Read).then(WriteTimings::default);
+            let result = match io {
+                PageJob::Normal(io) => io.execute_with_write_timings(write.as_mut()),
+                PageJob::GrowthRead(read) => read.execute(),
+            };
+            JobResult {
+                result,
+                started,
+                finished: sampled.then(Instant::now),
+                write,
+            }
+        });
+        self.active.insert(
+            task.id(),
+            Active {
+                ticket,
+                header,
+                request,
+                timing: admitted.map(|admitted| JobTiming {
+                    admitted,
+                    selected: selected.expect("sampled selection"),
+                    submitted: submitted.expect("sampled submission"),
+                }),
+            },
+        );
+        if let Some(profile) = self.profile.as_ref().filter(|p| p.window_open()) {
+            profile.submit_pages(
+                header,
+                self.submitted(header.operation.page_operation().expect("page job")),
+            )?;
+        }
+        Ok(())
+    }
+
     fn finish_io(&mut self, result: Result<(Id, JobResult), JoinError>) -> io::Result<()> {
         let (id, job) = match result {
             Ok(result) => result,
             Err(error) => {
-                self.store.as_mut().expect("I/O store").fence();
+                if let Some(store) = &mut self.store {
+                    store.fence();
+                } else {
+                    self.lifecycle
+                        .as_ref()
+                        .and_then(|l| l.reads.as_ref())
+                        .expect("growth scope")
+                        .fence();
+                }
                 (
                     error.id(),
                     JobResult {
@@ -483,8 +662,21 @@ impl Coordinator {
             .finished
             .filter(|_| active.header.operation == Operation::Read)
             .map(|finished| finished.elapsed());
-        let store = self.store.as_mut().expect("I/O store");
-        let result = store.complete_io(active.ticket, job.result);
+        let (result, fenced) = if let Some(ticket) = active.ticket {
+            let store = self.store.as_mut().expect("I/O store");
+            (store.complete_io(ticket, job.result), store.is_fenced())
+        } else {
+            let reads = self
+                .lifecycle
+                .as_ref()
+                .and_then(|l| l.reads.as_ref())
+                .expect("growth scope");
+            if reads.is_fenced() {
+                (Err(io::Error::other("growth scope fenced")), true)
+            } else {
+                (job.result, false)
+            }
+        };
         let response = match result {
             Ok(payload) => {
                 let count = if active.header.operation == Operation::Read {
@@ -497,7 +689,7 @@ impl Coordinator {
                     payload,
                 }
             }
-            Err(error) => failure(active.header, &error, store.is_fenced()),
+            Err(error) => failure(active.header, &error, fenced),
         };
         let mut reply = handoff
             .filter(|_| response.header.status == Status::Ok)
@@ -517,6 +709,21 @@ impl Coordinator {
                 && let Some(((reply, handoff), completion)) = reply.zip(handoff).zip(completion)
             {
                 profile.read_reply(response.payload.len(), handoff, reply, completion)?;
+                if let Some(trace) = &profile.read_trace {
+                    let finished = job.finished.expect("sampled successful worker");
+                    trace.read(
+                        active.header,
+                        [
+                            timing.admitted,
+                            timing.selected,
+                            timing.submitted,
+                            job.started.expect("sampled successful worker"),
+                            finished,
+                            finished + handoff,
+                            end,
+                        ],
+                    )?;
+                }
             }
             profile.finish(
                 active.header,

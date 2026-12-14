@@ -10,6 +10,7 @@ enum Policy {
     Native,
     Durable,
     Buffered,
+    BufferedGrowthReads,
 }
 impl Policy {
     fn name(self) -> &'static str {
@@ -17,7 +18,12 @@ impl Policy {
             Self::Native => "md",
             Self::Durable => "durable",
             Self::Buffered => "buffered",
+            Self::BufferedGrowthReads => "buffered-growth-reads",
         }
+    }
+
+    fn buffered(self) -> bool {
+        matches!(self, Self::Buffered | Self::BufferedGrowthReads)
     }
 }
 
@@ -111,8 +117,8 @@ fn measure(
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
-    let mut client = fixture.provision_cluster(options, stop, policy == Policy::Buffered, None)?;
-    if policy == Policy::Buffered {
+    let mut client = fixture.provision_cluster(options, stop, policy.buffered(), None)?;
+    if policy.buffered() {
         ensure!(
             client
                 .query_one(
@@ -191,7 +197,7 @@ fn measure(
         .service_barriers
         .zip(before.service_barriers)
         .map(|(a, b)| a - b);
-    if policy == Policy::Buffered {
+    if policy.buffered() {
         ensure!(barriers == Some(1), "missing completed checkpoint barrier");
     }
     row["service_checkpoint_barriers"] = json!(barriers);
@@ -234,12 +240,7 @@ fn measure(
             && timed["attempted"] == requests
             && timed["failed"] == 0
             && timed["unfinished"] == 0
-            && sync["samples"]
-                == if policy == Policy::Buffered {
-                    0
-                } else {
-                    requests
-                },
+            && sync["samples"] == if policy.buffered() { 0 } else { requests },
         "service window does not match the successful PostgreSQL checkpoint writes"
     );
     row["wire_writes"] = writes.clone();

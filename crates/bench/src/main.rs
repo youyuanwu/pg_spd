@@ -673,7 +673,7 @@ fn grouped_point_reads(queries: u32) -> String {
 }
 
 fn benchmark(fixture: &Fixture, options: &Options, script: &Path) -> Command {
-    let mut command = fixture.pgbench();
+    let mut command = fixture.pgbench("postgres");
     command
         .args([
             "-n",

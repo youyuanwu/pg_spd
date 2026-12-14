@@ -29,7 +29,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--profile-every N --profile-output NEW_FILE] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--profile-every N --profile-output NEW_FILE [--trace-reads]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -48,6 +48,8 @@ async fn run() -> io::Result<()> {
     let mut profile_output = None;
     let mut seen_max = false;
     let mut seen_profile = false;
+    let mut trace_reads = false;
+    let mut growth_reads = false;
     let mut store_mib = None;
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -78,10 +80,14 @@ async fn run() -> io::Result<()> {
             Some("--profile-output") if profile_output.is_none() => {
                 profile_output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
             }
+            Some("--trace-reads") if !trace_reads => trace_reads = true,
+            Some("--growth-reads") if !growth_reads => growth_reads = true,
             _ => return Err(usage()),
         }
     }
-    if (command != "init" && command != "serve") || (profile_every != 0) != profile_output.is_some()
+    if (command != "init" && command != "serve")
+        || (profile_every != 0) != profile_output.is_some()
+        || (trace_reads && profile_every == 0)
     {
         return Err(usage());
     }
@@ -100,13 +106,21 @@ async fn run() -> io::Result<()> {
             signal_hook::flag::register(SIGTERM, stop.clone())?;
             let profiling = profile_output
                 .map(|path| -> io::Result<_> {
+                    let profile = Profile::new(profile_every)?;
                     Ok((
-                        Arc::new(Profile::new(profile_every)?),
+                        Arc::new(if trace_reads {
+                            profile.with_read_trace()
+                        } else {
+                            profile
+                        }),
                         File::create_new(path)?,
                     ))
                 })
                 .transpose()?;
             let mut server = Server::bind(store, &ipc_directory, options)?;
+            if growth_reads {
+                server = server.with_growth_reads();
+            }
             if let Some((profile, _)) = &profiling {
                 signal_hook::flag::register(SIGUSR1, profile.started.clone())?;
                 signal_hook::flag::register(SIGUSR2, profile.stopped.clone())?;

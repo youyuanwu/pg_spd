@@ -15,6 +15,8 @@ use pg_spd_protocol::{
 use pg_spd_storage::file::WriteTimings;
 use serde_json::{Value, json};
 
+pub mod trace;
+
 pub struct Profile {
     every: u64,
     pub started: Arc<AtomicBool>,
@@ -23,6 +25,7 @@ pub struct Profile {
     shapes: Mutex<[PageShape; 2]>,
     read_timings: Mutex<ReadTimings>,
     writes: Mutex<[Histogram; 2]>,
+    pub(crate) read_trace: Option<trace::Recorder>,
 }
 
 #[derive(Default)]
@@ -90,7 +93,13 @@ impl Profile {
             shapes: Mutex::default(),
             read_timings: Mutex::default(),
             writes: Mutex::default(),
+            read_trace: None,
         })
+    }
+
+    pub fn with_read_trace(mut self) -> Self {
+        self.read_trace = Some(trace::Recorder::new());
+        self
     }
 
     pub(crate) fn window_open(&self) -> bool {
@@ -217,7 +226,8 @@ impl Profile {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(json!({
-            "schema_version": 6, "sample_every": self.every,
+            "schema_version": 7, "sample_every": self.every,
+            "read_trace": self.read_trace.as_ref().map(trace::Recorder::report).transpose()?,
             "successful_write_jobs": stage_report(["write_all_at", "sync_all"], &writes),
             "successful_read_replies": {
                 "all": stage_report(REPLY_STAGES, &reads.replies),

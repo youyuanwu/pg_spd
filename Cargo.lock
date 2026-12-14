@@ -1143,6 +1143,7 @@ dependencies = [
  "libc",
  "pg_spd_protocol",
  "pg_spd_storage",
+ "serde",
  "serde_json",
  "signal-hook",
  "tempfile",

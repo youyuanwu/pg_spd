@@ -1,5 +1,18 @@
 use super::*;
-use std::io::{ErrorKind, Read};
+use std::{
+    io::{ErrorKind, Read},
+    ops::Range,
+};
+
+mod foreground;
+mod read_path;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Instrumentation {
+    Off,
+    Waits,
+    ReadPath,
+}
 
 const TRANSACTIONS: usize = 3072;
 const STORE_MIB: u32 = 448;
@@ -86,18 +99,26 @@ fn phase(samples: &mut [f64], micros: u64) -> Result<Value> {
     )
 }
 
-fn phases(windows: &[Window], samples: &[(u64, u64)]) -> Result<Value> {
-    let mut during = Vec::new();
-    let mut between = Vec::new();
-    let mut overlap = Vec::new();
+fn transaction_span(samples: &[(u64, u64)]) -> Result<Range<u64>> {
     let mut first = u64::MAX;
     let mut last = 0;
     for &(end, latency) in samples {
-        let start = end
-            .checked_sub(latency)
-            .context("invalid transaction start")?;
-        first = first.min(start);
+        first = first.min(
+            end.checked_sub(latency)
+                .context("invalid transaction start")?,
+        );
         last = last.max(end);
+    }
+    ensure!(first < last, "empty transaction interval");
+    Ok(first..last)
+}
+
+fn phases(windows: &[Window], samples: &[(u64, u64)], span: &Range<u64>) -> Result<Value> {
+    let mut during = Vec::new();
+    let mut between = Vec::new();
+    let mut overlap = Vec::new();
+    for &(end, latency) in samples {
+        let start = end - latency;
         let ms = latency as f64 / 1000.;
         if windows.iter().any(|w| w.start_us <= end && end < w.end_us) {
             during.push(ms);
@@ -111,11 +132,11 @@ fn phases(windows: &[Window], samples: &[(u64, u64)]) -> Result<Value> {
             overlap.push(ms);
         }
     }
-    let mut previous = first;
+    let mut previous = span.start;
     let mut checkpoint_us = 0;
     for w in windows {
         ensure!(
-            previous <= w.start_us && w.start_us < w.end_us && w.end_us < last,
+            previous <= w.start_us && w.start_us < w.end_us && w.end_us < span.end,
             "checkpoint windows must be ordered and entirely inside the transaction workload"
         );
         checkpoint_us += w.end_us - w.start_us;
@@ -126,7 +147,7 @@ fn phases(windows: &[Window], samples: &[(u64, u64)]) -> Result<Value> {
         .then(|| results::percentiles_ms(&mut overlap))
         .transpose()?;
     Ok(json!({"during":phase(&mut during, checkpoint_us)?,
-        "between":phase(&mut between, last - first - checkpoint_us)?,
+        "between":phase(&mut between, span.end - span.start - checkpoint_us)?,
         "any_overlap":{"transactions":overlapping,"p95_ms":tails.map(|p|p[1]),"p99_ms":tails.map(|p|p[2])}}))
 }
 
@@ -136,6 +157,7 @@ fn measure_updates(
     out: &Path,
     policy: Policy,
     stop: &AtomicBool,
+    instrumentation: Instrumentation,
 ) -> Result<String> {
     let mode = if policy == Policy::Native {
         Mode::Md
@@ -143,15 +165,38 @@ fn measure_updates(
         Mode::FileService
     };
     let mut fixture = Fixture::new(options, out, bin, mode)?;
+    let trace_reads = instrumentation == Instrumentation::ReadPath;
+    let profile_foreground = instrumentation != Instrumentation::Off;
+    fixture.trace_reads = trace_reads;
+    fixture.growth_reads = policy == Policy::BufferedGrowthReads;
     eprintln!("Update fixture: {}", fixture.path().display());
-    fixture.provision_pgbench(options, stop, policy == Policy::Buffered, Some(STORE_MIB))?;
+    fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
     let mut client = fixture.connect()?;
+    let checkpointer = if trace_reads {
+        Some(u64::try_from(
+            client
+                .query_one(
+                    "SELECT pid FROM pg_stat_activity WHERE backend_type='checkpointer'",
+                    &[],
+                )?
+                .try_get::<_, i32>(0)?,
+        )?)
+    } else {
+        None
+    };
     let before = counters(&mut client, policy)?;
     let mut baseline = before;
     let mut windows = Vec::new();
     let mut log = None;
     let mut completed = 0;
-    let mut command = fixture.pgbench();
+    let mut command = fixture.pgbench(if profile_foreground {
+        foreground::DBNAME
+    } else {
+        "postgres"
+    });
+    if profile_foreground {
+        command.arg("--report-per-command");
+    }
     command
         .args([
             "-n",
@@ -179,63 +224,78 @@ fn measure_updates(
         )?;
     }
     write_json(&out.join("stats-before.json"), &snapshot)?;
-    let start = Instant::now();
-    process::run_observed(
-        &mut command,
-        out,
-        "pgbench",
-        Duration::from_secs(120),
-        stop,
-        |pid| {
-            if windows.len() == CHECKPOINTS {
-                return Ok(());
-            }
-            if log.is_none() {
-                match File::open(out.join(format!("transactions.{pid}"))) {
-                    Ok(file) => log = Some(file),
-                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-                    Err(e) => return Err(e.into()),
+    let observer = profile_foreground.then(|| fixture.connect()).transpose()?;
+    if trace_reads {
+        fixture.signal_profile(true)?;
+    }
+    let mut run = || {
+        let start = Instant::now();
+        process::run_observed(
+            &mut command,
+            out,
+            "pgbench",
+            Duration::from_secs(120),
+            stop,
+            |pid| {
+                if windows.len() == CHECKPOINTS {
+                    return Ok(());
                 }
-            }
-            let mut bytes = Vec::new();
-            log.as_mut()
-                .expect("opened transaction log")
-                .read_to_end(&mut bytes)?;
-            completed += bytes.iter().filter(|&&b| b == b'\n').count();
-            if completed >= (windows.len() + 1) * TRANSACTIONS / (CHECKPOINTS + 2) {
-                let start_us = epoch_us()?;
-                client.batch_execute("CHECKPOINT")?;
-                let end_us = epoch_us()?;
-                let now = after_checkpoint(&mut client, &baseline, policy)?;
-                let calls = now.checkpointer_calls - baseline.checkpointer_calls;
-                let barriers = now
-                    .service_barriers
-                    .zip(baseline.service_barriers)
-                    .map(|(a, b)| a - b);
-                ensure!(
-                    calls > 0
-                        && barriers
-                            == match policy {
-                                Policy::Native => None,
-                                Policy::Durable => Some(0),
-                                Policy::Buffered => Some(1),
-                            },
-                    "checkpoint did not exercise the requested write policy"
-                );
-                windows.push(Window {
-                    start_us,
-                    end_us,
-                    observed_completions_before: completed,
-                    checkpoint_buffers: now.buffers_written - baseline.buffers_written,
-                    checkpointer_calls: calls,
-                    service_barriers: barriers,
-                });
-                baseline = now;
-            }
-            Ok(())
-        },
-    )?;
-    let seconds = start.elapsed().as_secs_f64();
+                if log.is_none() {
+                    match File::open(out.join(format!("transactions.{pid}"))) {
+                        Ok(file) => log = Some(file),
+                        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let mut bytes = Vec::new();
+                log.as_mut()
+                    .expect("opened transaction log")
+                    .read_to_end(&mut bytes)?;
+                completed += bytes.iter().filter(|&&b| b == b'\n').count();
+                if completed >= (windows.len() + 1) * TRANSACTIONS / (CHECKPOINTS + 2) {
+                    let start_us = epoch_us()?;
+                    client.batch_execute("CHECKPOINT")?;
+                    let end_us = epoch_us()?;
+                    let now = after_checkpoint(&mut client, &baseline, policy)?;
+                    let calls = now.checkpointer_calls - baseline.checkpointer_calls;
+                    let barriers = now
+                        .service_barriers
+                        .zip(baseline.service_barriers)
+                        .map(|(a, b)| a - b);
+                    ensure!(
+                        calls > 0
+                            && barriers
+                                == match policy {
+                                    Policy::Native => None,
+                                    Policy::Durable => Some(0),
+                                    Policy::Buffered | Policy::BufferedGrowthReads => Some(1),
+                                },
+                        "checkpoint did not exercise the requested write policy"
+                    );
+                    windows.push(Window {
+                        start_us,
+                        end_us,
+                        observed_completions_before: completed,
+                        checkpoint_buffers: now.buffers_written - baseline.buffers_written,
+                        checkpointer_calls: calls,
+                        service_barriers: barriers,
+                    });
+                    baseline = now;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(start.elapsed().as_secs_f64())
+    };
+    let (seconds, polls) = if let Some(observer) = observer {
+        let (seconds, polls) = foreground::observe(observer, run)?;
+        (seconds, Some(polls))
+    } else {
+        (run()?, None)
+    };
+    if trace_reads {
+        fixture.signal_profile(false)?;
+    }
     ensure!(
         windows.len() == CHECKPOINTS,
         "workload finished before all requested checkpoints"
@@ -245,7 +305,14 @@ fn measure_updates(
         after.done == before.done + CHECKPOINTS as i64 && after.timed == before.timed,
         "unexpected checkpoints during workload"
     );
-    write_json(&out.join("stats-after.json"), &fixture.snapshot()?)?;
+    let after_snapshot = fixture.snapshot()?;
+    if trace_reads {
+        write_json(
+            &out.join("client-profile.json"),
+            &profile::client_window(&snapshot, &after_snapshot)?,
+        )?;
+    }
+    write_json(&out.join("stats-after.json"), &after_snapshot)?;
     let start = Instant::now();
     client.batch_execute("CHECKPOINT")?;
     let final_seconds = start.elapsed().as_secs_f64();
@@ -255,7 +322,21 @@ fn measure_updates(
         Ok(())
     })?;
     ensure!(tx.successful == TRANSACTIONS, "fixed update count mismatch");
-    let by_phase = phases(&windows, &samples)?;
+    let span = transaction_span(&samples)?;
+    let by_phase = phases(&windows, &samples, &span)?;
+    let mut pgbench_pids = None;
+    if let Some(polls) = polls {
+        write_json(&out.join("wait-samples.json"), &polls)?;
+        let waits = foreground::wait_phases(&polls, &windows, &span, options.clients, policy)?;
+        let io = foreground::io_deltas(&snapshot, &after_snapshot, tx.successful)?;
+        if trace_reads {
+            pgbench_pids = Some(foreground::measured_pids(&polls, &span, options.clients)?);
+        }
+        write_json(
+            &out.join("foreground.json"),
+            &json!({"waits":waits, "io":io}),
+        )?;
+    }
     drop(client);
     fixture.restart_pg(stop)?;
     let mut client = fixture.connect()?;
@@ -276,6 +357,15 @@ fn measure_updates(
     let digest: String = row.try_get(3)?;
     drop(client);
     fixture.finish(false)?;
+    if let Some((pids, checkpointer)) = pgbench_pids.zip(checkpointer) {
+        read_path::summarize(
+            out,
+            &pids,
+            checkpointer,
+            tx.successful,
+            policy == Policy::BufferedGrowthReads,
+        )?;
+    }
     let result = json!({"policy":policy.name(),"clients":options.clients,"seed":options.seed,"transactions":tx,
         "windows":windows,"phases":by_phase,"before":before,"after":after,"transaction_wall_seconds":seconds,
         "final_checkpoint_seconds":final_seconds,"transaction_plus_final_checkpoint_seconds":seconds+final_seconds,
@@ -288,10 +378,46 @@ fn measure_updates(
 #[test]
 #[ignore = "requires disk-backed checkpoint-hook PostgreSQL, matching extension and file service"]
 fn compare_update_policies() -> Result<()> {
+    run_updates(
+        &[
+            (1, &[Policy::Native, Policy::Durable, Policy::Buffered]),
+            (4, &[Policy::Buffered, Policy::Durable, Policy::Native]),
+        ],
+        Instrumentation::Off,
+    )
+}
+
+#[test]
+#[ignore = "requires disk-backed checkpoint-hook PostgreSQL, matching extension and file service"]
+fn profile_foreground_waits() -> Result<()> {
+    run_updates(
+        &[(4, &[Policy::Native, Policy::Buffered])],
+        Instrumentation::Waits,
+    )
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and read-trace-enabled file service"]
+fn profile_read_path() -> Result<()> {
+    run_updates(&[(4, &[Policy::Buffered])], Instrumentation::ReadPath)
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
+fn growth_read_comparison() -> Result<()> {
+    let arms: &[(u32, &[Policy])] = &[(4, &[Policy::Buffered, Policy::BufferedGrowthReads])];
+    run_updates(arms, Instrumentation::Off)?;
+    run_updates(arms, Instrumentation::ReadPath)
+}
+
+fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) -> Result<()> {
     let (mut options, bin) = probe_options()?;
-    options.profile_io_every = 0;
-    let reserve =
-        ((512 + u64::from(STORE_MIB)) << 20) + 6 * REPETITIONS as u64 * process::LOG_LIMIT;
+    options.profile_io_every = u32::from(instrumentation == Instrumentation::ReadPath);
+    let cases: usize = groups
+        .iter()
+        .map(|(_, policies)| policies.len() * REPETITIONS)
+        .sum();
+    let reserve = ((512 + u64::from(STORE_MIB)) << 20) + cases as u64 * process::LOG_LIMIT;
     preflight(&options.work_root, reserve)?;
     preflight(&options.output, reserve)?;
     write_json(
@@ -311,25 +437,22 @@ fn compare_update_policies() -> Result<()> {
                 .arg(PathBuf::from(process::text(Command::new(&options.pg_config).arg("--pkglibdir"))?).join("pg_spd.so")))?,
         }),
     )?;
-    for (clients, mut policies) in [
-        (1, [Policy::Native, Policy::Durable, Policy::Buffered]),
-        (4, [Policy::Buffered, Policy::Durable, Policy::Native]),
-    ] {
+    for &(clients, policies) in groups {
         options.clients = clients;
         let mut expected = None;
         for rep in 1..=REPETITIONS {
-            for policy in policies {
+            for i in 0..policies.len() {
+                let policy = policies[(i + rep - 1) % policies.len()];
                 let out = options
                     .output
                     .join(format!("{}-{clients}-{rep}", policy.name()));
                 fs::create_dir(&out)?;
-                let digest = measure_updates(&options, &bin, &out, policy, &stop)?;
+                let digest = measure_updates(&options, &bin, &out, policy, &stop, instrumentation)?;
                 ensure!(
                     expected.get_or_insert(digest.clone()) == &digest,
                     "seeded update outcomes differ between policies or repetitions"
                 );
             }
-            policies.rotate_left(1);
         }
     }
     Ok(())
@@ -347,15 +470,13 @@ fn update_budget_and_checkpoint_boundaries() -> Result<()> {
         checkpointer_calls: 1,
         service_barriers: None,
     };
-    let p = phases(
-        &[w],
-        &[
-            (5_000, 5_000),
-            (10_000, 1_000),
-            (21_000, 6_000),
-            (30_000, 2_000),
-        ],
-    )?;
+    let samples = [
+        (5_000, 5_000),
+        (10_000, 1_000),
+        (21_000, 6_000),
+        (30_000, 2_000),
+    ];
+    let p = phases(&[w], &samples, &transaction_span(&samples)?)?;
     assert_eq!(p["during"]["tps"], 100.);
     assert_eq!(p["between"]["tps"], 150.);
     assert_eq!(p["any_overlap"]["p99_ms"], 6.);

@@ -10,6 +10,7 @@ use std::{
 use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
 use pg_spd_protocol::StoreIdentity;
 pub use pg_spd_protocol::{Fork, OperationMode, RelationId};
+pub mod file_growth;
 
 const METADATA: ObjectId = ObjectId(0);
 const RECORD_BYTES: usize = 128;

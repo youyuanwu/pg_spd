@@ -390,7 +390,7 @@ reads/writes and runs at most two file jobs using `spawn_blocking`. There is no
 Each file job receives only owned buffers and reference-counted file/store-lock
 handles, never IPC loans or PostgreSQL resources.
 
-Optional benchmark profiling uses fixed-size histograms, not per-request logs.
+Optional benchmark profiling uses fixed-size histograms by default.
 `serve --profile-every N --profile-output NEW_FILE` samples read/write request
 IDs divisible by N (1-1,000,000). SIGUSR1 starts and SIGUSR2 stops one admission
 window; selected jobs still finish and contribute after the stop signal.
@@ -411,6 +411,14 @@ writes are counted separately; these are service depths, not device depths.
 In schema 6 both write operations count as writes, but `successful_write_jobs.sync_all`
 only counts syncs actually issued by successful durable write jobs. It does
 not include object fsyncs inside a subsequent store-wide `Sync`.
+With the additional `--trace-reads` flag, schema 7 includes `read_trace`:
+per-delivery timestamps for successful sampled reads and exclusive lifecycle
+holds, relative to one monotonic service clock. The trace contains caller
+IDs, fork identities (tablespace, database, relfilenumber, fork number) and
+block numbers, not page contents. It retains at most 8,192 events in total;
+`omitted` counts overflow without failing storage requests. The trace is null
+unless explicitly requested. See the [foreground read breakdown](benchmark-infrastructure.md#why-foreground-reads-wait)
+for interval definitions and limits on attribution.
 The report is written on quiescent shutdown. Without the flags, profiling and
 these signal handlers are disabled. PostgreSQL's restart-only
 `pg_spd.profile_io_every` defaults to zero; when enabled, its wait adapter
@@ -423,7 +431,7 @@ See [profiling units and limitations](benchmark-infrastructure.md#optional-stead
 
 Reads and writes to different relation forks can overlap. All page I/O within
 one fork is ordered by its in-flight ticket. Create, extend/zero-extend,
-truncate, drop, sync, Hello/Ping, and existence/size lookups are global scheduling
+truncate, drop, sync, Hello/Ping, and existence/size lookups are by default global scheduling
 barriers: they wait for all earlier page jobs, and later requests cannot bypass
 them. Hello, Ping, Exists, and Nblocks then complete directly on the coordinator
 without a blocking-worker handoff; these operations inspect only in-memory
@@ -434,6 +442,24 @@ to a blocking job and returned on completion; metadata is never mutated
 concurrently or shared between workers. Truncate and drop still persist journal
 records, so they are not eligible for the inline path. Allocation, fsync, and
 journal I/O therefore do not block the coordinator's reactor.
+
+The experimental `serve --growth-reads` flag changes **only** the ordering
+of existing-page reads relative to `Extend` and `ZeroExtend`. Growth still
+drains earlier jobs. Before giving the authoritative store to the growth
+worker, the coordinator captures committed EOFs and already-open positional
+file handles for other live forks. It can use the second worker for one
+in-range read at a time; it cannot open files, write, consult a growing EOF
+or service `Nblocks` through this view. A miss or same-fork read goes through
+the normal store after growth. Reads do not pass an earlier queued write,
+control request or checkpoint `Sync`. No later mutation starts until the
+overlapping read is accounted for and the store is reclaimed.
+
+Allocation, data sync, journal sync, and length publication use the unchanged
+growth implementation. Overlap retains the store lock, and physical failure,
+loss of the growth owner, or a worker panic fences the read view. The
+coordinator checks the fence again before returning read data and before
+acknowledging growth. Reclaim rejects mismatched or outstanding read leases.
+There is no PostgreSQL ABI, protocol, disk-format, or durability-policy change.
 
 The coordinator retains active loans until storage completion, even if the
 requester dies. It sends a response only after the engine's durability contract

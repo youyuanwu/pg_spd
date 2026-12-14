@@ -128,6 +128,105 @@ async fn finish_one(owner: &mut Coordinator) -> io::Result<()> {
     owner.finish_io(result)
 }
 
+#[test]
+fn unrelated_read_finishes_during_growth_but_same_fork_and_post_sync_reads_wait() -> io::Result<()>
+{
+    file_runtime()?.block_on(async {
+        for op in [Operation::Extend, Operation::ZeroExtend] {
+            let directory = support::TestDirectory::new()?;
+            let mut owner = fixture(&directory).await?;
+            owner.growth_reads = true;
+            owner
+                .store
+                .as_mut()
+                .unwrap()
+                .write_pages(OTHER, 0, &[37; PAGE])
+                .await?;
+            let pause = Arc::new(Gate::default());
+            let release = ReleaseOnDrop(vec![pause.clone()]);
+            let (started, starts) = mpsc::channel();
+            owner.io_hook = Some(Arc::new(move |h| {
+                if h.operation == op {
+                    started.send(()).unwrap();
+                    pause.wait();
+                }
+            }));
+            let clients = (0..4)
+                .map(|_| shm::Client::open(directory.ipc()))
+                .collect::<io::Result<Vec<_>>>()?;
+            let request = |op, rel, id, block| {
+                let mut h = Header::request(op, IDENTITY, id);
+                h.request_id = 1;
+                h.block = block;
+                h.count = 1;
+                h.relation = Some(rel);
+                h
+            };
+            let payload = vec![52; PAGE];
+            let grow = enqueue_header(
+                &mut owner,
+                &clients[0],
+                request(op, MAIN, 1, 1),
+                if op == Operation::Extend {
+                    &payload
+                } else {
+                    &[]
+                },
+            )?;
+            owner.schedule()?;
+            starts.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            let same = enqueue_header(
+                &mut owner,
+                &clients[1],
+                request(Operation::Read, MAIN, 2, 1),
+                &[],
+            )?;
+            let independent = enqueue(&mut owner, &clients[2], 3, Operation::Read, OTHER, &[])?;
+            let sync = enqueue(&mut owner, &clients[3], 4, Operation::Sync, MAIN, &[])?;
+            owner.schedule()?;
+            assert_eq!(owner.active.len(), 1);
+            finish_one(&mut owner).await?;
+            let response = independent.receive().map_err(io::Error::other)?.unwrap();
+            assert_eq!(decode_message(response.payload())?.payload, vec![37; PAGE]);
+            drop(response);
+            drop(independent);
+            let later = enqueue(&mut owner, &clients[2], 3, Operation::Read, THIRD, &[])?;
+            owner.schedule()?;
+            assert!(owner.active.is_empty());
+            for pending in [&grow, &same, &sync, &later] {
+                assert!(pending.receive().map_err(io::Error::other)?.is_none());
+            }
+            release.0[0].release();
+            let lifecycle = owner.lifecycle.take().unwrap();
+            let (returned, response, _) = lifecycle.task.await.map_err(io::Error::other)?;
+            owner.store = Some(returned.restore(lifecycle.reads)?);
+            owner.respond(&lifecycle.request, &response);
+            owner.run(Arc::new(AtomicBool::new(true))).await?;
+            for pending in [&grow, &sync, &later] {
+                assert_eq!(status(pending)?, Status::Ok);
+            }
+            let response = same.receive().map_err(io::Error::other)?.unwrap();
+            let frame = decode_message(response.payload())?;
+            assert_eq!(frame.header.status, Status::Ok);
+            assert_eq!(
+                frame.payload,
+                if op == Operation::Extend {
+                    payload
+                } else {
+                    vec![0; PAGE]
+                }
+            );
+            let store = PageStore::open(
+                FileBackend::open(directory.path().join("store"), file_options())?,
+                store_config(IDENTITY.cluster_id),
+            )
+            .await?;
+            assert_eq!(store.nblocks(MAIN)?, 2);
+        }
+        Ok(())
+    })
+}
+
 fn completion(pending: &shm::Pending) -> io::Result<Header> {
     let response = pending
         .receive()
@@ -255,7 +354,7 @@ fn read_reply_timings_select_successful_deliveries_by_payload_size() -> io::Resu
             .expect("store")
             .zero_extend(MAIN, 1, 15)
             .await?;
-        let profile = Arc::new(Profile::new(1)?);
+        let profile = Arc::new(Profile::new(1)?.with_read_trace());
         profile.started.store(true, Ordering::Relaxed);
         owner.profile = Some(profile.clone());
         let client = shm::Client::open(directory.ipc())?;
@@ -283,6 +382,12 @@ fn read_reply_timings_select_successful_deliveries_by_payload_size() -> io::Resu
         finish_one(&mut owner).await?;
         let report = profile.report()?;
         assert_eq!(report["operations"]["read"]["attempted"], 4);
+        let traced = report["read_trace"]["reads"]
+            .as_array()
+            .expect("traced deliveries");
+        assert_eq!(traced.len(), 2);
+        assert_eq!(traced[0]["pages"], 1);
+        assert_eq!(traced[1]["pages"], 16);
         let replies = &report["successful_read_replies"];
         for (group, samples) in [("all", 2), ("exact_128k", 1)] {
             let stages = &replies[group];
@@ -417,8 +522,8 @@ fn inline_metadata_waits_for_prior_page_io_and_lifecycle_mutations() -> io::Resu
         assert!(after.receive().map_err(io::Error::other)?.is_none());
         let lifecycle = owner.lifecycle.take().expect("exclusive truncate job");
         assert_eq!(lifecycle.header.operation, Operation::Truncate);
-        let (store, response) = lifecycle.task.await.map_err(io::Error::other)?;
-        owner.store = Some(store);
+        let (store, response, _) = lifecycle.task.await.map_err(io::Error::other)?;
+        owner.store = Some(store.restore(lifecycle.reads)?);
         owner.respond(&lifecycle.request, &response);
         owner.schedule()?;
         let response = completion(&after)?;
@@ -605,8 +710,8 @@ fn same_fork_writes_and_global_lifecycle_barriers_preserve_order() -> io::Result
             starts.try_recv().is_err(),
             "later read cannot cross the lifecycle barrier"
         );
-        let (store, response) = lifecycle.task.await.map_err(io::Error::other)?;
-        owner.store = Some(store);
+        let (store, response, _) = lifecycle.task.await.map_err(io::Error::other)?;
+        owner.store = Some(store.restore(lifecycle.reads)?);
         owner.respond(&lifecycle.request, &response);
         assert_eq!(owner.store.as_ref().expect("store").nblocks(MAIN)?, 0);
         owner.schedule()?;
@@ -616,6 +721,41 @@ fn same_fork_writes_and_global_lifecycle_barriers_preserve_order() -> io::Result
             assert_eq!(status(pending)?, Status::Ok);
         }
         owner.run(Arc::new(AtomicBool::new(true))).await
+    })
+}
+
+#[test]
+fn growth_read_worker_panic_fences_both_completions_and_later_sync() -> io::Result<()> {
+    file_runtime()?.block_on(async {
+        let directory = support::TestDirectory::new()?;
+        let mut owner = fixture(&directory).await?;
+        owner.growth_reads = true;
+        let pause = Arc::new(Gate::default());
+        let _release = ReleaseOnDrop(vec![pause.clone()]);
+        owner.io_hook = Some(Arc::new(move |h| match h.operation {
+            Operation::ZeroExtend => pause.wait(),
+            Operation::Read => {
+                pause.release();
+                panic!("injected overlapping read failure");
+            }
+            _ => {}
+        }));
+        let clients = (0..3)
+            .map(|_| shm::Client::open(directory.ipc()))
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut header = Header::request(Operation::ZeroExtend, IDENTITY, 1);
+        header.request_id = 1;
+        header.relation = Some(MAIN);
+        header.block = 1;
+        header.count = 1;
+        let grow = enqueue_header(&mut owner, &clients[0], header, &[])?;
+        let read = enqueue(&mut owner, &clients[1], 2, Operation::Read, OTHER, &[])?;
+        let sync = enqueue(&mut owner, &clients[2], 3, Operation::Sync, MAIN, &[])?;
+        owner.run(Arc::new(AtomicBool::new(true))).await?;
+        for pending in [&grow, &read, &sync] {
+            assert_eq!(status(pending)?, Status::Fenced);
+        }
+        Ok(())
     })
 }
 

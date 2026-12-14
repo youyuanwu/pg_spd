@@ -34,6 +34,8 @@ pub struct Fixture {
     pub mode: Mode,
     workload: Workload,
     profile_io_every: u32,
+    pub trace_reads: bool,
+    pub growth_reads: bool,
 }
 
 impl Fixture {
@@ -64,6 +66,8 @@ impl Fixture {
             mode,
             workload: options.workload,
             profile_io_every: options.profile_io_every,
+            trace_reads: false,
+            growth_reads: false,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -244,7 +248,7 @@ impl Fixture {
     ) -> Result<()> {
         let mut client = self.provision_cluster(options, stop, checkpoint_writes, store_mib)?;
         process::run(
-            self.pgbench().args([
+            self.pgbench("postgres").args([
                 "-i",
                 "-s",
                 &options.scale.to_string(),
@@ -291,7 +295,7 @@ impl Fixture {
             .connect(NoTls)?)
     }
 
-    pub fn pgbench(&self) -> Command {
+    pub fn pgbench(&self, dbname: &str) -> Command {
         let mut command = Command::new(self.bin.join("pgbench"));
         command.arg("-h").arg(self.path().join("socket")).args([
             "-p",
@@ -299,7 +303,7 @@ impl Fixture {
             "-U",
             "spd_bench",
             "-d",
-            "postgres",
+            dbname,
         ]);
         command
     }
@@ -407,12 +411,18 @@ impl Fixture {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
+        if self.growth_reads {
+            command.arg("--growth-reads");
+        }
         if options.profile_io_every > 0 {
             command
                 .arg("--profile-every")
                 .arg(options.profile_io_every.to_string())
                 .arg("--profile-output")
                 .arg(self.output.join("service-profile.json"));
+            if self.trace_reads {
+                command.arg("--trace-reads");
+            }
         }
         self.service = Some(command.spawn()?);
         let deadline = Instant::now() + Duration::from_secs(10);

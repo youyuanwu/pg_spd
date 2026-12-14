@@ -81,6 +81,7 @@ pub struct Server {
     transport: shm::Server,
     limit: usize,
     profile: Option<Arc<profile::Profile>>,
+    growth_reads: bool,
 }
 
 impl Server {
@@ -94,11 +95,17 @@ impl Server {
             transport: shm::Server::create(ipc_directory, options.max_clients)?,
             limit: options.max_clients,
             profile: None,
+            growth_reads: false,
         })
     }
 
     pub fn with_profile(mut self, profile: Arc<profile::Profile>) -> Self {
         self.profile = Some(profile);
+        self
+    }
+
+    pub fn with_growth_reads(mut self) -> Self {
+        self.growth_reads = true;
         self
     }
 
@@ -109,6 +116,7 @@ impl Server {
     pub async fn run_async(self, stop: Arc<AtomicBool>) -> io::Result<()> {
         let mut coordinator = coordinator::Coordinator::new(self.store, self.transport, self.limit);
         coordinator.profile = self.profile;
+        coordinator.growth_reads = self.growth_reads;
         coordinator.run(stop).await
     }
 }
@@ -164,6 +172,23 @@ fn dispatch_control(store: &PageStore<FileBackend>, request: Header) -> Option<F
     })
 }
 
+fn validate_growth(store: &PageStore<FileBackend>, request: Header) -> io::Result<()> {
+    let old_blocks = store.nblocks(request.relation.expect("validated growth"))?;
+    let end = request
+        .block
+        .checked_add(request.count)
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "growth overflow"))?;
+    if u64::from(end.saturating_sub(old_blocks)) * u64::from(request.identity.page_size)
+        > MAX_PAYLOAD_BYTES as u64
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "growth including its gap exceeds request limit",
+        ));
+    }
+    Ok(())
+}
+
 async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result<(u32, Vec<u8>)> {
     let request = frame.header;
     match request.operation {
@@ -180,19 +205,7 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
     }
     let relation = request.relation.expect("validated relation operation");
     if matches!(request.operation, Operation::Extend | Operation::ZeroExtend) {
-        let old_blocks = store.nblocks(relation)?;
-        let end = request
-            .block
-            .checked_add(request.count)
-            .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "growth overflow"))?;
-        if u64::from(end.saturating_sub(old_blocks)) * u64::from(request.identity.page_size)
-            > MAX_PAYLOAD_BYTES as u64
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "growth including its gap exceeds request limit",
-            ));
-        }
+        validate_growth(store, request)?;
     }
     let value = match request.operation {
         Operation::Create => {
