@@ -9,11 +9,11 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-crc32fast = "1"
-libc = "0.2"
-pg_spd_protocol = { path = "../protocol", default-features = false }
-serde = { version = "1", features = ["derive"] }
+crc32fast.workspace = true
+libc.workspace = true
+pg_spd_protocol.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
-futures-executor = "0.3"
+futures-executor.workspace = true
 tempfile.workspace = true

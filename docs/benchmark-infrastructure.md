@@ -1128,6 +1128,24 @@ alone took 0.26 vs 3.77 s. The service is slower across these workloads; the
 read results show a busy polling CPU, not a breakdown of the time spent on
 useful I/O, IPC, or scheduling.
 
+**Async Blobstore rerun (`rust-spdk-io` at `4c2bad3`).** The release service
+used the same patched PostgreSQL and extension binaries (verified by SHA-256),
+the same CPU placement, and a fresh upstream build from `5fb0166`. Median
+TPS across three runs per arm:
+
+| Workload | 1 client: vanilla / SPDK | 4 clients: vanilla / SPDK |
+|---|---:|---:|
+| Point read | 17,691 / 3,775 | 49,968 / 6,141 |
+| Whole-heap scan | 187.3 / 8.21 | 350.5 / 26.78 |
+| Insert | 663 / 534 | 1,402 / 1,223 |
+| `pgbench -N` update | 516 / 273 | 1,025 / 360 |
+
+Four-client point reads were 5.8% faster than the preceding SPDK median,
+the only case where the two SPDK run ranges did not overlap. Four-client
+updates still took 12.70 s including the final checkpoint (12.61 s previously;
+3.28 s for vanilla in the rerun). All 468,480 measured transactions succeeded,
+and each pair's account balances matched after restart.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

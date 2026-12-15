@@ -17,12 +17,12 @@ pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
-libc = "0.2"
+libc.workspace = true
 pgrx.workspace = true
-pg_spd_protocol = { path = "../protocol" }
+pg_spd_protocol = { workspace = true, default-features = true }
 
 [dev-dependencies]
 pgrx-tests.workspace = true
 
 [build-dependencies]
-pgrx-pg-config = "=0.20.1"
+pgrx-pg-config.workspace = true

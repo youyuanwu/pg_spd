@@ -9,16 +9,16 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-pg_spd_protocol = { path = "../protocol" }
-pg_spd_storage = { path = "../storage" }
-signal-hook = "0.3"
-serde = { version = "1", features = ["derive"] }
+pg_spd_protocol = { workspace = true, default-features = true }
+pg_spd_storage.workspace = true
+signal-hook.workspace = true
+serde.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-serde_json = "1"
+serde_json.workspace = true
 
 [dev-dependencies]
-futures-executor = "0.3"
+futures-executor.workspace = true
 iceoryx2.workspace = true
-iceoryx2-cal = "=0.10.1"
-libc = "0.2"
+iceoryx2-cal.workspace = true
+libc.workspace = true
 tempfile.workspace = true

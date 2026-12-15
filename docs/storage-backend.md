@@ -26,8 +26,9 @@ authoritative lifecycle records and recovery ordering.
 
 Methods return futures and borrow their buffers through completion. The file
 implementation completes inline using blocking filesystem calls. The standalone
-SPDK implementation polls the owning reactor until each submitted I/O completes,
-without allowing a pending operation to outlive its DMA buffer. No worker thread may use
+SPDK implementation awaits Blobstore metadata and data callbacks. The app
+drives the reactor; the backend does not poll it inside storage operations.
+The callback retains each submitted DMA buffer. No worker thread may use
 PostgreSQL buffers or call PostgreSQL APIs through this interface.
 
 Metadata changes still use one mutable owner. `PreparedStorageBackend` adds a
@@ -125,7 +126,7 @@ The backend library forbids unsafe code and checks for an active SPDK thread
 before looking up the bdev. This does not acquire a device lock; exclusive
 ownership remains the caller's responsibility. Format/load return an owned
 handle that captures the current SPDK thread, with no reactor argument. After
-storage work finishes, the caller explicitly unloads the handle on that thread
+storage work finishes, the caller explicitly awaits unload on that thread
 before stopping it, so teardown errors are reported. The bindings retain
 submitted DMA buffers until completion; the backend owns catalog validation,
 flush ordering and the decision to fence. The recovery test uses the private
@@ -147,7 +148,8 @@ Capacity rounds up to whole clusters and is bounded by the device. A reusable
 128 KiB DMA buffer serves exact byte ranges; partial units are read-modify-written
 under the exclusive owner, including the journal's 128-byte records. Aligned
 writes skip the preliminary read. Resize synchronizes blob metadata; a barrier
-waits for a whole-device flush (AIO uses `fsync`). Both growth barriers retain
+awaits a whole-device flush (AIO uses `fsync`). Abandoning a submitted barrier
+leaves the backend fenced, not acknowledged. Both growth barriers retain
 this conservative scope. Validation errors and known space exhaustion precede
 mutation; uncertain mutations or flush failures fence the backend until reopen.
 Shutdown is not an acknowledgement. These tests do not establish sector

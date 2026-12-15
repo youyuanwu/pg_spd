@@ -71,13 +71,15 @@ impl SerialOwner {
     /// time, including accepted mutations whose client has since disconnected.
     pub async fn run(mut self, store: &mut PageStore<impl StorageBackendOps>) -> io::Result<()> {
         self.ready
-            .send(Some(store.identity()))
+            .try_send(Some(store.identity()))
             .map_err(io::Error::other)?;
         while let Some(frame) = self.requests.recv().await {
             let reply = dispatch(store, frame).await;
-            if self.complete.send(reply).is_err() {
+            if let Err(e) = self.complete.try_send(reply) {
                 store.fence();
-                return Err(io::Error::other("IPC thread stopped before completion"));
+                return Err(io::Error::other(format!(
+                    "delivering serial completion: {e}"
+                )));
             }
         }
         store.sync().await
@@ -120,9 +122,10 @@ fn receive(
         {
             error
         } else {
+            // This thread receives the reply before admitting the next request.
             submit
-                .blocking_send(frame)
-                .map_err(|_| io::Error::other("storage owner stopped"))?;
+                .try_send(frame)
+                .map_err(|e| io::Error::other(format!("submitting serial request: {e}")))?;
             replies
                 .recv()
                 .map_err(|_| io::Error::other("storage owner stopped before reply"))?

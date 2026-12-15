@@ -650,6 +650,7 @@ dependencies = [
  "pg_spd_protocol",
  "pg_spd_storage",
  "serde_json",
+ "signal-hook",
  "spdk-io",
  "tempfile",
 ]

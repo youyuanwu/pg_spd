@@ -9,7 +9,7 @@ use std::{
 };
 
 use pg_spd_storage::{ObjectId, StorageBackendOps};
-use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, DmaBuf, SpdkThread, block_on};
+use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, DmaBuf, SpdkThread};
 
 const BOUNCE: usize = 128 * 1024;
 const COUNT: &std::ffi::CStr = c"pg_spd.slots";
@@ -26,11 +26,11 @@ pub enum Mount {
 /// The caller must exclusively own the bdev (including across processes) until
 /// teardown. `FormatNew` is destructive: pass only a newly created disposable
 /// device. Never use it as an open fallback.
-pub fn with_bdev<T>(
+pub async fn with_bdev<T>(
     name: &str,
     mode: Mount,
     slots: u32,
-    run: impl FnOnce(SpdkBackend<'_>) -> io::Result<T>,
+    run: impl AsyncFnOnce(SpdkBackend<'_>) -> io::Result<T>,
 ) -> io::Result<T> {
     if slots == 0 {
         return Err(invalid("at least one object slot is required"));
@@ -47,11 +47,14 @@ pub fn with_bdev<T>(
     let desc = bdev.open(true)?;
     let tag = *b"pg_spd.objects.1";
     let mut blobs = match mode {
-        Mount::FormatNew => Blobstore::format(name, tag, &device_event)?,
-        Mount::Open => Blobstore::load(name, tag, &device_event)?,
+        Mount::FormatNew => Blobstore::format(name, tag, &device_event).await?,
+        Mount::Open => Blobstore::load(name, tag, &device_event).await?,
     };
-    let result = SpdkBackend::mount(&mut blobs, desc, mode, slots).and_then(run);
-    match (result, blobs.unload()) {
+    let result = match SpdkBackend::mount(&mut blobs, desc, mode, slots).await {
+        Ok(backend) => run(backend).await,
+        Err(e) => Err(e),
+    };
+    match (result, blobs.unload().await) {
         (Err(op), Err(close)) => Err(io::Error::other(format!(
             "{op}; unloading SPDK also failed: {close}"
         ))),
@@ -91,7 +94,7 @@ enum Buffer<'a> {
 }
 
 impl<'a> SpdkBackend<'a> {
-    fn mount(
+    async fn mount(
         blobs: &'a mut Blobstore,
         desc: BdevDesc,
         mode: Mount,
@@ -112,27 +115,29 @@ impl<'a> SpdkBackend<'a> {
         let mut unused = Vec::new();
         let mut objects = BTreeMap::new();
         let catalog = if mode == Mount::FormatNew {
-            let catalog = blobs.create_blob()?;
+            let catalog = blobs.create_blob().await?;
             blobs
-                .open_blob(catalog)?
+                .open_blob(catalog)
+                .await?
                 .set_xattr(COUNT, &slots.to_le_bytes())?;
             // Pre-create empty, named slots at format time. Application create then
             // needs one metadata update, with no crash window for an orphan blob.
             for slot in 0..slots {
-                let native = blobs.create_blob()?;
+                let native = blobs.create_blob().await?;
                 blobs
-                    .open_blob(catalog)?
+                    .open_blob(catalog)
+                    .await?
                     .set_xattr(&key(slot), &native.to_le_bytes())?;
                 unused.push((slot, native));
             }
-            blobs.open_blob(catalog)?.sync_metadata()?;
-            desc.flush()?;
-            blobs.set_super(catalog)?;
-            desc.flush()?;
+            blobs.open_blob(catalog).await?.sync_metadata().await?;
+            desc.flush().await?;
+            blobs.set_super(catalog).await?;
+            desc.flush().await?;
             catalog
         } else {
-            let catalog = blobs.super_blob()?;
-            let blob = blobs.open_blob(catalog)?;
+            let catalog = blobs.super_blob().await?;
+            let blob = blobs.open_blob(catalog).await?;
             let attr = |name: &std::ffi::CStr| {
                 blob.xattr(name)
                     .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
@@ -189,8 +194,8 @@ impl<'a> SpdkBackend<'a> {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "unknown object ID"))
     }
 
-    fn blob(&mut self, native: u64) -> io::Result<Blob<'_>> {
-        self.blobs.open_blob(native).map_err(|err| {
+    async fn blob(&mut self, native: u64) -> io::Result<Blob<'_>> {
+        self.blobs.open_blob(native).await.map_err(|err| {
             let err = io::Error::from(err);
             if err.kind() == ErrorKind::NotFound {
                 corrupt("catalog names a missing blob")
@@ -200,20 +205,21 @@ impl<'a> SpdkBackend<'a> {
         })
     }
 
-    fn capacity_of(&mut self, native: u64) -> io::Result<u64> {
-        self.blob(native)?
+    async fn capacity_of(&mut self, native: u64) -> io::Result<u64> {
+        self.blob(native)
+            .await?
             .num_clusters()?
             .checked_mul(self.blobs.cluster_size())
             .ok_or_else(|| corrupt("blob capacity overflow"))
     }
 
-    fn transfer(&mut self, id: ObjectId, offset: u64, mut buf: Buffer<'_>) -> io::Result<()> {
+    async fn transfer(&mut self, id: ObjectId, offset: u64, mut buf: Buffer<'_>) -> io::Result<()> {
         let native = self.lookup(id)?;
         let len = match &buf {
             Buffer::Read(b) => b.len(),
             Buffer::Write(b) => b.len(),
         };
-        let capacity = self.capacity_of(native)?;
+        let capacity = self.capacity_of(native).await?;
         if offset
             .checked_add(len as u64)
             .is_none_or(|end| end > capacity)
@@ -233,7 +239,11 @@ impl<'a> SpdkBackend<'a> {
             let units = (start + bytes).div_ceil(unit);
             let aligned = pos / unit as u64;
             if matches!(buf, Buffer::Read(_)) || start != 0 || !bytes.is_multiple_of(unit) {
-                bounce = block_on(self.blob(native)?.read(aligned, units as u64, bounce)?)?;
+                bounce = self
+                    .blob(native)
+                    .await?
+                    .read(aligned, units as u64, bounce)?
+                    .await?;
             }
             let slice = &mut bounce.as_mut_slice()[start..start + bytes];
             match &mut buf {
@@ -242,7 +252,11 @@ impl<'a> SpdkBackend<'a> {
                     slice.copy_from_slice(&input[copied..copied + bytes]);
                     // Keep the fence set across later chunks, including a failed tail read.
                     self.fenced = true;
-                    bounce = block_on(self.blob(native)?.write(aligned, units as u64, bounce)?)?;
+                    bounce = self
+                        .blob(native)
+                        .await?
+                        .write(aligned, units as u64, bounce)?
+                        .await?;
                 }
             }
             copied += bytes;
@@ -278,16 +292,16 @@ impl StorageBackendOps for SpdkBackend<'_> {
         self.check_create_object(id)?;
         let &(slot, native) = self.unused.last().expect("checked slot budget");
         self.fenced = true;
-        if self.capacity_of(native)? != 0 {
+        if self.capacity_of(native).await? != 0 {
             return Err(corrupt("unused slot has allocated data"));
         }
         let mut record = [0; 16];
         record[..8].copy_from_slice(&native.to_le_bytes());
         record[8..].copy_from_slice(&id.0.to_le_bytes());
-        let mut catalog = self.blobs.open_blob(self.catalog)?;
+        let mut catalog = self.blobs.open_blob(self.catalog).await?;
         catalog.set_xattr(&key(slot), &record)?;
-        catalog.sync_metadata()?;
-        self.desc.flush()?;
+        catalog.sync_metadata().await?;
+        self.desc.flush().await?;
         self.unused.pop();
         self.objects.insert(id, native);
         self.fenced = false;
@@ -297,12 +311,12 @@ impl StorageBackendOps for SpdkBackend<'_> {
         self.capacity(id).await.map(|_| ())
     }
     async fn capacity(&mut self, id: ObjectId) -> io::Result<u64> {
-        self.capacity_of(self.lookup(id)?)
+        self.capacity_of(self.lookup(id)?).await
     }
     async fn ensure_capacity(&mut self, id: ObjectId, bytes: u64) -> io::Result<()> {
         let native = self.lookup(id)?;
         let cluster = self.blobs.cluster_size();
-        let old = self.capacity_of(native)?;
+        let old = self.capacity_of(native).await?;
         if bytes <= old {
             return Ok(());
         }
@@ -317,22 +331,22 @@ impl StorageBackendOps for SpdkBackend<'_> {
             ));
         }
         self.fenced = true;
-        let mut blob = self.blob(native)?;
-        blob.resize(count)?;
-        blob.sync_metadata()?;
+        let mut blob = self.blob(native).await?;
+        blob.resize(count).await?;
+        blob.sync_metadata().await?;
         self.fenced = false;
         Ok(())
     }
     async fn read_at(&mut self, id: ObjectId, offset: u64, data: &mut [u8]) -> io::Result<()> {
-        self.transfer(id, offset, Buffer::Read(data))
+        self.transfer(id, offset, Buffer::Read(data)).await
     }
     async fn write_at(&mut self, id: ObjectId, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.transfer(id, offset, Buffer::Write(data))
+        self.transfer(id, offset, Buffer::Write(data)).await
     }
     async fn barrier(&mut self) -> io::Result<()> {
         self.healthy()?;
         self.fenced = true;
-        self.desc.flush()?;
+        self.desc.flush().await?;
         self.fenced = false;
         Ok(())
     }
@@ -343,6 +357,7 @@ impl StorageBackendOps for SpdkBackend<'_> {
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "unknown object ID"))?;
         self.blobs
             .close_blob(*native)
+            .await
             .map_err(io::Error::from)
             .inspect_err(|_| self.fenced = true)
     }

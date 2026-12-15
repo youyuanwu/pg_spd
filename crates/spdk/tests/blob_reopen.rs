@@ -1,12 +1,12 @@
 use std::{
     env, fs,
-    future::poll_fn,
+    future::Future,
     io::{self, BufRead, BufReader, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     process,
-    task::Poll,
+    task::{Context as TaskContext, Poll, Waker},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,7 +16,7 @@ use pg_spd_storage::{
     store::{Fork, PageStore, RelationId, StoreConfig},
 };
 use serde_json::json;
-use spdk_io::{SpdkApp, block_on};
+use spdk_io::SpdkApp;
 
 #[path = "../../storage/tests/support/exact_io.rs"]
 mod exact_io;
@@ -42,29 +42,25 @@ fn rpc_addr(phase: &str) -> String {
     format!("rpc-{phase}.sock")
 }
 
-fn fail_next_flush(phase: &str) -> io::Result<()> {
-    let mut socket = UnixStream::connect(rpc_addr(phase))?;
+async fn fail_next_flush(phase: &str) -> io::Result<()> {
+    let addr = rpc_addr(phase);
+    let (done, reply) = spdk_io::completion();
+    thread::Builder::new()
+        .name("flush-injection".into())
+        .spawn(move || done.success(arm_flush_failure(&addr)))?;
+    reply.await?
+}
+
+fn arm_flush_failure(addr: &str) -> io::Result<()> {
+    let mut socket = UnixStream::connect(addr)?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":"bdev_error_inject_error",
         "params":{"name":DEVICE,"io_type":"flush","error_type":"failure","num":1}});
     writeln!(socket, "{request}")?;
 
-    // The RPC server runs on this reactor. Poll it while waiting for the whole reply.
-    socket.set_nonblocking(true)?;
-    let mut reader = BufReader::new(socket);
     let mut response = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    block_on(poll_fn(|_| {
-        if Instant::now() >= deadline {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "arming flush failure",
-            )));
-        }
-        match reader.read_until(b'\n', &mut response) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Poll::Pending,
-            result => Poll::Ready(result),
-        }
-    }))?;
+    BufReader::new(socket).read_until(b'\n', &mut response)?;
     let reply: serde_json::Value = serde_json::from_slice(&response)?;
     if reply != json!({"jsonrpc":"2.0","id":1,"result":true}) {
         return Err(io::Error::other(format!(
@@ -74,17 +70,21 @@ fn fail_next_flush(phase: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn exercise(phase: &str, mode: Mount) -> io::Result<()> {
+async fn exercise(phase: &str, mode: Mount) -> io::Result<()> {
     let slots = if phase.starts_with("physical") { 2 } else { 5 };
     // child() holds the image lock across app initialization, the mount, and teardown.
     if phase == "wrong-budget" {
-        let result = with_bdev(DEVICE, Mount::Open, slots, |_| panic!("unexpected mount"));
+        let result = with_bdev(DEVICE, Mount::Open, slots, async |_| {
+            panic!("unexpected mount")
+        })
+        .await;
         exact_io::assert_error::<()>(result, io::ErrorKind::InvalidData);
         return Ok(());
     }
-    with_bdev(DEVICE, mode, slots, |backend| {
-        block_on(contract(phase, backend))
+    with_bdev(DEVICE, mode, slots, async |backend| {
+        contract(phase, backend).await
     })
+    .await
 }
 
 async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
@@ -112,6 +112,19 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
             );
             return backend.barrier().await;
         }
+        "physical-cancel" => {
+            let mut barrier = Box::pin(backend.barrier());
+            assert!(
+                barrier
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(barrier);
+            assert!(backend.is_fenced());
+            assert!(backend.open_object(exact_io::FIRST).await.is_err());
+            return Ok(());
+        }
         "physical-reopen" => {
             exact_io::assert_error(
                 backend.create_object(exact_io::FIRST).await,
@@ -125,7 +138,7 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
             assert_eq!(range[0], 0x51);
             assert_eq!(range[range.len() - 1], 0x51);
             assert!(range[1..range.len() - 1].iter().all(|&b| b == 0x37));
-            fail_next_flush(phase)?;
+            fail_next_flush(phase).await?;
             assert!(backend.barrier().await.is_err());
             assert!(backend.is_fenced());
             assert!(backend.open_object(exact_io::FIRST).await.is_err());
@@ -165,7 +178,7 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
     assert_eq!(buf, [41; PAGE]);
     match phase {
         "fail-grow" => {
-            fail_next_flush(phase)?;
+            fail_next_flush(phase).await?;
             let err = store
                 .extend(MAIN, 5, &[73; PAGE])
                 .await
@@ -211,20 +224,19 @@ fn child(phase: String) -> Result<()> {
         .no_pci(true)
         .no_huge(true)
         .mem_size_mb(512)
-        .run(move || {
-            match exercise(
+        .run_async(move || async move {
+            if let Err(error) = exercise(
                 &phase,
                 if create {
                     Mount::FormatNew
                 } else {
                     Mount::Open
                 },
-            ) {
-                Ok(()) => SpdkApp::stop(),
-                Err(error) => {
-                    eprintln!("{phase}: {error:#}");
-                    process::exit(1);
-                }
+            )
+            .await
+            {
+                eprintln!("{phase}: {error:#}");
+                process::exit(1);
             }
         })?;
     Ok(())
@@ -232,7 +244,13 @@ fn child(phase: String) -> Result<()> {
 
 #[test]
 fn mount_requires_an_active_spdk_thread() {
-    let err = with_bdev(DEVICE, Mount::Open, 1, |_| Ok(())).unwrap_err();
+    let mut mount = std::pin::pin!(with_bdev(DEVICE, Mount::Open, 1, async |_| Ok(())));
+    let Poll::Ready(Err(err)) = mount
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+    else {
+        panic!("mount must reject a missing SPDK thread before submitting");
+    };
     assert!(matches!(
         err.downcast::<spdk_io::Error>(),
         Ok(spdk_io::Error::NotInitialized)
@@ -249,7 +267,12 @@ fn blob_reopen() -> Result<()> {
         );
     }
     for phases in [
-        &["physical", "wrong-budget", "physical-reopen"][..],
+        &[
+            "physical",
+            "wrong-budget",
+            "physical-cancel",
+            "physical-reopen",
+        ][..],
         &["create", "fail-grow", "verify-five", "grow", "verify-six"],
     ] {
         let dir = tempfile::Builder::new()

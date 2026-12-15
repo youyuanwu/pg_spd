@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -17,7 +18,8 @@ use pg_spd_protocol::shm;
 use pg_spd_spdk::{Mount, with_bdev};
 use pg_spd_storage::store::PageStore;
 use serde_json::json;
-use spdk_io::{SpdkApp, block_on};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use spdk_io::SpdkApp;
 
 // Register the file bdev's configuration method in the SPDK app.
 #[link(name = "spdk_bdev_aio", kind = "static", modifiers = "+whole-archive")]
@@ -25,11 +27,6 @@ unsafe extern "C" {}
 
 const DEVICE: &str = "PgSpdAio";
 const IMAGE_BYTES: u64 = 256 << 20;
-static STOP: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn request_shutdown() {
-    STOP.store(true, Ordering::Release);
-}
 
 fn usage() -> io::Error {
     io::Error::new(
@@ -105,6 +102,9 @@ fn run() -> io::Result<()> {
             return Err(usage());
         }
     }
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
     let config = store_config(cluster_id);
     let image = image(&root, mode)?;
     let rpc = root.join("spdk.sock");
@@ -120,13 +120,15 @@ fn run() -> io::Result<()> {
             .json_data(&devices.to_string())
             .no_pci(true)
             .no_huge(true)
-            .mem_size_mb(512)
-            .shutdown_callback(request_shutdown);
+            .mem_size_mb(512);
     let start = |owner: Option<SerialOwner>| -> io::Result<()> {
-        let (result_tx, result_rx) = mpsc::sync_channel(1);
-        app.run(move || {
-            let result = with_bdev(DEVICE, mode, config.max_relations + 1, |backend| {
-                block_on(async {
+        let (result_tx, result_rx) = mpsc::channel();
+        app.run_async(move || async move {
+            let result = with_bdev(
+                DEVICE,
+                mode,
+                config.max_relations + 1,
+                async move |backend| {
                     if let Some(owner) = owner {
                         let mut store = PageStore::open(backend, config).await?;
                         owner.run(&mut store).await
@@ -134,10 +136,10 @@ fn run() -> io::Result<()> {
                         PageStore::initialize(backend, config).await?;
                         Ok(())
                     }
-                })
-            });
+                },
+            )
+            .await;
             result_tx.send(result).expect("service owner awaits result");
-            SpdkApp::stop();
         })?;
         result_rx.try_recv().map_err(io::Error::other)?
     };
@@ -145,7 +147,7 @@ fn run() -> io::Result<()> {
         with_serial_service(
             ipc,
             options,
-            || STOP.load(Ordering::Acquire),
+            move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),
         )?;
     } else {

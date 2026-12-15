@@ -47,7 +47,9 @@ The IPC thread binds only after store recovery. It holds at most one received
 request and passes an owned frame across a bounded queue. Other clients can
 queue at the shared-memory endpoint. One polling SPDK reactor executes storage
 operations in order. Even `BufferedWrite` receives a durable completion in
-this first driver. SIGINT/SIGTERM stop admission; accepted work completes,
+this first driver. The service installs its own SIGINT/SIGTERM handlers before
+SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
+admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
 File-specific parallel reads, file workers and profiling options do not apply.
 
