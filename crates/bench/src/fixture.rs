@@ -177,7 +177,7 @@ impl Fixture {
         client.batch_execute(&format!(
             "CREATE TABLESPACE bench_target LOCATION {tablespace}"
         ))?;
-        if matches!(self.mode, Mode::MdAdapter | Mode::FileService) {
+        if self.mode == Mode::MdAdapter || self.mode.service() {
             let oid: String = client
                 .query_one(
                     "SELECT oid::text FROM pg_tablespace WHERE spcname = 'bench_target'",
@@ -185,7 +185,7 @@ impl Fixture {
                 )?
                 .get(0);
             client.batch_execute(&format!("ALTER SYSTEM SET pg_spd.tablespace_oid = '{oid}'"))?;
-            if self.mode == Mode::FileService {
+            if self.mode.service() {
                 let identity: String = client
                     .query_one(
                         "SELECT system_identifier::text FROM pg_control_system()",
@@ -567,12 +567,11 @@ impl Fixture {
             ensure!(row.get::<_, bool>(1), "{name} not in target tablespace");
             let path: String = row.get(2);
             ensure!(
-                self.path().join("data").join(path).try_exists()?
-                    != (self.mode == Mode::FileService),
+                self.path().join("data").join(path).try_exists()? != self.mode.service(),
                 "{name} has unexpected md file placement"
             );
         }
-        if matches!(self.mode, Mode::MdAdapter | Mode::FileService) {
+        if self.mode == Mode::MdAdapter || self.mode.service() {
             let reads: i64 = client
                 .query_one(
                     "SELECT sum(calls)::bigint FROM pg_spd_smgr_stats() WHERE operation IN ('readv','startreadv')",
@@ -640,7 +639,7 @@ impl Fixture {
                 );
             }
         }
-        if self.mode == Mode::FileService {
+        if self.mode.service() {
             let ipc_directory = self.ipc_path();
             shm::cleanup_endpoint(&ipc_directory)?;
             let config = shm::endpoint_config(&ipc_directory)?;

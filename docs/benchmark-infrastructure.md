@@ -7,7 +7,11 @@ pgbench point-read and heap-scan comparisons with isolated PostgreSQL/service fi
 raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
 It is a smoke harness, not a published performance result. The remaining
 sections describe the target infrastructure; limitations of the initial runner
-are listed below. The optional file-backed SPDK service is not yet a benchmark runner mode.
+are listed below. `--modes spdk-service --service /path/to/pg_spd_spdk_io` selects
+the release file-backed SPDK service. Run it separately from `file-service`;
+it does not implement file-worker profiling. In the normal CLI, `md` uses the
+same PostgreSQL installation as the other selected modes, not a separate
+unmodified upstream build.
 
 Measure the cost of the PostgreSQL adapter, shared-memory service, and durability
 policy separately before optimizing. Answer:
@@ -1051,6 +1055,79 @@ The gap also exists between checkpoints: 1,160 vs 1,481 TPS and 26.50 vs
 These are fixed-work, four-client `pgbench -N` results, not estimates of
 production throughput, scan performance, or pure IPC overhead.
 
+#### SPDK AIO vs upstream with an equal CPU budget (Linux)
+
+The ignored `spdk_comparison::equal_cpu_budget` probe uses separate PostgreSQL
+installations. Start it with `taskset`: **both PostgreSQL instances and the
+entire SPDK service share the server CPU budget**. The polling reactor does
+not get an extra core. The harness verifies postmaster and backend affinity,
+checks every service thread's allowed set, and checks the executing pgbench
+process's affinity. The service currently uses CPU 0 for its reactor, so
+include it in the server set. Choose CPU IDs for the actual host topology.
+
+```sh
+export PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG=/path/to/upstream/bin/pg_config
+export PG_SPD_BENCH_TEST_PG_CONFIG=/path/to/patched/bin/pg_config
+export PG_SPD_BENCH_TEST_SERVICE=/path/to/release/pg_spd_spdk_io
+export PG_SPD_BENCH_WORK=/path/to/short/disk-backed/parent
+export PG_SPD_BENCH_OUTPUT=/path/to/new/result-directory
+export PG_SPD_BENCH_SERVER_CPUS=0,2 PG_SPD_BENCH_CLIENT_CPU=3
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::equal_cpu_budget \
+  -- --exact --ignored --nocapture
+```
+
+Each of three paired repetitions runs one- and four-client cases, reversing
+arm order across both client count and repetition. Each arm gets a fresh
+scale-1 fixture with 8 MiB shared buffers, synchronous I/O, no parallel query
+or autovacuum, and normal WAL/fsync/full-page writes. Per arm: 32,768 random
+point reads, 128 full heap scans, 3,072 single-row inserts into an unindexed
+table, and 3,072 `pgbench -N` updates. Reads have an untimed warmup; each write
+phase starts and ends with an explicit checkpoint. The probe checks the log
+count and zero failures, reconciles history and balances after restart, and
+compares the account digest across each pair. The service uses its default
+durable writes; native md can defer data flushes until checkpoint.
+
+`rows.json` contains TPS, per-run latency percentiles, final checkpoint and
+end-to-end times, sampled PostgreSQL and service CPU, and separate polling
+reactor CPU. CPU percentages use one logical CPU as 100% and include the
+final checkpoint for writes. Per-case directories include affinity, scan
+plans, raw pgbench logs, and before/after statistics. This measures the whole
+current serial AIO service path, **not direct NVMe or isolated device speed**.
+
+On the resized 4-vCPU VM (two physical cores, SMT2), the unmodified upstream
+server at `5fb0166` and patched server at `4542357` were both PG19.0 with
+matching GCC `-O2`, assertions, and configure options apart from prefix.
+The extension and SPDK service were release builds; the service was at
+`23228da`. Both postmasters and their backends were pinned to logical CPUs
+**0,2** (one hardware thread on each physical core). All six SPDK cases
+verified reactor `0`, IPC `0,2`, DPDK interrupt thread `2`. Pgbench ran on
+CPU `3`, outside the server mask but sharing physical core 1 with CPU `2`.
+These were affinity limits, not exclusive host CPU reservations. Persistent
+data and WAL were on ext4; only IPC control files used `/dev/shm`. The account
+heap was 1,640 pages (12.8 MiB). OS/device caches were not flushed.
+
+| Clients | Workload | Vanilla TPS | SPDK AIO TPS | % of vanilla | p99 ms, vanilla / SPDK | SPDK reactor CPU |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Point read | 17,421 | 3,704 | 21.3% | 0.089 / 0.912 | 100% |
+| 1 | Whole-heap scan | 186.5 | 8.21 | 4.4% | 9.27 / 198.53 | 100% |
+| 1 | Insert | 672 | 532 | 79.1% | 3.96 / 10.68 | 88% |
+| 1 | `pgbench -N` update | 522 | 272 | 52.2% | 6.24 / 13.72 | 52% |
+| 4 | Point read | 49,167 | 5,803 | 11.8% | 0.164 / 4.249 | 100% |
+| 4 | Whole-heap scan | 347.6 | 26.88 | 7.7% | 17.97 / 224.41 | 100% |
+| 4 | Insert | 1,364 | 1,193 | 87.5% | 6.59 / 21.35 | 84% |
+| 4 | `pgbench -N` update | 1,182 | 342 | 29.0% | 13.91 / 61.47 | 43% |
+
+Entries are medians of three runs per arm; percentages are ratios of median
+TPS. All 48 windows (468,480 measured transactions) had zero failures.
+TPS excludes the separately timed final checkpoint. For 3,072 inserts,
+median wall time **including** it was 4.63 vs 6.22 s (one client) and 2.32 vs
+2.97 s (four). For 3,072 updates it was 6.11 vs 15.31 s and 2.86 vs 12.61 s,
+respectively (vanilla first). The four-client update's final checkpoint
+alone took 0.26 vs 3.77 s. The service is slower across these workloads; the
+read results show a busy polling CPU, not a breakdown of the time spent on
+useful I/O, IPC, or scheduling.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded
@@ -1169,7 +1246,7 @@ Run one mode at a time on the same host and storage placement:
 | `md-preload` | Same binary, extension preloaded, routing disabled | Preload/hook overhead |
 | `md-adapter` | Same binary, selected tablespace routed through the md wrapper; `pg_spd.sync_reads=off` | Adapter/counter overhead |
 | `file-service` | Same binary, selected tablespace served by `pg_spd_io` | Complete current implementation |
-| `spdk-service` | Planned runner mode for the [opt-in SPDK service](storage-service.md#spdk-file-backed-service) | Compare matched durability and count reactor CPU; distinguish AIO files from hardware |
+| `spdk-service` | [Opt-in SPDK service](storage-service.md#spdk-file-backed-service) | File-backed AIO only; use the equal-budget comparison for upstream and reactor CPU |
 
 The primary `md` baseline isolates the storage changes but is not an unpatched
 upstream build. A separate optional upstream baseline must use the recorded
