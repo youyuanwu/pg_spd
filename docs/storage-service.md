@@ -18,7 +18,8 @@ PostgreSQL uses md by default. An opt-in restricted mode connects its selected
 tablespace's full smgr lifecycle to this file service, with PostgreSQL-aware
 waits, interrupt draining, and shared failure/incarnation fencing. The
 standalone default blocking client must not be used directly in a PostgreSQL
-callback. SPDK is not implemented.
+callback. The [standalone SPDK physical backend](storage-backend.md#spdk-blobstore)
+is not yet selectable in this service.
 
 ## Run a disposable service
 

@@ -7,7 +7,7 @@ pgbench point-read and heap-scan comparisons with isolated PostgreSQL/service fi
 raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
 It is a smoke harness, not a published performance result. The remaining
 sections describe the target infrastructure; limitations of the initial runner
-are listed below. SPDK is not implemented.
+are listed below. The SPDK physical backend is not yet a benchmark service mode.
 
 Measure the cost of the PostgreSQL adapter, shared-memory service, and durability
 policy separately before optimizing. Answer:

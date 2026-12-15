@@ -8,7 +8,9 @@ bridge, standalone physical file backend, shared relation-storage engine,
 and a bounded iceoryx2 shared-memory service/client are implemented.
 A restricted opt-in PostgreSQL mode routes real relation storage to the file
 service with interrupt draining, shared failure/incarnation fences, and tested
-WAL crash replay. md remains the default; SPDK remains proposed.
+WAL crash replay. md remains the default. A standalone SPDK Blobstore backend
+passes physical and shared page-store tests on a file bdev; it is not yet a
+service backend for PostgreSQL.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;
@@ -77,7 +79,7 @@ for the patch contract. The standalone
 [restricted PostgreSQL connection](storage-service.md#restricted-postgresql-storage-mode).
 Multi-process SQL tests cover real service data, clean restart, WAL replay, and
 failure fencing. Service reads complete blocks without an md callback or FD.
-No SPDK backend is implemented; file tests do not establish device durability.
+Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
 
 ## Decisions from the design review
 
@@ -103,8 +105,8 @@ No SPDK backend is implemented; file tests do not establish device durability.
 - Restrict the disposable experiment instead of prematurely solving migration,
   identity reuse, or checkpoint-aware space reclamation.
 - Use pgrx for the PostgreSQL extension and `rust-spdk-io` in the standalone
-  service. The PG19/pgrx bootstrap is validated; resolve missing Blobstore
-  wrappers before adding the SPDK implementation.
+  service. The pinned Rust bindings provide the single-reactor Blobstore and
+  explicit device flush used by the physical backend.
 - Keep IPC independent of the storage backend. Use iceoryx2 request/response;
   the initial application Unix-socket transport has been removed rather than
   maintaining two transports or a socket fallback. Neither transport delivery
@@ -189,11 +191,9 @@ or page reconstruction from WAL during ordinary reads.
   Pin compatible SPDK, `rust-spdk-io`, and IPC revisions when adding them.
   Major-version alignment alone does not validate changed interfaces, and
   compatibility bypasses must not mask problems.
-- The checked `rust-spdk-io` API exposes bdev/NVMe I/O and `DmaBuf`, but not a
-  high-level `Blobstore`/`Blob` API. Blobstore remains the proposed layout, with
-  binding availability and minimal safe wrappers as explicit prerequisites.
-  Verify data flush and metadata recovery support as well. A raw-bdev allocator
-  is a separate layout alternative, not a silent substitute for missing wrappers.
+- The [file-backed probe](#file-backed-blobstore-probe) exercises the pinned
+  safe `Blobstore`/`Blob` API and an explicit bdev flush through the
+  same physical interface and page-store journal as the file implementation.
 
 ### Process and memory ownership
 
@@ -509,8 +509,8 @@ claims. A file-backed bdev smoke test cannot establish the last one.
 
 The pinned PG19/pgrx adapter now builds and passes routing and recovery checks.
 Keep those checks as the first gate when adding custom storage.
-Identify the required Blobstore and flush wrappers in `rust-spdk-io`; do not
-assume the documented future API exists.
+The pinned `rust-spdk-io` bindings provide the Blobstore and flush APIs. Rerun
+the binding cancellation test and file-backed recovery test when updating the pin.
 
 The standalone iceoryx2 implementation now covers multi-process startup,
 bounded loans/backpressure, event wakeups, client/server exits, dead-node
@@ -576,9 +576,46 @@ Blobstore metadata recovery, or NVMe flush guarantees.
 
 ### 3. Functional SPDK path
 
-Implement the SPDK backend using `rust-spdk-io` and the verified Blobstore
-wrappers without changing the pgrx adapter, transport contract, or shared
-lifecycle semantics. Begin with a private file-backed SPDK
+#### File-backed Blobstore probe
+
+The [standalone contract test](../crates/spdk/tests/blob_reopen.rs) runs on
+Linux without PCI, hugepages, root, or PostgreSQL. Each fixture uses an exclusively
+locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting direct I/O; tested
+on ext4). Children run one at a time, each with a single reactor and 512 MiB
+of SPDK memory. The ordinary Cargo workspace does not build this probe.
+
+Initialize the `rust-spdk-io` submodule and use its SPDK 26.01 SDK with
+bundled DPDK 25.11.0. For a system install, set `PKG_CONFIG_PATH` to
+`/opt/spdk/lib/pkgconfig`. For the locally built `.deb`, a private extraction
+also works:
+
+```sh
+sdk="$HOME/.local/share/pg_spd/spdk-26.01"
+dpkg-deb -x "$HOME/.local/share/pg_spd/packages/spdk_26.01_amd64.deb" "$sdk"
+export PKG_CONFIG_PATH="$sdk/opt/spdk/lib/pkgconfig"
+export PKG_CONFIG_RELOCATE_PATHS=1
+export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+From the repository root, run:
+
+```sh
+cargo test -j 2 --locked --manifest-path crates/spdk/Cargo.toml --test blob_reopen
+```
+
+This runs the same exact byte-I/O and page-store contract cases as the POSIX
+file backend. On SPDK it also fails a bdev flush after writing page six, checks
+the fence, and exits before unloading. A fresh process replays the journal and
+verifies the old five-page EOF and contents. A successful retry then exits at
+acknowledgement *without* unloading; a final reopen verifies the six pages.
+The [physical format and barriers](storage-backend.md#spdk-blobstore) are
+independent of the shared journal's relation identity and logical length.
+This tests process restart, not power loss, real NVMe, or PostgreSQL recovery.
+
+#### Integrating the backend
+
+Connect the physical backend to a service-side owner reactor without changing
+the pgrx adapter, transport contract, or shared lifecycle semantics. Begin with a private file-backed SPDK
 bdev and a disposable PostgreSQL cluster. Passing the common file-backend tests
 is a prerequisite, not a replacement for rerunning them against SPDK.
 Exercise create/insert/select/update/delete, B-tree indexes, TOAST, VACUUM, page

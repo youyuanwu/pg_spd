@@ -25,9 +25,9 @@ authoritative lifecycle records and recovery ordering.
 | `close_object` | Release a cached handle, retaining its object; no implicit barrier |
 
 Methods return futures and borrow their buffers through completion. The file
-implementation completes inline using blocking filesystem calls. A future SPDK
-implementation can await its owning reactor's completion without changing the
-contract; its caller must keep polling that reactor. No worker thread may use
+implementation completes inline using blocking filesystem calls. The standalone
+SPDK implementation polls the owning reactor until each submitted I/O completes,
+without allowing a pending operation to outlive its DMA buffer. No worker thread may use
 PostgreSQL buffers or call PostgreSQL APIs through this interface.
 
 Metadata changes still use one mutable owner. `PreparedStorageBackend` adds a
@@ -111,6 +111,48 @@ failures, configured capacity exhaustion, and read errors do not claim a
 mutation occurred. A failed read's output buffer must not be consumed.
 There is no automatic retry, backend fallback, object deletion, or ID reuse.
 
+## SPDK Blobstore
+
+The opt-in [`pg_spd_spdk`](../crates/spdk/src/lib.rs) crate implements
+`StorageBackendOps`, not the file service's prepared-I/O executor. Its caller
+supplies one exclusively owned bdev on an active SPDK app thread. Format and
+open are distinct; **never format an existing target to recover an open error**.
+The tested target is a private AIO file; the caller holds its inode lock even
+across app startup and shutdown. An unexpected bdev event is fail-stop; hotplug
+and live device replacement are not supported.
+
+The backend library forbids unsafe code and checks for an active SPDK thread
+before looking up the bdev. This does not acquire a device lock; exclusive
+ownership remains the caller's responsibility. Format/load return an owned
+handle that captures the current SPDK thread, with no reactor argument. After
+storage work finishes, the caller explicitly unloads the handle on that thread
+before stopping it, so teardown errors are reported. The bindings retain
+submitted DMA buffers until completion; the backend owns catalog validation,
+flush ordering and the decision to fence. The recovery test uses the private
+SPDK JSON-RPC socket to arm one failed flush after reopen, and waits for
+acknowledgement before submitting the operation under test.
+
+The physical format is a typed Blobstore with a catalog super blob. Format
+pre-creates a configured number of empty blob slots, persists their native IDs
+in the catalog, and only then publishes the super blob. This costs metadata
+and initialization time, but no data clusters per empty slot. Creating an
+object binds a never-reused slot to its `ObjectId` and flushes that assignment
+before the object can be resized. There is no runtime create-before-index
+orphan window and no reliance on enumeration treating an unreadable blob as
+absent. Reopen requires the original slot budget and rejects duplicate
+mappings. Object zero uses an ordinary slot for the shared journal. A failed
+format is not resumable; discard the private image rather than retry in place.
+
+Capacity rounds up to whole clusters and is bounded by the device. A reusable
+128 KiB DMA buffer serves exact byte ranges; partial units are read-modify-written
+under the exclusive owner, including the journal's 128-byte records. Aligned
+writes skip the preliminary read. Resize synchronizes blob metadata; a barrier
+waits for a whole-device flush (AIO uses `fsync`). Both growth barriers retain
+this conservative scope. Validation errors and known space exhaustion precede
+mutation; uncertain mutations or flush failures fence the backend until reopen.
+Shutdown is not an acknowledgement. These tests do not establish sector
+atomicity, power-loss durability, or a PostgreSQL checkpoint guarantee on SPDK.
+
 ## Validation and remaining work
 
 Run the standalone suite without building or starting PostgreSQL:
@@ -131,3 +173,6 @@ add logical EOF, lifecycle, explicit initialization, and model-based recovery
 checks. The [standalone service/transport](storage-service.md) adds real
 multi-process client I/O; full smgr integration remains next. No SPDK dependency
 or hardware access is needed for these standalone suites.
+
+Run the [SPDK contract suite](spdk-page-io-design.md#file-backed-blobstore-probe)
+separately with the pinned SDK.

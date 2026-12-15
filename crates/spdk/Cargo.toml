@@ -1,0 +1,17 @@
+[package]
+name = "pg_spd_spdk"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Native SPDK is not needed to build or test the default workspace.
+[workspace]
+
+[dependencies]
+pg_spd_storage = { path = "../storage" }
+spdk-io = { path = "../../rust-spdk-io/spdk-io" }
+
+[dev-dependencies]
+anyhow = "1"
+serde_json = "1"
+tempfile = "3"
