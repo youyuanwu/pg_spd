@@ -18,8 +18,56 @@ PostgreSQL uses md by default. An opt-in restricted mode connects its selected
 tablespace's full smgr lifecycle to this file service, with PostgreSQL-aware
 waits, interrupt draining, and shared failure/incarnation fencing. The
 standalone default blocking client must not be used directly in a PostgreSQL
-callback. The [standalone SPDK physical backend](storage-backend.md#spdk-blobstore)
-is not yet selectable in this service.
+callback. The file service remains the default. The opt-in [SPDK service](#spdk-file-backed-service)
+implements the same IPC and store contract in a separate executable.
+
+## SPDK file-backed service
+
+On Linux, configure the [pinned SPDK SDK](spdk-page-io-design.md#file-backed-blobstore-probe)
+and build the optional binary. Use existing private mode-0700 directories on
+a filesystem supporting direct I/O (tested on ext4). For example:
+
+```sh
+cargo build -j 2 --locked --manifest-path crates/spdk/Cargo.toml --bin pg_spd_spdk_io
+service="${CARGO_TARGET_DIR:-crates/spdk/target}/debug/pg_spd_spdk_io"
+root=$(mktemp -d /var/tmp/pg-spd-demo.XXXXXX)
+install -d -m 700 "$root/store" "$root/ipc"
+"$service" init "$root/store" 12345
+"$service" serve "$root/store" "$root/ipc" 12345 --max-clients 8
+```
+
+For PostgreSQL use its actual system identifier in place of `12345`.
+`init` exclusively creates `store.aio` (256 MiB logical image, 129 object
+slots including the journal). `serve` only opens it. Both hold the inode lock,
+attach that same file via `/proc/self/fd`, disable PCI/hugepages and use a
+private SPDK administration socket inside the store directory. No raw device
+or PostgreSQL/extension changes are required.
+
+The IPC thread binds only after store recovery. It holds at most one received
+request and passes an owned frame across a bounded queue. Other clients can
+queue at the shared-memory endpoint. One polling SPDK reactor executes storage
+operations in order. Even `BufferedWrite` receives a durable completion in
+this first driver. SIGINT/SIGTERM stop admission; accepted work completes,
+the healthy store is synced and unloaded, and only then is SPDK stopped.
+File-specific parallel reads, file workers and profiling options do not apply.
+
+To run the PostgreSQL lifecycle/WAL recovery case with the installed extension
+and repo-local PG19, use the absolute path of the binary just built:
+
+```sh
+TMPDIR=/var/tmp PG_SPD_TEST_SPDK_SERVICE="$(realpath "$service")" \
+  cargo test --locked -p pg_spd_e2e --test smgr \
+  ipc_wait::service_backed_relations_preserve_lifecycle_and_wal_recovery -- --exact
+```
+
+Without this environment variable the E2E fixture still starts the file
+service. The recovery case checks cold reads, externally stored forks, checksum
+failure on an intentionally damaged page, crash/WAL replay, and rejection of
+a replacement service. The ignored `buffered_checkpoint_recovery_on_either_side_of_barrier`
+case additionally needs a PostgreSQL installation and extension built with the
+matching checkpoint callback and injection points (`PG_SPD_TEST_PG_CONFIG`).
+Both sides of that checkpoint test passed on a private ext4 AIO image. This is
+not a hardware power-loss test.
 
 ## Run a disposable service
 
@@ -510,8 +558,8 @@ shared memory, never `Vec`, `String`, process-local pointers, or SPDK handles.
 The service still uses owned buffers and copies replies into IPC loans. The
 PostgreSQL adapter reads directly from validated response loans; writes still
 gather into contiguous staging. IPC is not direct DMA or end-to-end zero-copy. File
-syscalls remain synchronous inside bounded blocking jobs. A future SPDK backend
-must use its own owner-thread reactor and DMA buffers rather than sending
+syscalls remain synchronous inside bounded blocking jobs. The separate SPDK service
+uses its own owner-thread reactor and DMA buffers rather than sending
 thread-affine channels through the Tokio blocking pool.
 
 ## Client behavior and recovery

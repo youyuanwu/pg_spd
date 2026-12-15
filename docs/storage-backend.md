@@ -151,7 +151,8 @@ waits for a whole-device flush (AIO uses `fsync`). Both growth barriers retain
 this conservative scope. Validation errors and known space exhaustion precede
 mutation; uncertain mutations or flush failures fence the backend until reopen.
 Shutdown is not an acknowledgement. These tests do not establish sector
-atomicity, power-loss durability, or a PostgreSQL checkpoint guarantee on SPDK.
+atomicity or power-loss durability. The separate [SPDK service test](storage-service.md#spdk-file-backed-service)
+exercises PostgreSQL checkpoints and WAL replay on the file bdev.
 
 ## Validation and remaining work
 

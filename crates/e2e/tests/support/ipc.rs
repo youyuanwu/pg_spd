@@ -27,6 +27,7 @@ const CHILD_ROOT: &str = "PG_SPD_WAIT_TEST_SERVICE";
 const CHILD_CLUSTER: &str = "PG_SPD_WAIT_TEST_CLUSTER";
 const CHILD_REOPEN: &str = "PG_SPD_WAIT_TEST_REOPEN";
 const CHILD_CLIENTS: &str = "PG_SPD_WAIT_TEST_CLIENTS";
+const SPDK_SERVICE: &str = "PG_SPD_TEST_SPDK_SERVICE";
 
 #[test]
 fn service_child() -> Result<()> {
@@ -78,17 +79,44 @@ impl Service {
 
     fn start(&mut self, log: File, reopen: bool) -> Result<()> {
         ensure!(self.child.is_none(), "service already running");
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = if let Some(binary) = std::env::var_os(SPDK_SERVICE) {
+            let dir = self.directory.path().join("store");
+            if !reopen {
+                let init = Command::new(&binary)
+                    .arg("init")
+                    .arg(&dir)
+                    .arg(self.cluster_id.to_string())
+                    .output()?;
+                ensure!(
+                    init.status.success(),
+                    "SPDK initialization failed: {}",
+                    String::from_utf8_lossy(&init.stderr)
+                );
+            }
+            let mut command = Command::new(binary);
+            command
+                .arg("serve")
+                .arg(dir)
+                .arg(self.directory.ipc())
+                .arg(self.cluster_id.to_string())
+                .arg("--max-clients")
+                .arg(self.max_clients.to_string());
+            command
+        } else {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", "ipc_wait::service_child", "--nocapture"])
+                .env(CHILD_ROOT, self.directory.path())
+                .env(CHILD_CLUSTER, self.cluster_id.to_string())
+                .env(CHILD_CLIENTS, self.max_clients.to_string());
+            if reopen {
+                command.env(CHILD_REOPEN, "1");
+            }
+            command
+        };
         command
-            .args(["--exact", "ipc_wait::service_child", "--nocapture"])
-            .env(CHILD_ROOT, self.directory.path())
-            .env(CHILD_CLUSTER, self.cluster_id.to_string())
-            .env(CHILD_CLIENTS, self.max_clients.to_string())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
-        if reopen {
-            command.env(CHILD_REOPEN, "1");
-        }
         self.child = Some(command.spawn()?);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -136,6 +164,28 @@ impl Service {
             File::create(self.directory.path().join("service.log"))?,
             true,
         )
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        if std::env::var_os(SPDK_SERVICE).is_none() {
+            return self.kill();
+        }
+        let child = self.child.as_mut().context("missing SPDK service")?;
+        signal(child.id(), libc::SIGTERM)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.success(),
+                    "SPDK shutdown failed ({status}): {}",
+                    fs::read_to_string(self.directory.path().join("service.log"))?
+                );
+                self.child = None;
+                return Ok(());
+            }
+            ensure!(Instant::now() < deadline, "SPDK shutdown timed out");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn directory(&self) -> Result<&str> {
@@ -1384,6 +1434,6 @@ fn service_backed_relations_preserve_lifecycle_and_wal_recovery() -> Result<()> 
     client.batch_execute("DROP TABLE svc, svc_toast, truncate_recover; CHECKPOINT")?;
     drop(client);
     cluster.stop("fast")?;
-    service.kill()?;
+    service.finish()?;
     cluster.finish()
 }

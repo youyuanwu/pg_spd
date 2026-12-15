@@ -4,14 +4,17 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use pg_spd_protocol::{Frame, Header, MAX_PAYLOAD_BYTES, Operation, Status, shm};
+use pg_spd_protocol::{Frame, Header, MAX_PAYLOAD_BYTES, Operation, Status, StoreIdentity, shm};
 use pg_spd_storage::{
+    StorageBackendOps,
     file::{FileBackend, FileBackendOptions},
     store::{PageStore, StoreConfig},
 };
 
 mod coordinator;
 pub mod profile;
+mod serial;
+pub use serial::{SerialOwner, with_serial_service};
 
 const FILE_WORKERS: usize = 2;
 
@@ -121,7 +124,31 @@ impl Server {
     }
 }
 
-async fn dispatch(store: &mut PageStore<FileBackend>, frame: Frame) -> Frame {
+fn request_error(request: Header, target_matches: bool, identity: StoreIdentity) -> Option<Frame> {
+    if !target_matches {
+        Some(Frame::error(
+            request,
+            Status::Io,
+            "request targets a previous storage owner",
+        ))
+    } else if let Err(error) = request.validate_request() {
+        Some(Frame::error(
+            request,
+            Status::InvalidInput,
+            &error.to_string(),
+        ))
+    } else if request.identity != identity {
+        Some(Frame::error(
+            request,
+            Status::InvalidInput,
+            "store identity/page size mismatch",
+        ))
+    } else {
+        None
+    }
+}
+
+async fn dispatch(store: &mut PageStore<impl StorageBackendOps>, frame: Frame) -> Frame {
     let request = frame.header;
     if store.is_fenced() {
         return Frame::error(
@@ -129,6 +156,9 @@ async fn dispatch(store: &mut PageStore<FileBackend>, frame: Frame) -> Frame {
             Status::Fenced,
             "store requires controlled shutdown and recovery",
         );
+    }
+    if let Some(reply) = dispatch_control(store, request) {
+        return reply;
     }
     match execute(store, frame).await {
         Ok((value, payload)) => Frame {
@@ -152,7 +182,7 @@ fn failure(request: Header, error: &io::Error, fenced: bool) -> Frame {
     Frame::error(request, status, &error.to_string())
 }
 
-fn dispatch_control(store: &PageStore<FileBackend>, request: Header) -> Option<Frame> {
+fn dispatch_control(store: &PageStore<impl StorageBackendOps>, request: Header) -> Option<Frame> {
     let result = match request.operation {
         Operation::Hello | Operation::Ping => Ok(0),
         Operation::Exists => store
@@ -172,7 +202,7 @@ fn dispatch_control(store: &PageStore<FileBackend>, request: Header) -> Option<F
     })
 }
 
-fn validate_growth(store: &PageStore<FileBackend>, request: Header) -> io::Result<()> {
+fn validate_growth(store: &PageStore<impl StorageBackendOps>, request: Header) -> io::Result<()> {
     let old_blocks = store.nblocks(request.relation.expect("validated growth"))?;
     let end = request
         .block
@@ -189,25 +219,34 @@ fn validate_growth(store: &PageStore<FileBackend>, request: Header) -> io::Resul
     Ok(())
 }
 
-async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result<(u32, Vec<u8>)> {
+async fn execute(
+    store: &mut PageStore<impl StorageBackendOps>,
+    frame: Frame,
+) -> io::Result<(u32, Vec<u8>)> {
     let request = frame.header;
-    match request.operation {
-        Operation::Sync => {
-            store.sync().await?;
-            return Ok((0, vec![]));
-        }
-        Operation::Read | Operation::Write | Operation::BufferedWrite => {
-            return Err(io::Error::other(
-                "page I/O requires prepared submission and completion",
-            ));
-        }
-        _ => {}
+    if request.operation == Operation::Sync {
+        store.sync().await?;
+        return Ok((0, vec![]));
     }
     let relation = request.relation.expect("validated relation operation");
     if matches!(request.operation, Operation::Extend | Operation::ZeroExtend) {
         validate_growth(store, request)?;
     }
     let value = match request.operation {
+        Operation::Read => {
+            let mut pages = vec![0; request.identity.page_bytes(request.count)?];
+            store
+                .read_pages(relation, request.block, &mut pages)
+                .await?;
+            return Ok((request.count, pages));
+        }
+        Operation::Write | Operation::BufferedWrite => {
+            // The serial backend provides durable completion for both operations.
+            store
+                .write_pages(relation, request.block, &frame.payload)
+                .await?;
+            0
+        }
         Operation::Create => {
             store.create(relation, request.mode).await?;
             0
@@ -236,10 +275,7 @@ async fn execute(store: &mut PageStore<FileBackend>, frame: Frame) -> io::Result
         | Operation::Ping
         | Operation::Exists
         | Operation::Nblocks
-        | Operation::Sync
-        | Operation::Read
-        | Operation::Write
-        | Operation::BufferedWrite => {
+        | Operation::Sync => {
             unreachable!("inline control or handled operation")
         }
     };

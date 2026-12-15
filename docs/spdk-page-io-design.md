@@ -9,8 +9,9 @@ and a bounded iceoryx2 shared-memory service/client are implemented.
 A restricted opt-in PostgreSQL mode routes real relation storage to the file
 service with interrupt draining, shared failure/incarnation fences, and tested
 WAL crash replay. md remains the default. A standalone SPDK Blobstore backend
-passes physical and shared page-store tests on a file bdev; it is not yet a
-service backend for PostgreSQL.
+passes physical and shared page-store tests on a file bdev. An opt-in,
+serialized [SPDK service](storage-service.md#spdk-file-backed-service) also
+routes PostgreSQL page I/O through that backend.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;
@@ -614,10 +615,10 @@ This tests process restart, not power loss, real NVMe, or PostgreSQL recovery.
 
 #### Integrating the backend
 
-Connect the physical backend to a service-side owner reactor without changing
-the pgrx adapter, transport contract, or shared lifecycle semantics. Begin with a private file-backed SPDK
-bdev and a disposable PostgreSQL cluster. Passing the common file-backend tests
-is a prerequisite, not a replacement for rerunning them against SPDK.
+The opt-in service connects the physical backend to a single owner reactor
+without changing the pgrx adapter, transport contract, or shared lifecycle
+semantics. The PostgreSQL lifecycle/WAL recovery test can now run with a
+private file-backed SPDK bdev and a disposable PostgreSQL cluster.
 Exercise create/insert/select/update/delete, B-tree indexes, TOAST, VACUUM, page
 growth, truncate, transaction rollback, and drop. Verify explicit rejection of
 unsupported features.

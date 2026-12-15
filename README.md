@@ -58,7 +58,8 @@ cargo install just --locked --jobs 2
 ```
 
 The [rust-spdk-io](./rust-spdk-io) submodule pins the Rust bindings for the
-[experimental SPDK physical backend](docs/spdk-page-io-design.md#file-backed-blobstore-probe).
+[experimental SPDK physical backend](docs/spdk-page-io-design.md#file-backed-blobstore-probe)
+and [opt-in file-backed SPDK service](docs/storage-service.md#spdk-file-backed-service).
 To populate it alone, run `git submodule update --init rust-spdk-io`.
 The file service does not depend on it.
 

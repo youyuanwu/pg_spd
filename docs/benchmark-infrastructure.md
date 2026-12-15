@@ -7,7 +7,7 @@ pgbench point-read and heap-scan comparisons with isolated PostgreSQL/service fi
 raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
 It is a smoke harness, not a published performance result. The remaining
 sections describe the target infrastructure; limitations of the initial runner
-are listed below. The SPDK physical backend is not yet a benchmark service mode.
+are listed below. The optional file-backed SPDK service is not yet a benchmark runner mode.
 
 Measure the cost of the PostgreSQL adapter, shared-memory service, and durability
 policy separately before optimizing. Answer:
@@ -1169,7 +1169,7 @@ Run one mode at a time on the same host and storage placement:
 | `md-preload` | Same binary, extension preloaded, routing disabled | Preload/hook overhead |
 | `md-adapter` | Same binary, selected tablespace routed through the md wrapper; `pg_spd.sync_reads=off` | Adapter/counter overhead |
 | `file-service` | Same binary, selected tablespace served by `pg_spd_io` | Complete current implementation |
-| `spdk-service` | Future SPDK backend behind the same contract | Add only after implementation and correctness gates |
+| `spdk-service` | Planned runner mode for the [opt-in SPDK service](storage-service.md#spdk-file-backed-service) | Compare matched durability and count reactor CPU; distinguish AIO files from hardware |
 
 The primary `md` baseline isolates the storage changes but is not an unpatched
 upstream build. A separate optional upstream baseline must use the recorded

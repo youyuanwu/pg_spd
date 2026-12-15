@@ -8,10 +8,13 @@ publish = false
 [workspace]
 
 [dependencies]
+libc = "0.2"
+pg_spd_io = { path = "../io" }
+pg_spd_protocol = { path = "../protocol" }
 pg_spd_storage = { path = "../storage" }
+serde_json = "1"
 spdk-io = { path = "../../rust-spdk-io/spdk-io" }
 
 [dev-dependencies]
 anyhow = "1"
-serde_json = "1"
 tempfile = "3"
