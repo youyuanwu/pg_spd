@@ -86,7 +86,7 @@ impl ScanGeometry {
                 ))
             };
         let callback = |op| -> Result<Option<CallbackCounts>> {
-            if !matches!(mode, Mode::MdAdapter | Mode::FileService) {
+            if mode != Mode::MdAdapter && !mode.service() {
                 return Ok(None);
             }
             let (calls, blocks) = counters("smgr", &[("operation", op)], ["calls", "blocks"])?;
@@ -118,7 +118,7 @@ impl ScanGeometry {
             block_bytes: self.block_bytes,
             logical_mib_per_second: mib_per_scan * tx.tps,
             postgres_cpu_ms_per_logical_mib: cpu("postgres")?,
-            service_cpu_ms_per_logical_mib: if mode == Mode::FileService {
+            service_cpu_ms_per_logical_mib: if mode.service() {
                 cpu("service")?
             } else {
                 None

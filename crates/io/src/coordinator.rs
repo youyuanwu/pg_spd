@@ -222,27 +222,11 @@ impl Coordinator {
                             continue;
                         }
                     };
-                    let error = if !self.transport.targets_this_server(&request) {
-                        Some(Frame::error(
-                            frame.header,
-                            Status::Io,
-                            "request targets a previous storage owner",
-                        ))
-                    } else if let Err(error) = frame.header.validate_request() {
-                        Some(Frame::error(
-                            frame.header,
-                            Status::InvalidInput,
-                            &error.to_string(),
-                        ))
-                    } else if frame.header.identity != identity {
-                        Some(Frame::error(
-                            frame.header,
-                            Status::InvalidInput,
-                            "store identity/page size mismatch",
-                        ))
-                    } else {
-                        None
-                    };
+                    let error = crate::request_error(
+                        frame.header,
+                        self.transport.targets_this_server(&request),
+                        identity,
+                    );
                     if let Some(error) = error {
                         self.respond(&request, &error);
                     } else {

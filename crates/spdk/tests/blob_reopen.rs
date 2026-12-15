@@ -1,0 +1,305 @@
+use std::{
+    env, fs,
+    future::Future,
+    io::{self, BufRead, BufReader, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    process,
+    task::{Context as TaskContext, Poll, Waker},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use pg_spd_spdk::{Mount, SpdkBackend, with_bdev};
+use pg_spd_storage::{
+    ObjectId, StorageBackendOps,
+    store::{Fork, PageStore, RelationId, StoreConfig},
+};
+use serde_json::json;
+use spdk_io::SpdkApp;
+
+#[path = "../../storage/tests/support/exact_io.rs"]
+mod exact_io;
+#[path = "../../storage/tests/support/pages.rs"]
+mod pages;
+use pages::{MAIN, PAGE};
+
+// These bdevs register their RPC methods in static constructors.
+#[link(name = "spdk_bdev_aio", kind = "static", modifiers = "+whole-archive")]
+unsafe extern "C" {}
+
+#[link(
+    name = "spdk_bdev_error",
+    kind = "static",
+    modifiers = "+whole-archive"
+)]
+unsafe extern "C" {}
+
+const CHILD: &str = "PG_SPD_BLOB_PROBE_PHASE";
+const DEVICE: &str = "EE_Disk";
+
+fn rpc_addr(phase: &str) -> String {
+    format!("rpc-{phase}.sock")
+}
+
+async fn fail_next_flush(phase: &str) -> io::Result<()> {
+    let addr = rpc_addr(phase);
+    let (done, reply) = spdk_io::completion();
+    thread::Builder::new()
+        .name("flush-injection".into())
+        .spawn(move || done.success(arm_flush_failure(&addr)))?;
+    reply.await?
+}
+
+fn arm_flush_failure(addr: &str) -> io::Result<()> {
+    let mut socket = UnixStream::connect(addr)?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"bdev_error_inject_error",
+        "params":{"name":DEVICE,"io_type":"flush","error_type":"failure","num":1}});
+    writeln!(socket, "{request}")?;
+
+    let mut response = Vec::new();
+    BufReader::new(socket).read_until(b'\n', &mut response)?;
+    let reply: serde_json::Value = serde_json::from_slice(&response)?;
+    if reply != json!({"jsonrpc":"2.0","id":1,"result":true}) {
+        return Err(io::Error::other(format!(
+            "flush injection not acknowledged: {reply}"
+        )));
+    }
+    Ok(())
+}
+
+async fn exercise(phase: &str, mode: Mount) -> io::Result<()> {
+    let slots = if phase.starts_with("physical") { 2 } else { 5 };
+    // child() holds the image lock across app initialization, the mount, and teardown.
+    if phase == "wrong-budget" {
+        let result = with_bdev(DEVICE, Mount::Open, slots, async |_| {
+            panic!("unexpected mount")
+        })
+        .await;
+        exact_io::assert_error::<()>(result, io::ErrorKind::InvalidData);
+        return Ok(());
+    }
+    with_bdev(DEVICE, mode, slots, async |backend| {
+        contract(phase, backend).await
+    })
+    .await
+}
+
+async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
+    let config = StoreConfig {
+        cluster_id: 12345,
+        page_size: PAGE as u32,
+        max_relations: 4,
+        journal_records: 64,
+    };
+    match phase {
+        "physical" => {
+            exact_io::exact_io_contract(&mut backend).await?;
+            // Cross DMA chunks with partial first/last units. Both neighbors
+            // must survive the read-modify-write.
+            backend
+                .write_at(exact_io::FIRST, 8193, &vec![0x37; 129 * 1024])
+                .await?;
+            exact_io::assert_error(
+                backend.create_object(ObjectId(3)).await,
+                io::ErrorKind::StorageFull,
+            );
+            exact_io::assert_error(
+                backend.ensure_capacity(exact_io::FIRST, 1 << 30).await,
+                io::ErrorKind::StorageFull,
+            );
+            return backend.barrier().await;
+        }
+        "physical-cancel" => {
+            let mut barrier = Box::pin(backend.barrier());
+            assert!(
+                barrier
+                    .as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(barrier);
+            assert!(backend.is_fenced());
+            assert!(backend.open_object(exact_io::FIRST).await.is_err());
+            return Ok(());
+        }
+        "physical-reopen" => {
+            exact_io::assert_error(
+                backend.create_object(exact_io::FIRST).await,
+                io::ErrorKind::AlreadyExists,
+            );
+            let mut actual = [0; 6];
+            backend.read_at(exact_io::FIRST, 4092, &mut actual).await?;
+            assert_eq!(actual, [0x51, 2, 3, 5, 7, 0x51]);
+            let mut range = vec![0; 129 * 1024 + 2];
+            backend.read_at(exact_io::FIRST, 8192, &mut range).await?;
+            assert_eq!(range[0], 0x51);
+            assert_eq!(range[range.len() - 1], 0x51);
+            assert!(range[1..range.len() - 1].iter().all(|&b| b == 0x37));
+            fail_next_flush(phase).await?;
+            assert!(backend.barrier().await.is_err());
+            assert!(backend.is_fenced());
+            assert!(backend.open_object(exact_io::FIRST).await.is_err());
+            return Ok(());
+        }
+        "create" => {
+            let mut store = PageStore::initialize(backend, config).await?;
+            return pages::page_contract(&mut store).await;
+        }
+        _ => {}
+    }
+    let mut store = PageStore::open(backend, config).await?;
+    let expected = if phase == "verify-six" { 6 } else { 5 };
+    assert_eq!(store.nblocks(MAIN)?, expected);
+    let mut buf = [0xff; PAGE];
+    for i in 0..expected {
+        store.read_pages(MAIN, i, &mut buf).await?;
+        assert_eq!(
+            buf,
+            [match i {
+                0 => 29,
+                5 => 73,
+                _ => 0,
+            }; PAGE]
+        );
+    }
+    store
+        .read_pages(
+            RelationId {
+                fork: Fork::VisibilityMap,
+                ..MAIN
+            },
+            0,
+            &mut buf,
+        )
+        .await?;
+    assert_eq!(buf, [41; PAGE]);
+    match phase {
+        "fail-grow" => {
+            fail_next_flush(phase).await?;
+            let err = store
+                .extend(MAIN, 5, &[73; PAGE])
+                .await
+                .expect_err("growth must not be acknowledged");
+            assert_eq!(err.to_string(), "I/O operation failed");
+            assert!(store.is_fenced() && store.nblocks(MAIN).is_err());
+            process::exit(72); // Abort at the failed data barrier without clean unload.
+        }
+        "grow" => {
+            store.extend(MAIN, 5, &[73; PAGE]).await?;
+            process::exit(0); // No clean close or unload after acknowledgement.
+        }
+        "verify-five" | "verify-six" => Ok(()),
+        _ => Err(io::Error::other("unknown phase")),
+    }
+}
+
+fn child(phase: String) -> Result<()> {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(60));
+        eprintln!("timed out waiting for the SPDK child");
+        process::exit(2);
+    });
+    let create = matches!(phase.as_str(), "create" | "physical");
+    let image = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(create)
+        .open("aio.img")?;
+    image.try_lock()?;
+    if create {
+        image.set_len(64 << 20)?;
+    }
+    let ops = [
+        json!({"method":"bdev_aio_create","params":{"name":"Disk","filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}}),
+        json!({"method":"bdev_error_create","params":{"base_name":"Disk"}}),
+    ];
+    let config = json!({"subsystems":[{"subsystem":"bdev","config":ops}]});
+    SpdkApp::builder()
+        .name("pg_spd_blob_probe")
+        .rpc_addr(&rpc_addr(&phase))
+        .json_data(&config.to_string())
+        .no_pci(true)
+        .no_huge(true)
+        .mem_size_mb(512)
+        .run_async(move || async move {
+            if let Err(error) = exercise(
+                &phase,
+                if create {
+                    Mount::FormatNew
+                } else {
+                    Mount::Open
+                },
+            )
+            .await
+            {
+                eprintln!("{phase}: {error:#}");
+                process::exit(1);
+            }
+        })?;
+    Ok(())
+}
+
+#[test]
+fn mount_requires_an_active_spdk_thread() {
+    let mut mount = std::pin::pin!(with_bdev(DEVICE, Mount::Open, 1, async |_| Ok(())));
+    let Poll::Ready(Err(err)) = mount
+        .as_mut()
+        .poll(&mut TaskContext::from_waker(Waker::noop()))
+    else {
+        panic!("mount must reject a missing SPDK thread before submitting");
+    };
+    assert!(matches!(
+        err.downcast::<spdk_io::Error>(),
+        Ok(spdk_io::Error::NotInitialized)
+    ));
+}
+
+#[test]
+fn blob_reopen() -> Result<()> {
+    if let Some(phase) = env::var_os(CHILD) {
+        return child(
+            phase
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid phase"))?,
+        );
+    }
+    for phases in [
+        &[
+            "physical",
+            "wrong-budget",
+            "physical-cancel",
+            "physical-reopen",
+        ][..],
+        &["create", "fail-grow", "verify-five", "grow", "verify-six"],
+    ] {
+        let dir = tempfile::Builder::new()
+            .prefix("pg-spd-blob-")
+            .tempdir_in("/var/tmp")?;
+        for &phase in phases {
+            let output = process::Command::new(env::current_exe()?)
+                .args(["--exact", "blob_reopen", "--nocapture"])
+                .current_dir(dir.path())
+                .env(CHILD, phase)
+                .output()
+                .with_context(|| format!("start {phase}"))?;
+            let log = String::from_utf8_lossy(&output.stderr);
+            if phase == "fail-grow" {
+                ensure!(
+                    output.status.code() == Some(72),
+                    "expected a failed flush completion, got {}: {log}",
+                    output.status
+                );
+            } else {
+                ensure!(
+                    output.status.success(),
+                    "{phase} failed ({}): {log}",
+                    output.status
+                );
+            }
+        }
+    }
+    Ok(())
+}

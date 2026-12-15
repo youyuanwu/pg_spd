@@ -1,0 +1,198 @@
+use std::{
+    env, fs, io,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{OpenOptionsExt, PermissionsExt},
+    },
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+};
+
+use pg_spd_io::{SerialOwner, ServerOptions, store_config, with_serial_service};
+use pg_spd_protocol::shm;
+use pg_spd_spdk::{Mount, with_bdev};
+use pg_spd_storage::store::PageStore;
+use serde_json::json;
+use signal_hook::consts::{SIGINT, SIGTERM};
+use spdk_io::SpdkApp;
+
+// Register the file bdev's configuration method in the SPDK app.
+#[link(name = "spdk_bdev_aio", kind = "static", modifiers = "+whole-archive")]
+unsafe extern "C" {}
+
+const DEVICE: &str = "PgSpdAio";
+const IMAGE_BYTES: u64 = 256 << 20;
+
+fn usage() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N]",
+    )
+}
+
+fn image(root: &Path, mode: Mount) -> io::Result<fs::File> {
+    let meta = fs::metadata(root)?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SPDK store requires an existing owner-only directory",
+        ));
+    }
+    let image = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(mode == Mount::FormatNew)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("store.aio"))?;
+    if !image.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular AIO image",
+        ));
+    }
+    image.try_lock()?;
+    if mode == Mount::FormatNew {
+        image.set_len(IMAGE_BYTES)?;
+        image.sync_all()?;
+        fs::File::open(root)?.sync_all()?;
+    } else if image.metadata()?.len() != IMAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected AIO image size",
+        ));
+    }
+    Ok(image)
+}
+
+fn run() -> io::Result<()> {
+    let mut args = env::args_os().skip(1);
+    let mode = match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("init") => Mount::FormatNew,
+        Some("serve") => Mount::Open,
+        _ => return Err(usage()),
+    };
+    let root = PathBuf::from(args.next().ok_or_else(usage)?).canonicalize()?;
+    let ipc = if mode == Mount::Open {
+        Some(PathBuf::from(args.next().ok_or_else(usage)?))
+    } else {
+        None
+    };
+    let cluster_id = args
+        .next()
+        .and_then(|v| v.to_str()?.parse().ok())
+        .filter(|id| *id != 0)
+        .ok_or_else(usage)?;
+    let mut options = ServerOptions::default();
+    if let Some(flag) = args.next() {
+        if ipc.is_none() || flag != "--max-clients" {
+            return Err(usage());
+        }
+        options.max_clients = args
+            .next()
+            .and_then(|v| v.to_str()?.parse().ok())
+            .filter(|n| (1..=shm::MAX_CLIENTS).contains(n))
+            .ok_or_else(usage)?;
+        if args.next().is_some() {
+            return Err(usage());
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(SIGINT, Arc::clone(&stop))?;
+    signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
+    let config = store_config(cluster_id);
+    let image = image(&root, mode)?;
+    let rpc = root.join("spdk.sock");
+    let devices = json!({"subsystems":[{"subsystem":"bdev","config":[{
+        "method":"bdev_aio_create","params":{"name":DEVICE,"filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}
+    }]}]});
+    let app =
+        SpdkApp::builder()
+            .name("pg_spd_spdk_io")
+            .rpc_addr(rpc.to_str().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 SPDK RPC path")
+            })?)
+            .json_data(&devices.to_string())
+            .no_pci(true)
+            .no_huge(true)
+            .mem_size_mb(512);
+    let start = |owner: Option<SerialOwner>| -> io::Result<()> {
+        let (result_tx, result_rx) = mpsc::channel();
+        app.run_async(move || async move {
+            let result = with_bdev(
+                DEVICE,
+                mode,
+                config.max_relations + 1,
+                async move |backend| {
+                    if let Some(owner) = owner {
+                        let mut store = PageStore::open(backend, config).await?;
+                        owner.run(&mut store).await
+                    } else {
+                        PageStore::initialize(backend, config).await?;
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            result_tx.send(result).expect("service owner awaits result");
+        })?;
+        result_rx.try_recv().map_err(io::Error::other)?
+    };
+    if let Some(ipc) = ipc {
+        with_serial_service(
+            ipc,
+            options,
+            move || stop.load(Ordering::Acquire),
+            |owner| start(Some(owner)),
+        )?;
+    } else {
+        start(None)?;
+        println!("pg_spd_spdk_io: initialized cluster {cluster_id}");
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pg_spd_spdk_io: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_never_formats_and_mounts_require_exclusive_ownership() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            image(dir.path(), Mount::Open).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let owner = image(dir.path(), Mount::FormatNew)?;
+        assert_eq!(
+            image(dir.path(), Mount::FormatNew).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            image(dir.path(), Mount::Open).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owner);
+        assert_eq!(
+            image(dir.path(), Mount::Open)?.metadata()?.len(),
+            IMAGE_BYTES
+        );
+        Ok(())
+    }
+}

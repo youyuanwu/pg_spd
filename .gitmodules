@@ -2,3 +2,6 @@
 	path = postgres
 	url = https://github.com/youyuanwu/postgres.git
 	branch = pg-spd-smgr-pg19
+[submodule "rust-spdk-io"]
+	path = rust-spdk-io
+	url = https://github.com/youyuanwu/rust-spdk-io.git

@@ -5,6 +5,8 @@ mod probes;
 mod process;
 mod profile;
 mod results;
+#[cfg(all(test, target_os = "linux"))]
+mod spdk_comparison;
 
 use std::{
     env,
@@ -45,6 +47,7 @@ enum Mode {
     MdPreload,
     MdAdapter,
     FileService,
+    SpdkService,
 }
 
 impl Mode {
@@ -54,7 +57,12 @@ impl Mode {
             Self::MdPreload => "md-preload",
             Self::MdAdapter => "md-adapter",
             Self::FileService => "file-service",
+            Self::SpdkService => "spdk-service",
         }
+    }
+
+    fn service(self) -> bool {
+        matches!(self, Self::FileService | Self::SpdkService)
     }
 }
 
@@ -73,7 +81,7 @@ struct Cli {
     pg_config: Option<PathBuf>,
     #[arg(
         long,
-        help = "Service executable (default: pg_spd_io beside this runner)"
+        help = "Service executable (default: pg_spd_io or pg_spd_spdk_io beside this runner)"
     )]
     service: Option<PathBuf>,
     #[arg(
@@ -109,7 +117,7 @@ struct Cli {
         long,
         default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(..=256),
-        help = "Untimed-phase samples of file-service setup and round-trips (0 disables)"
+        help = "Untimed-phase samples of service setup and round-trips (0 disables)"
     )]
     attribution_samples: u32,
     #[arg(long, value_enum, default_value = "point-read")]
@@ -165,6 +173,15 @@ struct Options {
 
 impl Cli {
     fn resolve(self) -> Result<Options> {
+        let spdk = self.modes.contains(&Mode::SpdkService);
+        ensure!(
+            !spdk || !self.modes.contains(&Mode::FileService),
+            "select file-service and spdk-service in separate runs with their respective binaries"
+        );
+        ensure!(
+            !spdk || self.profile_io_every == 0,
+            "the serial SPDK service does not support file-worker profiling"
+        );
         ensure!(
             self.workload == Workload::SeqScan
                 || (self.scan_scale.is_none()
@@ -208,7 +225,11 @@ impl Cli {
                 .unwrap_or_else(|| home.join("pg19/bin/pg_config")),
             service: match self.service {
                 Some(service) => service,
-                None => env::current_exe()?.with_file_name("pg_spd_io"),
+                None => env::current_exe()?.with_file_name(if spdk {
+                    "pg_spd_spdk_io"
+                } else {
+                    "pg_spd_io"
+                }),
             },
             output,
             work_root: self.work_root.unwrap_or(home),
@@ -313,11 +334,11 @@ fn run(mut options: Options) -> Result<()> {
         "scan_restart_before_warmup": options.scan_restart_before_warmup,
         "service_client_lifetime": "lazy PostgreSQL process lifetime; standalone diagnostic clients are short-lived",
         "runner_debug_assertions": cfg!(debug_assertions),
-        "limits": { "service_bytes": 64 * 1024 * 1024, "journal_records": 4096,
+        "limits": { "service_bytes": if options.modes.contains(&Mode::SpdkService) {256 << 20} else {64 << 20}, "journal_records": 4096,
             "service_clients": pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
-            "file_workers": 2, "case_log_bytes": process::LOG_LIMIT },
+            "file_workers": if options.modes.contains(&Mode::SpdkService) {0} else {2}, "case_log_bytes": process::LOG_LIMIT },
         "unavailable_metrics": {
-            "cpu_rss": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled /proc accounting; summed RSS double-counts shared mappings" },
+            "cpu_rss": if options.modes.contains(&Mode::SpdkService) { "use the equal_cpu_budget comparison for SPDK CPU accounting" } else if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled /proc accounting; summed RSS double-counts shared mappings" },
             "ipc_queue_barrier_latencies": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled page exchanges and file jobs; lifecycle barrier execution is not separately profiled" },
             "flamegraph": "not collected; no privileged profiling or shared host policy changes"
         }
@@ -350,11 +371,11 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
         let bin = PathBuf::from(process::text(
             Command::new(&options.pg_config).arg("--bindir"),
         )?);
-        if options.modes.contains(&Mode::FileService) {
+        if options.modes.iter().any(|mode| mode.service()) {
             options.service = options
                 .service
                 .canonicalize()
-                .context("service binary is missing; build pg_spd_io")?;
+                .context("selected service binary is missing")?;
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let git = |directory: &Path, args: &[&str]| {
@@ -373,7 +394,7 @@ fn suite(options: &mut Options, stop: &AtomicBool, mut manifest: Value) -> Resul
             "postgres_binary_hash": git(&root, &["hash-object", "--no-filters", bin.join("postgres").to_str().context("binary path")?])?,
             "runner_binary_hash": git(&root, &["hash-object", "--no-filters", env::current_exe()?.to_str().context("runner path")?])?,
         });
-        if options.modes.contains(&Mode::FileService) {
+        if options.modes.iter().any(|mode| mode.service()) {
             manifest["build"]["service_binary_hash"] = json!(git(
                 &root,
                 &[
@@ -635,12 +656,12 @@ fn execute_case(
         }
         case.transactions = Some(transactions);
         if options.attribution_samples > 0 {
-            if case.mode == Mode::FileService {
+            if case.mode.service() {
                 probes::run(&fixture, directory, options.attribution_samples, stop)?;
             } else {
                 write_json(
                     &directory.join("attribution.json"),
-                    &json!({"status": "not-applicable", "reason": "requires file-service mode"}),
+                    &json!({"status": "not-applicable", "reason": "requires a service mode"}),
                 )?;
             }
         }
@@ -728,7 +749,7 @@ mod tests {
             vec!["--warmup", "31"],
             vec!["--repetitions", "6"],
             vec!["--modes", "md,md"],
-            vec!["--modes", "spdk-service"],
+            vec!["--modes", "unknown-service"],
             vec!["--seed", "9223372036854775808"],
             vec!["--attribution-samples", "257"],
             vec!["--queries-per-transaction", "0"],
@@ -744,6 +765,15 @@ mod tests {
         ] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn spdk_mode_selects_its_binary_and_rejects_file_only_options() -> Result<()> {
+        let opts = parse(&["--modes", "md,spdk-service"])?;
+        assert!(opts.service.ends_with("pg_spd_spdk_io"));
+        assert!(parse(&["--modes", "file-service,spdk-service"]).is_err());
+        assert!(parse(&["--modes", "spdk-service", "--profile-io-every", "1"]).is_err());
+        Ok(())
     }
 
     #[test]

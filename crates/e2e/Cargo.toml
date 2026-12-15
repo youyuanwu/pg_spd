@@ -13,7 +13,7 @@ anyhow.workspace = true
 postgres.workspace = true
 tempfile.workspace = true
 iceoryx2.workspace = true
-libc = "0.2"
-pg_spd_io = { path = "../io" }
-pg_spd_protocol = { path = "../protocol" }
-pg_spd_storage = { path = "../storage" }
+libc.workspace = true
+pg_spd_io.workspace = true
+pg_spd_protocol = { workspace = true, default-features = true }
+pg_spd_storage.workspace = true

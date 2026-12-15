@@ -186,6 +186,14 @@ struct ProcStat {
     rss_pages: u64,
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn main_thread_cpu(pid: u32) -> Result<f64> {
+    let stat = proc_stat(&fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat"))?)?;
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    ensure!(hz > 0, "missing CPU clock rate");
+    Ok(stat.ticks as f64 / hz as f64)
+}
+
 fn proc_stat(text: &str) -> Result<ProcStat> {
     let (_, fields) = text
         .rsplit_once(')')

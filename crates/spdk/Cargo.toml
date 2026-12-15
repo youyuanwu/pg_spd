@@ -1,0 +1,32 @@
+[package]
+name = "pg_spd_spdk"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+# Native SPDK is not needed to build or test the default workspace.
+[workspace]
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+pg_spd_io = { path = "../io" }
+pg_spd_protocol = { path = "../protocol" }
+pg_spd_storage = { path = "../storage" }
+serde_json = "1"
+signal-hook = "0.3"
+spdk-io = { path = "../../rust-spdk-io/spdk-io" }
+tempfile = "3"
+
+[dependencies]
+libc.workspace = true
+pg_spd_io.workspace = true
+pg_spd_protocol.workspace = true
+pg_spd_storage.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+spdk-io.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
