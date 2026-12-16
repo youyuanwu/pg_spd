@@ -43,8 +43,9 @@ attach that same file via `/proc/self/fd`, disable PCI/hugepages and use a
 private SPDK administration socket inside the store directory. No raw device
 or PostgreSQL/extension changes are required.
 
-**Optional RAM cache (Linux, experimental).** Build the bindings' native SDK
-with `-DSPDK_WITH_OCF=ON` in a separate CMake build directory and point
+**Optional RAM cache (Linux, experimental).** The pinned SPDK 26.09 SDK
+includes OCF by default. For an older CMake build directory with OCF disabled,
+reconfigure with `-DSPDK_WITH_OCF=ON` and rebuild the SDK. Point
 `PKG_CONFIG_PATH` and `LD_LIBRARY_PATH` at that SDK. Build the service with
 `cargo build --release --locked -p pg_spd_spdk --features ocf`. Format the
 private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.

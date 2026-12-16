@@ -586,14 +586,14 @@ locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting 
 on ext4). Children run one at a time, each with a single reactor and 512 MiB
 of SPDK memory. The SPDK crate is a workspace member but is not built by default.
 
-Initialize the `rust-spdk-io` submodule and use its SPDK 26.01 SDK with
-bundled DPDK 25.11.0. For a system install, set `PKG_CONFIG_PATH` to
+Initialize the `rust-spdk-io` submodule and use its [SPDK 26.09 SDK](../rust-spdk-io/README.md#install-spdk-ubuntudebian)
+with bundled DPDK 26.03.0. For a system install, set `PKG_CONFIG_PATH` to
 `/opt/spdk/lib/pkgconfig`. For the locally built `.deb`, a private extraction
 also works:
 
 ```sh
-sdk="$HOME/.local/share/pg_spd/spdk-26.01"
-dpkg-deb -x "$HOME/.local/share/pg_spd/packages/spdk_26.01_amd64.deb" "$sdk"
+sdk="$HOME/.local/share/pg_spd/spdk-26.09"
+dpkg-deb -x rust-spdk-io/build/spdk_26.09_amd64.deb "$sdk"
 export PKG_CONFIG_PATH="$sdk/opt/spdk/lib/pkgconfig"
 export PKG_CONFIG_RELOCATE_PATHS=1
 export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
