@@ -713,6 +713,35 @@ not a measurement of IPC alone. One successful store-wide barrier does **not**
 mean one filesystem sync: it syncs all dirty objects. This benchmark does not
 measure transaction TPS, sustained writes, device power loss, or SPDK.
 
+##### SPDK AIO checkpoint writes
+
+Use the same fixed dirty heap and a release SPDK service on a disk-backed
+work root. This selector alternates durable and buffered overwrites without
+file-worker profiling or OCF. It verifies the checkpoint-hook count and
+rechecks the heap after PostgreSQL restart.
+
+```sh
+PG_SPD_BENCH_TEST_PG_CONFIG="$PGRX_HOME/pg19/bin/pg_config" \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_spdk_io" \
+    cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+    checkpoint_writes::compare_spdk_sync_policies -- --exact --ignored --nocapture
+```
+
+On ext4 with SPDK 26.09, the same patched PG19 and 4 MiB shared buffers,
+every measured checkpoint wrote 88 pages in 88 callbacks. The old serial
+driver flushed even `BufferedWrite` before replying. The new one waits for
+the overwrite but leaves durability to the barrier. Medians of three
+untraced runs per case, with successful `store.aio` fsyncs counted in three
+separate traced checkpoints per case:
+
+| Policy | Checkpoint before / after | Image fsyncs before / after |
+| --- | ---: | ---: |
+| Durable (default) | 358 / 360 ms | 88 / 88 |
+| `pg_spd.checkpoint_writes=on` | 354 / 130 ms | 89 / 1 |
+
+The one remaining buffered flush was the checkpoint hook. This measures
+explicit checkpoint latency, not transaction throughput or native NVMe.
+
 The separate `ipc_wait::buffered_checkpoint_recovery_on_either_side_of_barrier`
 ignored smgr test stops the service after the updated page is visible but
 before the checkpoint barrier. It requires checkpoint failure and an unchanged

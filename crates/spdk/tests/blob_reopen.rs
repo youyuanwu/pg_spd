@@ -166,6 +166,16 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
         .await?;
     assert_eq!(buf, [41; PAGE]);
     match phase {
+        "fail-sync" => {
+            fail_next_flush(phase).await?;
+            store.write_pages_buffered(MAIN, 1, &[53; PAGE]).await?;
+            store.read_pages(MAIN, 1, &mut buf).await?;
+            assert_eq!(buf, [53; PAGE]);
+            let err = store.sync().await.expect_err("deferred flush must fail");
+            assert_eq!(err.to_string(), "I/O operation failed");
+            assert!(store.is_fenced() && store.sync().await.is_err());
+            Ok(())
+        }
         "fail-grow" => {
             fail_next_flush(phase).await?;
             let err = store
@@ -265,6 +275,7 @@ fn blob_reopen() -> Result<()> {
             "physical-cancel",
             "physical-reopen",
         ][..],
+        &["create", "fail-sync"],
         &["create", "fail-grow", "verify-five", "grow", "verify-six"],
     ] {
         let dir = tempfile::Builder::new()

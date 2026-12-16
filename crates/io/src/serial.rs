@@ -140,6 +140,48 @@ fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pg_spd_protocol::{Fork, Header, Operation, RelationId, Status};
+    use pg_spd_storage::{file::FileBackend, store::OperationMode};
+
+    #[test]
+    fn only_buffered_overwrites_defer_the_barrier() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let backend = FileBackend::open(root.path(), crate::file_options())?;
+        futures_executor::block_on(async {
+            let mut store = PageStore::initialize(backend, crate::store_config(12345)).await?;
+            let relation = RelationId {
+                tablespace: 8000,
+                database: 100,
+                relfilenumber: 200,
+                fork: Fork::Main,
+            };
+            store.create(relation, OperationMode::Normal).await?;
+            store.zero_extend(relation, 0, 1).await?;
+            let mut page = [0; 8192];
+            for (operation, value, dirty) in [
+                (Operation::BufferedWrite, 17, 1),
+                (Operation::Sync, 17, 0),
+                (Operation::Write, 29, 0),
+            ] {
+                let mut header = Header::request(operation, store.identity(), 1);
+                header.request_id = 1;
+                let mut payload = vec![];
+                if operation != Operation::Sync {
+                    header.relation = Some(relation);
+                    header.count = 1;
+                    header.payload_len = page.len() as u32;
+                    payload = vec![value; page.len()];
+                }
+                header.validate_request()?;
+                let reply = dispatch(&mut store, Frame { header, payload }).await;
+                assert_eq!(reply.header.status, Status::Ok);
+                assert_eq!(store.dirty_objects(), dirty);
+                store.read_pages(relation, 0, &mut page).await?;
+                assert_eq!(page, [value; 8192]);
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn no_ready_endpoint_without_recovered_store() -> io::Result<()> {

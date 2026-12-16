@@ -118,7 +118,7 @@ fn measure(
     let mode = if policy == Policy::Native {
         Mode::Md
     } else {
-        Mode::FileService
+        options.modes[0]
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
     fixture.trace_reads = options.profile_io_every != 0;
@@ -213,9 +213,11 @@ fn measure(
         .service_barriers
         .zip(before.service_barriers)
         .map(|(a, b)| a - b);
-    if policy.buffered() {
-        ensure!(barriers == Some(1), "missing completed checkpoint barrier");
-    }
+    ensure!(
+        barriers == Some(i64::from(policy.buffered())),
+        "unexpected checkpoint barrier count: {barriers:?}"
+    );
+    row["service"] = json!(mode);
     row["service_checkpoint_barriers"] = json!(barriers);
     row["checkpointer_writev_calls"] = json!(calls);
     row["routed_blocks"] = json!(blocks);
@@ -286,32 +288,38 @@ fn measure(
 #[test]
 #[ignore = "requires installed patched PostgreSQL, extension, and a profiling-capable file service"]
 fn fixed_dirty_heap() -> Result<()> {
-    run(&[(Policy::Durable, 1)])
+    run(Mode::FileService, &[(Policy::Durable, 1)])
 }
 
 #[test]
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
 fn compare_sync_policies() -> Result<()> {
-    run(&[
-        (Policy::Native, 0),
-        (Policy::Durable, 0),
-        (Policy::Buffered, 0),
-        (Policy::Durable, 1),
-        (Policy::Buffered, 1),
-    ])
+    run(
+        Mode::FileService,
+        &[
+            (Policy::Native, 0),
+            (Policy::Durable, 0),
+            (Policy::Buffered, 0),
+            (Policy::Durable, 1),
+            (Policy::Buffered, 1),
+        ],
+    )
 }
 
-fn probe_options() -> Result<(Options, PathBuf)> {
-    let mut options = Cli::try_parse_from([
-        "pg_spd_bench",
-        "--modes",
-        "file-service",
-        "--profile-io-every",
-        "1",
-    ])?
-    .resolve()?;
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and SPDK service"]
+fn compare_spdk_sync_policies() -> Result<()> {
+    run(
+        Mode::SpdkService,
+        &[(Policy::Durable, 0), (Policy::Buffered, 0)],
+    )
+}
+
+fn probe_options(service: Mode) -> Result<(Options, PathBuf)> {
+    let mut options =
+        Cli::try_parse_from(["pg_spd_bench", "--modes", service.name()])?.resolve()?;
     options.service = PathBuf::from(
-        env::var_os("PG_SPD_BENCH_TEST_SERVICE").context("select the release pg_spd_io binary")?,
+        env::var_os("PG_SPD_BENCH_TEST_SERVICE").context("select the release service binary")?,
     )
     .canonicalize()?;
     if let Some(pg_config) = env::var_os("PG_SPD_BENCH_TEST_PG_CONFIG") {
@@ -337,8 +345,8 @@ fn probe_options() -> Result<(Options, PathBuf)> {
     Ok((options, bin))
 }
 
-fn run(policies: &[(Policy, u32)]) -> Result<()> {
-    let (mut options, bin) = probe_options()?;
+fn run(service: Mode, policies: &[(Policy, u32)]) -> Result<()> {
+    let (mut options, bin) = probe_options(service)?;
     let stop = AtomicBool::new(false);
     for repetition in 1..=3 {
         let mut geometry = None;

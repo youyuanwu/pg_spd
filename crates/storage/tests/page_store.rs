@@ -839,9 +839,7 @@ fn scoped_growth_crashes_publish_only_initialized_length_and_not_unrelated_write
             store.create(OTHER, OperationMode::Normal).await?;
             store.extend(OTHER, 0, &[17; PAGE]).await?;
             // Buffered overwrite: visible but absent from the model's durable image.
-            ModelBackend(control.clone())
-                .write_at(ObjectId(2), 0, &[23; PAGE])
-                .await?;
+            store.write_pages_buffered(OTHER, 0, &[23; PAGE]).await?;
             control.arm(fail, None);
             let result = mutate(&mut store, Mutation::Grow).await;
             if fail.is_some() {

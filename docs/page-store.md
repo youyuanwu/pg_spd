@@ -27,7 +27,7 @@ locator is permanent.
 | Redo create | Leave a live identity unchanged; create a fresh empty incarnation for an absent or tombstoned identity |
 | Read | Return exact whole pages inside logical EOF; never expose physical allocation slack |
 | Write | Overwrite existing whole pages and establish durability before returning; prepared file jobs synchronize their exclusively held object |
-| BufferedWrite (explicit opt-in) | Overwrite existing whole pages under the same per-fork ticket; visible on success but requires a subsequent durability barrier |
+| BufferedWrite (explicit opt-in) | Overwrite existing whole pages under the serial owner or a per-fork ticket; visible on success but requires a subsequent durability barrier |
 | Extend | Start at or beyond EOF, explicitly zero any gap, write supplied pages, persist data/capacity, then persist the new logical EOF |
 | Zero-extend | Explicitly zero every newly exposed page, including gaps and retained truncate tails; persist data before EOF |
 | Truncate | Persist a smaller logical EOF without shrinking physical capacity |

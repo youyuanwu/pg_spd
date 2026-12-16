@@ -130,8 +130,10 @@ storage work finishes, the caller explicitly awaits unload on that thread
 before stopping it, so teardown errors are reported. The bindings retain
 submitted DMA buffers until completion; the backend owns catalog validation,
 flush ordering and the decision to fence. The recovery test uses the private
-SPDK JSON-RPC socket to arm one failed flush after reopen, and waits for
-acknowledgement before submitting the operation under test.
+SPDK JSON-RPC socket to arm a failed flush after reopen, and waits for
+acknowledgement before submitting the operation under test. A buffered
+overwrite must be readable without consuming that failure; the subsequent
+`Sync` must report it and fence the store, with or without OCF.
 
 The physical format is a typed Blobstore with a catalog super blob. Format
 pre-creates a configured number of empty blob slots, persists their native IDs

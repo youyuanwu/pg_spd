@@ -401,13 +401,23 @@ impl<B: StorageBackendOps> PageStore<B> {
         block: u32,
         buffer: &[u8],
     ) -> io::Result<()> {
+        self.write_pages_buffered(relation, block, buffer).await?;
+        self.sync().await
+    }
+
+    /// Overwrite existing pages without a durability barrier. The caller owes a successful sync.
+    pub async fn write_pages_buffered(
+        &mut self,
+        relation: RelationId,
+        block: u32,
+        buffer: &[u8],
+    ) -> io::Result<()> {
         self.require_idle()?;
         let object = self.existing_range(relation, block, buffer.len())?;
         self.failed = true;
         self.backend
             .write_at(object, self.byte_offset(block), buffer)
             .await?;
-        self.backend.barrier().await?;
         self.failed = false;
         Ok(())
     }

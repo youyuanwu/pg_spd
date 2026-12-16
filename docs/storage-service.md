@@ -68,8 +68,11 @@ side of the checkpoint barrier were also tested with `serve --ocf-wt`.
 The IPC thread binds only after store recovery. It holds at most one received
 request and passes an owned frame across a bounded queue. Other clients can
 queue at the shared-memory endpoint. One polling SPDK reactor executes storage
-operations in order. Even `BufferedWrite` receives a durable completion in
-this first driver. The service installs its own SIGINT/SIGTERM handlers before
+operations in order. `Write` waits for a whole-device flush. With experimental
+[checkpoint writes](#restricted-postgresql-storage-mode), `BufferedWrite`
+waits for the Blobstore overwrite, not a flush. A subsequent `Sync` flushes
+the entire bdev, including through OCF. A failed flush fences the store.
+The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
 admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
@@ -291,7 +294,8 @@ required, off by default) require service routing and the fork's
 [checkpoint sync hook](postgresql-smgr-api.md). Only existing-page overwrites
 use `BufferedWrite`: OK means written and visible, **not** durable. The file
 service keeps the object dirty until a successful barrier or a later durable
-write syncing that object.
+write syncing that object. SPDK serializes these writes with all other
+requests and always flushes the bdev on `Sync`, without a dirty-object list.
 Immediate-sync and register-sync still perform real barriers, including for
 bulk operations; extend, truncate, create, drop and journal ordering are
 unchanged. Neither acknowledgement policy relies on `skipFsync` to avoid a

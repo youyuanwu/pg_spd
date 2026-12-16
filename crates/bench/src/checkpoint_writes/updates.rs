@@ -485,7 +485,7 @@ fn run_updates_with_baseline(
     instrumentation: Instrumentation,
     upstream: Option<&Path>,
 ) -> Result<()> {
-    let (mut options, bin) = probe_options()?;
+    let (mut options, bin) = probe_options(Mode::FileService)?;
     let native_bin = if let Some(pg_config) = upstream {
         let native_bin = PathBuf::from(process::text(Command::new(pg_config).arg("--bindir"))?);
         ensure!(

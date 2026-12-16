@@ -240,10 +240,15 @@ async fn execute(
                 .await?;
             return Ok((request.count, pages));
         }
-        Operation::Write | Operation::BufferedWrite => {
-            // The serial backend provides durable completion for both operations.
+        Operation::Write => {
             store
                 .write_pages(relation, request.block, &frame.payload)
+                .await?;
+            0
+        }
+        Operation::BufferedWrite => {
+            store
+                .write_pages_buffered(relation, request.block, &frame.payload)
                 .await?;
             0
         }
