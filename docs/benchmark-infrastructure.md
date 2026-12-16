@@ -663,6 +663,8 @@ belong to the checkpointer; their block total must match the service's size
 histogram, and each request must have a successful sync and reply. After
 restarting PostgreSQL it verifies the updated rows and heap geometry.
 Each case saves `settings.json`, `service-profile.json` and `checkpoint.json`.
+In profiled cases the probe also compares actual wire `Sync` requests with
+completed checkpoint-hook barriers. Advisory writeback callbacks must add none.
 
 All three release runs on ext4 had **86 occupied heap pages** and the same
 checkpoint shape: **88 routed write callbacks, 88 blocks, 88 one-page requests
@@ -1057,9 +1059,10 @@ production throughput, scan performance, or pure IPC overhead.
 
 #### SPDK AIO vs upstream with an equal CPU budget (Linux)
 
-The ignored `spdk_comparison::equal_cpu_budget` probe uses separate PostgreSQL
-installations. Start it with `taskset`: **both PostgreSQL instances and the
-entire SPDK service share the server CPU budget**. The polling reactor does
+The ignored `spdk_comparison::equal_cpu_budget` probe compares vanilla md,
+the default durable file service, and file-backed SPDK AIO. The two services
+use the same patched PostgreSQL install and extension. Start it with `taskset`:
+**PostgreSQL and every thread of the active service share the server CPU budget**. The polling reactor does
 not get an extra core. The harness verifies postmaster and backend affinity,
 checks every service thread's allowed set, and checks the executing pgbench
 process's affinity. The service currently uses CPU 0 for its reactor, so
@@ -1068,6 +1071,7 @@ include it in the server set. Choose CPU IDs for the actual host topology.
 ```sh
 export PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG=/path/to/upstream/bin/pg_config
 export PG_SPD_BENCH_TEST_PG_CONFIG=/path/to/patched/bin/pg_config
+export PG_SPD_BENCH_TEST_FILE_SERVICE=/path/to/release/pg_spd_io
 export PG_SPD_BENCH_TEST_SERVICE=/path/to/release/pg_spd_spdk_io
 export PG_SPD_BENCH_WORK=/path/to/short/disk-backed/parent
 export PG_SPD_BENCH_OUTPUT=/path/to/new/result-directory
@@ -1077,25 +1081,26 @@ taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
   -- --exact --ignored --nocapture
 ```
 
-Each of three paired repetitions runs one- and four-client cases, reversing
-arm order across both client count and repetition. Each arm gets a fresh
+Each of three repetitions runs one- and four-client cases. The three arms
+rotate so each runs first, second and last once per client count; the order
+is reversed for four clients. Each arm gets a fresh
 scale-1 fixture with 8 MiB shared buffers, synchronous I/O, no parallel query
 or autovacuum, and normal WAL/fsync/full-page writes. Per arm: 32,768 random
 point reads, 128 full heap scans, 3,072 single-row inserts into an unindexed
 table, and 3,072 `pgbench -N` updates. Reads have an untimed warmup; each write
 phase starts and ends with an explicit checkpoint. The probe checks the log
 count and zero failures, reconciles history and balances after restart, and
-compares the account digest across each pair. The service uses its default
-durable writes; native md can defer data flushes until checkpoint.
+compares the account digest across all three arms. Both services use their
+default durable writes; native md can defer data flushes until checkpoint.
 
 `rows.json` contains TPS, per-run latency percentiles, final checkpoint and
 end-to-end times, sampled PostgreSQL and service CPU, and separate polling
-reactor CPU. CPU percentages use one logical CPU as 100% and include the
+reactor CPU (SPDK only). CPU percentages use one logical CPU as 100% and include the
 final checkpoint for writes. Per-case directories include affinity, scan
 plans, raw pgbench logs, and before/after statistics. This measures the whole
 current serial AIO service path, **not direct NVMe or isolated device speed**.
 
-On the resized 4-vCPU VM (two physical cores, SMT2), the unmodified upstream
+In the original two-arm run on the resized 4-vCPU VM (two physical cores, SMT2), the unmodified upstream
 server at `5fb0166` and patched server at `4542357` were both PG19.0 with
 matching GCC `-O2`, assertions, and configure options apart from prefix.
 The extension and SPDK service were release builds; the service was at
@@ -1145,6 +1150,143 @@ the only case where the two SPDK run ranges did not overlap. Four-client
 updates still took 12.70 s including the final checkpoint (12.61 s previously;
 3.28 s for vanilla in the rerun). All 468,480 measured transactions succeeded,
 and each pair's account balances matched after restart.
+
+##### Matched durable file service vs SPDK AIO
+
+The three-arm run used release services built from `53ad726` (SPDK bindings
+`bb6b54f`), the same patched server and extension binaries as the async rerun,
+and upstream PG19 at `5fb0166`. The server budget was again CPUs `0,2` and
+pgbench ran on CPU `3`. Profiling and buffered checkpoint writes were off.
+All 72 windows completed with zero failures (702,720 transactions); all
+18 fixtures reconciled after restart. Each cell below is a median of three
+runs; latency is the median of the per-run transaction p99s, not a pooled p99.
+
+| Clients | Workload | Vanilla TPS | File TPS | SPDK TPS | p99 ms: vanilla / file / SPDK |
+|---:|---|---:|---:|---:|---:|
+| 1 | Point read | 17,900 | 9,949 | 4,218 | 0.087 / 0.212 / 0.634 |
+| 1 | Whole-heap scan | 195.21 | 50.41 | 4.50 | 7.91 / 36.78 / 338.39 |
+| 1 | Insert | 740 | 636 | 619 | 3.06 / 9.48 / 9.86 |
+| 1 | `pgbench -N` update | 539 | 322 | 302 | 9.74 / 12.31 / 13.69 |
+| 4 | Point read | 53,074 | 18,989 | 5,426 | 0.148 / 0.543 / 1.383 |
+| 4 | Whole-heap scan | 360.35 | 125.83 | 15.26 | 15.05 / 49.99 / 382.64 |
+| 4 | Insert | 1,503 | 1,358 | 1,372 | 4.83 / 14.83 / 12.86 |
+| 4 | `pgbench -N` update | 1,173 | 423 | 377 | 23.46 / 39.09 / 54.80 |
+
+Including the final checkpoint, the 3,072 inserts took **4.22 / 5.19 / 5.32 s**
+at one client and **2.11 / 2.63 / 2.61 s** at four (vanilla / file / SPDK).
+Updates took **6.02 / 13.51 / 14.00 s** and **3.09 / 10.70 / 11.52 s**.
+Both services paid a similar four-client update checkpoint cost: 3.56 s for
+file and 3.47 s for SPDK, versus 0.45 s for vanilla.
+
+The largest service-to-service gap was the one-client scan: the file service
+completed **11.2x** as many scans/s, despite both services seeing the same
+median 178.5 PostgreSQL read callbacks per scan and 3.76 pages per callback.
+Measure time in the service queue, device I/O, and reply path before changing
+PostgreSQL's requests. This run does not isolate cache effects or measure
+performance on native NVMe.
+
+**Removing barriers from writeback hints.** In a separate fixed-heap
+checkpoint, five hints previously sent five extra `Sync` requests to the file
+service. With hints ignored, all three profiled repetitions had zero `Sync`
+requests and 88 durable write-job fsyncs. Buffered mode still sent one
+checkpoint `Sync`. A separate syscall trace on the SPDK AIO image confirmed
+the physical effect: for 87 write callbacks and four hints in both arms,
+successful image fsyncs fell from 91 to 87.
+
+For timing, three alternating before/after pairs per service ran 3,072 seeded
+`pgbench -N` updates at four clients, on fresh scale-1 databases with 8 MiB
+shared buffers and the same CPU masks as above. Both arms used durable writes
+and identical service binaries; no syscall tracing was active. Balances and
+history reconciled after restart. Medians before / after:
+
+| Service | TPS | Final checkpoint, s | Updates including final checkpoint, s |
+|---|---:|---:|---:|
+| File | 432 / 423 | 3.75 / 3.51 | 10.80 / 10.79 |
+| SPDK AIO | 379 / 381 | 3.57 / 3.47 | 11.57 / 11.55 |
+
+This removes redundant barriers without a clear end-to-end speedup in these
+runs. It does not change or explain the scan results.
+
+##### Does the Linux page cache explain the scan gap?
+
+On the same ext4 host and release service binaries, the file service's open
+object descriptors did **not** have `O_DIRECT`. The SPDK service held two
+descriptors for the same image inode: the lock descriptor was buffered, but
+every traced `io_submit` read used the other descriptor. Its live
+`/proc/<pid>/fdinfo/<fd>` flags were `0140002`, including `O_DIRECT`.
+
+With one client, the same CPU placement and 8 MiB shared buffers, each of
+three untraced windows per service started after a restart, two warmup scans
+and a checkpoint. Per 128 scans, the kernel charged **zero storage read
+bytes** to the file service, versus **794,542,080 bytes** to SPDK. PostgreSQL
+requested nearly identical amounts: 96,990-97,026 blocks per window.
+Median wall time per scan (reciprocal of pgbench TPS) was 19.04 ms for file
+and 250.62 ms for SPDK AIO.
+
+To isolate the open flag, capture a separate 128-scan SPDK window with
+`strace -f -qq -s 0 -v -y -e trace=io_submit`. Keep the ordered offsets and
+lengths of successful `IOCB_CMD_PREADV` submissions on the verified image
+descriptor. The 20,484 reads totaled 794,828,800 bytes, exactly the 97,025
+PostgreSQL blocks reported for that window. After clean shutdown, replay
+against that same image read-only on CPU 0: one aligned iovec, one Linux AIO
+submission and one full-length completion at a time. Open the image both
+with and without `O_DIRECT`; warm each mode with the entire sequence and
+verify both return the same SHA-256 over all bytes. Time six pairs, alternating
+which mode goes first, without tracing, hashing or dropping host caches.
+
+| Same image and read sequence | Median time for sequence | Time per scan equivalent | Kernel storage read bytes per replay |
+|---|---:|---:|---:|
+| Buffered | 0.057 s | 0.44 ms | 0 |
+| `O_DIRECT` | 31.72 s | 247.80 ms | 794,828,800 |
+
+The raw read-mode penalty (247 ms/scan) is enough to account for the observed
+SQL gap (232 ms/scan). This strongly implicates page-cache bypass on this
+**warm, file-backed** workload, not write synchronization. The replay omits
+PostgreSQL, IPC and Blobstore and waits for AIO completions rather than using
+SPDK's polling loop; its times are not additive SQL stage measurements.
+Kernel read accounting does not establish a physical-media cache miss or
+predict performance on native NVMe or a dataset larger than host RAM.
+
+##### PostgreSQL memory control before adding an SPDK cache
+
+Run `spdk_comparison::postgres_memory_control` in place of `equal_cpu_budget`
+in the command above. It needs the patched PostgreSQL install and both services,
+but not the vanilla install. Use a new output directory. This read-only control
+intentionally allows the heap to fit in `shared_buffers`; the ordinary scan
+benchmark still requires a larger-than-pool heap.
+
+On the same ext4 host and binary builds as the direct-I/O diagnostic, one
+client used the scale-1 accounts heap (1,640 pages, 12.81 MiB). Each fixture
+was provisioned at 8 MiB, then PostgreSQL was restarted at the measured size
+before **each** workload. `scan-plan.json` records that size and the serial
+scan plan. The combine limit was four pages for every size; CPU placement,
+durability and the services were unchanged. OS caches were not cleared.
+We rotated pool sizes across three repetitions. Point reads had 16,384
+untimed lookups followed by 32,768 measured; scans had two untimed scans
+followed by 128 measured. All 592,128 measured transactions succeeded.
+
+| PG pool | Point TPS: file / SPDK | Routed pages per lookup | Scans/s: file / SPDK | Routed pages per scan |
+|---|---:|---:|---:|---:|
+| 8 MiB | 9,898 / 4,108 | 0.552 | 46.33 / 3.98 | 757.8 |
+| 16 MiB | 17,677 / 17,186 | 0.0058 | 88.43 / 9.50 | 309.4 |
+| 64 MiB | 19,843 / 17,798 | 0 | 232.06 / 230.01 | 0 |
+
+These are medians, not claims about a cold device. Routed page counts matched
+between backends at each size. At 64 MiB every measured window had **zero**
+routed page reads. The point TPS difference there is not backing-device
+throughput. At 8 MiB the warmed file service was charged zero storage-read
+bytes by Linux; SPDK was charged 758 MiB per 128-scan window (median).
+
+**Time to warm matters.** A 16 MiB pool can hold the heap, but it still
+qualifies for PG19's [bulk-read strategy](../postgres/src/backend/access/heap/heapam.c)
+because the heap exceeds a quarter of the pool. At 64 MiB it does not.
+In a separate 16 MiB check, both services read 39,600 routed pages during
+the initial 128 scans. In the **next 64 scans without restarting**, both
+served all 104,960 heap-page accesses from PostgreSQL, with zero routed
+reads and zero storage-read bytes in all three repetitions. Median throughput
+was 230 scans/s for file and 231 for SPDK. Thus, for this fitting working set,
+the large initial gap was a warmup cost, not a steady-state SPDK limit.
+This tests RAM in PostgreSQL, not OCF or competing placements of the same RAM.
 
 #### Isolating transport with a matched request replay
 

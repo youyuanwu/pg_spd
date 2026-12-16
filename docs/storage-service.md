@@ -260,15 +260,16 @@ pin-release, and waiter callbacks, with no md result callback or FD. Prefetch
 accepts advisory hints as a no-op, matching md without prefetch support.
 Returning false would instead tell recovery that a known existing block cannot
 be prefetched. Hint acceptance is not evidence of a data read or durability.
-By default writeback, immediate-sync, and register-sync perform real
-service-wide barriers, and each `Write` syncs its object before replying.
+Service-backed writeback hints are advisory and send no IPC. By default
+each `Write` is already durable before the service replies. Immediate-sync
+and register-sync remain real service-wide barriers.
 
 **Experimental checkpoint writes** (`pg_spd.checkpoint_writes=on`, restart
 required, off by default) require service routing and the fork's
 [checkpoint sync hook](postgresql-smgr-api.md). Only existing-page overwrites
 use `BufferedWrite`: OK means written and visible, **not** durable. The file
 service keeps the object dirty until a successful barrier or a later durable
-write syncing that object. The writeback hint is a no-op in this mode.
+write syncing that object.
 Immediate-sync and register-sync still perform real barriers, including for
 bulk operations; extend, truncate, create, drop and journal ordering are
 unchanged. Neither acknowledgement policy relies on `skipFsync` to avoid a

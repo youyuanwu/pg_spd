@@ -448,9 +448,20 @@ impl Fixture {
                     .is_none(),
                 "service exited; see service.log"
             );
-            if fs::read_to_string(self.output.join("service.log"))?
-                .contains("shared-memory service ready ")
+            let log = fs::read_to_string(self.output.join("service.log"))?;
+            if let Some((service, _)) = log
+                .lines()
+                .find_map(|s| s.split_once(": shared-memory service ready "))
             {
+                let expected = if self.mode == Mode::SpdkService {
+                    "pg_spd_spdk_io"
+                } else {
+                    "pg_spd_io"
+                };
+                ensure!(
+                    service == expected,
+                    "expected {expected}, but {service} reported ready"
+                );
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "service readiness timeout");
@@ -495,6 +506,15 @@ impl Fixture {
     }
 
     pub fn scan_geometry(&self) -> Result<ScanGeometry> {
+        let (geometry, shared_bytes) = self.scan_plan()?;
+        ensure!(
+            geometry.heap_bytes() > shared_bytes,
+            "scan heap must exceed shared_buffers"
+        );
+        Ok(geometry)
+    }
+
+    pub fn scan_plan(&self) -> Result<(ScanGeometry, u64)> {
         let mut client = self.connect()?;
         // pg_relation_size walks md files and is intentionally unsupported in service mode.
         // VACUUM (ANALYZE) just recorded relpages; no workload changes the heap.
@@ -509,10 +529,6 @@ impl Fixture {
             block_bytes: row.try_get::<_, i32>(1)?.try_into()?,
         };
         let shared_bytes: u64 = row.try_get::<_, i64>(2)?.try_into()?;
-        ensure!(
-            geometry.heap_bytes() > shared_bytes,
-            "scan heap must exceed shared_buffers"
-        );
         let messages = client.simple_query(&format!("EXPLAIN (FORMAT JSON) {SCAN_SQL}"))?;
         let raw = messages
             .iter()
@@ -538,7 +554,7 @@ impl Fixture {
                 && child["Parallel Aware"] == false,
             "expected a serial aggregate over a sequential scan of pgbench_accounts; see scan-plan.json"
         );
-        Ok(geometry)
+        Ok((geometry, shared_bytes))
     }
 
     pub fn verify(&self, scale: u32) -> Result<()> {

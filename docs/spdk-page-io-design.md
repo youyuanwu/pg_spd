@@ -458,7 +458,8 @@ of a store.
 | Block count | Return coherent logical length across connections, not rounded allocation size |
 | Truncate | Coordinate with in-flight I/O, persist the new length, and prevent old data reappearing after regrowth |
 | Create/drop | Preserve PostgreSQL commit/abort and recovery behavior; use recoverable lifecycle metadata |
-| Sync/register-sync/writeback | Provide the documented durability barrier; initially favor stronger synchronous behavior over deferred optimization |
+| Immediate-sync/register-sync | Wait for a service-wide durability barrier |
+| Writeback | Ignore the advisory range hint; it is not a durability boundary |
 | Prefetch | An advisory hint only; never use its completion as proof a page is readable or durable |
 
 Serialize conflicting lifecycle operations against reads/writes for the same

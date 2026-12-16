@@ -121,6 +121,7 @@ fn measure(
         Mode::FileService
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
+    fixture.trace_reads = options.profile_io_every != 0;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
     let mut client = fixture.provision_cluster(options, stop, policy.buffered(), None)?;
     if policy.buffered() {
@@ -161,7 +162,16 @@ fn measure(
         "routed buffers were flushed before the measured checkpoint"
     );
 
+    let writeback_hints =
+        |client: &mut Client| -> Result<i64> {
+            Ok(client.query_one(
+            "SELECT checkpointer_calls FROM pg_spd_smgr_stats() WHERE operation='writeback'",
+            &[],
+        )?.try_get(0)?)
+        };
+    let mut hints = 0;
     if options.profile_io_every != 0 {
+        hints = writeback_hints(&mut client)?;
         fixture.signal_profile(true)?;
     }
     let start = Instant::now();
@@ -169,6 +179,7 @@ fn measure(
     let seconds = start.elapsed().as_secs_f64();
     if options.profile_io_every != 0 {
         fixture.signal_profile(false)?;
+        hints = writeback_hints(&mut client)? - hints;
     }
     let after = after_checkpoint(&mut client, &before, policy)?;
     let calls = after.calls - before.calls;
@@ -212,6 +223,24 @@ fn measure(
         return Ok(row);
     }
     let report: Value = serde_json::from_slice(&fs::read(output.join("service-profile.json"))?)?;
+    let trace: pg_spd_io::profile::trace::ReadTrace =
+        serde_json::from_value(report["read_trace"].clone())?;
+    let wire_syncs = trace
+        .lifecycle
+        .iter()
+        .filter(|span| span.operation == "Sync")
+        .count();
+    ensure!(
+        !cfg!(target_os = "linux") || hints > 0,
+        "checkpoint did not exercise writeback hints"
+    );
+    let expected_syncs = barriers.context("missing checkpoint barrier count")?;
+    ensure!(
+        trace.omitted == 0 && i64::try_from(wire_syncs)? == expected_syncs,
+        "{hints} writeback hints: expected {expected_syncs} checkpoint-hook barriers, observed {wire_syncs} Sync requests"
+    );
+    row["wire_syncs"] = json!(wire_syncs);
+    row["writeback_hints"] = json!(hints);
     let writes = &report["writes"];
     let requests = writes["requests"]
         .as_u64()
