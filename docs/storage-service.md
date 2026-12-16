@@ -43,6 +43,27 @@ attach that same file via `/proc/self/fd`, disable PCI/hugepages and use a
 private SPDK administration socket inside the store directory. No raw device
 or PostgreSQL/extension changes are required.
 
+**Optional RAM cache (Linux, experimental).** Build the bindings' native SDK
+with `-DSPDK_WITH_OCF=ON` in a separate CMake build directory and point
+`PKG_CONFIG_PATH` and `LD_LIBRARY_PATH` at that SDK. Build the service with
+`cargo build --release --locked -p pg_spd_spdk --features ocf`. Format the
+private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.
+The default build does not link OCF; it rejects the flag, and even an
+OCF-enabled binary uses plain AIO unless requested.
+
+The cache is a fresh 64 MiB malloc bdev in write-through mode with 4 KiB
+lines; the AIO image remains the backing store. Neither the cache contents nor
+the cache device must survive a restart. Blobstore still issues explicit
+flushes through the selected bdev; never switch the live cache mode or treat
+RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
+in its plain mode: the pinned module's request pools initialize at startup
+and failed to initialize with 512 MiB on the test VM. The normal, non-OCF
+build retains its 512 MiB setting. See the [cache comparison](benchmark-infrastructure.md#write-through-ocf-with-postgresql-unchanged).
+`cargo test --locked -p pg_spd_spdk --features ocf --test blob_reopen`
+formats the plain core and reopens through a fresh cache, including injection
+of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
+side of the checkpoint barrier were also tested with `serve --ocf-wt`.
+
 The IPC thread binds only after store recovery. It holds at most one received
 request and passes an owned frame across a bounded queue. Other clients can
 queue at the shared-memory endpoint. One polling SPDK reactor executes storage

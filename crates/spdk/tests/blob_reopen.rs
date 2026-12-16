@@ -1,8 +1,8 @@
 use std::{
     env, fs,
     future::Future,
-    io::{self, BufRead, BufReader, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    io,
+    os::fd::AsRawFd,
     process,
     task::{Context as TaskContext, Poll, Waker},
     thread,
@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pg_spd_spdk::{Mount, SpdkBackend, with_bdev};
+use pg_spd_spdk::{APP_MEM_MIB, Mount, SpdkBackend, cache_device, with_bdev};
 use pg_spd_storage::{
     ObjectId, StorageBackendOps,
     store::{Fork, PageStore, RelationId, StoreConfig},
@@ -22,6 +22,8 @@ use spdk_io::SpdkApp;
 mod exact_io;
 #[path = "../../storage/tests/support/pages.rs"]
 mod pages;
+#[path = "support/rpc.rs"]
+mod rpc;
 use pages::{MAIN, PAGE};
 
 // These bdevs register their RPC methods in static constructors.
@@ -43,26 +45,13 @@ fn rpc_addr(phase: &str) -> String {
 }
 
 async fn fail_next_flush(phase: &str) -> io::Result<()> {
-    let addr = rpc_addr(phase);
-    let (done, reply) = spdk_io::completion();
-    thread::Builder::new()
-        .name("flush-injection".into())
-        .spawn(move || done.success(arm_flush_failure(&addr)))?;
-    reply.await?
-}
-
-fn arm_flush_failure(addr: &str) -> io::Result<()> {
-    let mut socket = UnixStream::connect(addr)?;
-    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
-    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"bdev_error_inject_error",
-        "params":{"name":DEVICE,"io_type":"flush","error_type":"failure","num":1}});
-    writeln!(socket, "{request}")?;
-
-    let mut response = Vec::new();
-    BufReader::new(socket).read_until(b'\n', &mut response)?;
-    let reply: serde_json::Value = serde_json::from_slice(&response)?;
-    if reply != json!({"jsonrpc":"2.0","id":1,"result":true}) {
+    let reply = rpc::call(
+        &rpc_addr(phase),
+        "bdev_error_inject_error",
+        json!({"name":DEVICE,"io_type":"flush","error_type":"failure","num":1}),
+    )
+    .await?;
+    if reply != true {
         return Err(io::Error::other(format!(
             "flush injection not acknowledged: {reply}"
         )));
@@ -70,18 +59,18 @@ fn arm_flush_failure(addr: &str) -> io::Result<()> {
     Ok(())
 }
 
-async fn exercise(phase: &str, mode: Mount) -> io::Result<()> {
+async fn exercise(phase: &str, mode: Mount, device: &str) -> io::Result<()> {
     let slots = if phase.starts_with("physical") { 2 } else { 5 };
     // child() holds the image lock across app initialization, the mount, and teardown.
     if phase == "wrong-budget" {
-        let result = with_bdev(DEVICE, Mount::Open, slots, async |_| {
+        let result = with_bdev(device, Mount::Open, slots, async |_| {
             panic!("unexpected mount")
         })
         .await;
         exact_io::assert_error::<()>(result, io::ErrorKind::InvalidData);
         return Ok(());
     }
-    with_bdev(DEVICE, mode, slots, async |backend| {
+    with_bdev(device, mode, slots, async |backend| {
         contract(phase, backend).await
     })
     .await
@@ -212,10 +201,12 @@ fn child(phase: String) -> Result<()> {
     if create {
         image.set_len(64 << 20)?;
     }
-    let ops = [
+    let mut ops = vec![
         json!({"method":"bdev_aio_create","params":{"name":"Disk","filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}}),
         json!({"method":"bdev_error_create","params":{"base_name":"Disk"}}),
     ];
+    // Format the plain core as the service does. Each reopen gets a new empty RAM cache.
+    let device = cache_device(&mut ops, DEVICE, cfg!(feature = "ocf") && !create)?;
     let config = json!({"subsystems":[{"subsystem":"bdev","config":ops}]});
     SpdkApp::builder()
         .name("pg_spd_blob_probe")
@@ -223,7 +214,7 @@ fn child(phase: String) -> Result<()> {
         .json_data(&config.to_string())
         .no_pci(true)
         .no_huge(true)
-        .mem_size_mb(512)
+        .mem_size_mb(APP_MEM_MIB)
         .run_async(move || async move {
             if let Err(error) = exercise(
                 &phase,
@@ -232,6 +223,7 @@ fn child(phase: String) -> Result<()> {
                 } else {
                     Mount::Open
                 },
+                device,
             )
             .await
             {

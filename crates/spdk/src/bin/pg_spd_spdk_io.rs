@@ -15,7 +15,7 @@ use std::{
 
 use pg_spd_io::{SerialOwner, ServerOptions, store_config, with_serial_service};
 use pg_spd_protocol::shm;
-use pg_spd_spdk::{Mount, with_bdev};
+use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
 use pg_spd_storage::store::PageStore;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -31,7 +31,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N]",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--ocf-wt]",
     )
 }
 
@@ -88,29 +88,39 @@ fn run() -> io::Result<()> {
         .and_then(|v| v.to_str()?.parse().ok())
         .filter(|id| *id != 0)
         .ok_or_else(usage)?;
-    let mut options = ServerOptions::default();
-    if let Some(flag) = args.next() {
-        if ipc.is_none() || flag != "--max-clients" {
+    let mut max_clients = None;
+    let mut cached = false;
+    while let Some(flag) = args.next() {
+        if ipc.is_none() {
             return Err(usage());
         }
-        options.max_clients = args
-            .next()
-            .and_then(|v| v.to_str()?.parse().ok())
-            .filter(|n| (1..=shm::MAX_CLIENTS).contains(n))
-            .ok_or_else(usage)?;
-        if args.next().is_some() {
-            return Err(usage());
+        match flag.to_str() {
+            Some("--max-clients") if max_clients.is_none() => {
+                max_clients = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse().ok())
+                        .filter(|n| (1..=shm::MAX_CLIENTS).contains(n))
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--ocf-wt") if !cached => cached = true,
+            _ => return Err(usage()),
         }
     }
+    let options = ServerOptions {
+        max_clients: max_clients.unwrap_or(shm::DEFAULT_MAX_CLIENTS),
+    };
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGINT, Arc::clone(&stop))?;
     signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
     let config = store_config(cluster_id);
     let image = image(&root, mode)?;
     let rpc = root.join("spdk.sock");
-    let devices = json!({"subsystems":[{"subsystem":"bdev","config":[{
+    let mut commands = vec![json!({
         "method":"bdev_aio_create","params":{"name":DEVICE,"filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}
-    }]}]});
+    })];
+    let device = cache_device(&mut commands, DEVICE, cached)?;
+    let devices = json!({"subsystems":[{"subsystem":"bdev","config":commands}]});
     let app =
         SpdkApp::builder()
             .name("pg_spd_spdk_io")
@@ -120,12 +130,12 @@ fn run() -> io::Result<()> {
             .json_data(&devices.to_string())
             .no_pci(true)
             .no_huge(true)
-            .mem_size_mb(512);
+            .mem_size_mb(APP_MEM_MIB);
     let start = |owner: Option<SerialOwner>| -> io::Result<()> {
         let (result_tx, result_rx) = mpsc::channel();
         app.run_async(move || async move {
             let result = with_bdev(
-                DEVICE,
+                device,
                 mode,
                 config.max_relations + 1,
                 async move |backend| {

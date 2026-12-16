@@ -235,19 +235,34 @@ fn record_affinity(
 #[test]
 #[ignore = "requires vanilla and patched PG installs, release file and SPDK services, taskset and a disk-backed work root"]
 fn equal_cpu_budget() -> Result<()> {
+    compare_services(false)
+}
+
+#[test]
+#[ignore = "requires patched PG and a release OCF-enabled service"]
+fn ocf_write_through() -> Result<()> {
+    compare_services(true)
+}
+
+fn compare_services(ocf: bool) -> Result<()> {
     let (server, cpu) = cpu_budget()?;
-    let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
-    ensure!(
-        upstream != patched,
-        "vanilla requires a separate upstream install"
-    );
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
-    let file_service = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
-    ensure!(
-        spdk_service != file_service,
-        "select distinct SPDK and file service executables"
-    );
+    let controls = if ocf {
+        None
+    } else {
+        let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
+        let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
+        ensure!(
+            upstream != patched,
+            "vanilla requires a separate upstream install"
+        );
+        ensure!(
+            spdk_service != file,
+            "select distinct SPDK and file service executables"
+        );
+        Some((upstream, file))
+    };
     let work = path_var("PG_SPD_BENCH_WORK")?;
     let out = PathBuf::from(env::var_os("PG_SPD_BENCH_OUTPUT").context("set PG_SPD_BENCH_OUTPUT")?);
     fs::create_dir(&out)?;
@@ -255,14 +270,45 @@ fn equal_cpu_budget() -> Result<()> {
     preflight(&work, 512 << 20)?;
     let stop = AtomicBool::new(false);
     let pg = |config: &Path, arg| process::text(Command::new(config).arg(arg));
-    for flag in ["--cc", "--cflags", "--version"] {
-        ensure!(
-            pg(&upstream, flag)? == pg(&patched, flag)?,
-            "PostgreSQL build mismatch: {flag}"
-        );
+    let mut arms = vec![];
+    if let Some((upstream, file)) = &controls {
+        for flag in ["--cc", "--cflags", "--version"] {
+            ensure!(
+                pg(upstream, flag)? == pg(&patched, flag)?,
+                "PostgreSQL build mismatch: {flag}"
+            );
+        }
+        arms.push((Mode::Md, upstream, "vanilla", None, false));
+        arms.push((
+            Mode::FileService,
+            &patched,
+            "file-service",
+            Some(file),
+            false,
+        ));
+    }
+    arms.push((
+        Mode::SpdkService,
+        &patched,
+        "spdk-aio",
+        Some(&spdk_service),
+        false,
+    ));
+    if ocf {
+        arms.push((
+            Mode::SpdkService,
+            &patched,
+            "spdk-ocf-wt",
+            Some(&spdk_service),
+            true,
+        ));
     }
     let mut builds = Vec::new();
-    for config in [&upstream, &patched] {
+    for config in controls
+        .iter()
+        .map(|(pg, _)| pg)
+        .chain(std::iter::once(&patched))
+    {
         let bin = PathBuf::from(pg(config, "--bindir")?);
         builds.push(json!({"pg_config":config,"configure":pg(config,"--configure")?,
             "cflags":pg(config,"--cflags")?, "postgres":process::text(Command::new("sha256sum").arg(bin.join("postgres")))?}));
@@ -270,7 +316,7 @@ fn equal_cpu_budget() -> Result<()> {
     write_json(
         &out.join("builds.json"),
         &json!({"builds":builds,"service":process::text(Command::new("sha256sum").arg(&spdk_service))?,
-        "file_service":process::text(Command::new("sha256sum").arg(&file_service))?,
+        "file_service":controls.as_ref().map(|(_,file)|process::text(Command::new("sha256sum").arg(file))).transpose()?,
         "extension":process::text(Command::new("sha256sum").arg(PathBuf::from(pg(&patched,"--pkglibdir")?).join("pg_spd.so")))?,
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
@@ -278,21 +324,12 @@ fn equal_cpu_budget() -> Result<()> {
     for repetition in 1..=3 {
         for clients in [1, 4] {
             let mut digest = None;
-            let mut arms = [
-                (Mode::Md, &upstream, "vanilla", None),
-                (
-                    Mode::FileService,
-                    &patched,
-                    "file-service",
-                    Some(&file_service),
-                ),
-                (Mode::SpdkService, &patched, "spdk-aio", Some(&spdk_service)),
-            ];
-            arms.rotate_left(repetition - 1);
+            let mut order = arms.clone();
+            order.rotate_left((repetition - 1) % arms.len());
             if clients == 4 {
-                arms.reverse();
+                order.reverse();
             }
-            for (mode, config, label, service_bin) in arms {
+            for (mode, config, label, service_bin, cached) in order {
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -305,6 +342,7 @@ fn equal_cpu_budget() -> Result<()> {
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
+                f.ocf_wt = cached;
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;

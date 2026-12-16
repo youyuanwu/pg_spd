@@ -38,6 +38,7 @@ pub struct Fixture {
     pub growth_reads: bool,
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
+    pub ocf_wt: bool,
 }
 
 impl Fixture {
@@ -72,6 +73,7 @@ impl Fixture {
             growth_reads: false,
             scoped_growth_sync: false,
             capture_requests: false,
+            ocf_wt: false,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -418,6 +420,9 @@ impl Fixture {
         if self.growth_reads {
             command.arg("--growth-reads");
         }
+        if self.ocf_wt {
+            command.arg("--ocf-wt");
+        }
         if self.scoped_growth_sync {
             command.arg("--scoped-growth-sync");
         }
@@ -602,15 +607,16 @@ impl Fixture {
     fn stop_pg(&mut self) -> Result<()> {
         if let Some(child) = self.postgres.as_mut() {
             if child.try_wait()?.is_none() {
+                // Post-restart verification can dirty hint bits that the shutdown checkpoint must write.
                 let mut control = process::spawn(
                     Command::new(self.bin.join("pg_ctl"))
                         .arg("-D")
                         .arg(self.root.as_ref().expect("fixture").path().join("data"))
-                        .args(["-m", "fast", "-w", "-t", "10", "stop"]),
+                        .args(["-m", "fast", "-w", "-t", "60", "stop"]),
                     &self.output,
                     "stop",
                 )?;
-                let result = process::wait(&mut control, Duration::from_secs(15));
+                let result = process::wait(&mut control, Duration::from_secs(65));
                 if result.is_err() && control.try_wait()?.is_none() {
                     control.kill()?;
                     control.wait()?;

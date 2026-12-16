@@ -1288,6 +1288,74 @@ was 230 scans/s for file and 231 for SPDK. Thus, for this fitting working set,
 the large initial gap was a warmup cost, not a steady-state SPDK limit.
 This tests RAM in PostgreSQL, not OCF or competing placements of the same RAM.
 
+##### Write-through OCF with PostgreSQL unchanged
+
+The opt-in [OCF service](storage-service.md#spdk-file-backed-service) caches
+the AIO image below Blobstore. First test the storage path without SQL:
+set `PG_SPD_OCF_TRACE` to the captured `offset<TAB>length` sequence described
+above and `PG_SPD_OCF_OUTPUT` to a new result directory. With the OCF-enabled
+SDK selected, run:
+
+```sh
+cargo test --release --locked -p pg_spd_spdk --features ocf --test ocf_replay \
+  ocf_bdev_replay -- --exact --ignored --nocapture
+```
+
+Three pairs alternate order. Each arm starts a fresh process on CPU 0 with
+the same 1 GiB reservation and uses the same private 256 MiB ext4 image
+filled with deterministic, nonzero data. The scan trace has 20,484 reads
+(758 MiB of payload) covering 12.81 MiB of distinct data. Queue depth is
+one, with identical offsets and sizes. The first pass starts with empty OCF
+state, the next is warm, and an untimed pass checks every returned word.
+A separate control reads 1,024 previously untouched, nonoverlapping 32 KiB
+ranges in a permuted order. It measures OCF misses, not necessarily
+physical-media misses. No OS cache was cleared. The default sequential cutoff
+was not changed.
+
+| Replay phase | Plain AIO / WT, median seconds | WT hits / requests | Core bytes read, plain / WT |
+|---|---:|---:|---:|
+| First trace pass | 31.72 / 0.683 | 20,135 / 20,484 | 758.01 / 12.81 MiB |
+| Warm trace pass | 31.76 / 0.142 | 20,484 / 20,484 | 758.01 / 0 MiB |
+| Disjoint misses | 1.338 / 1.337 | 0 / 1,024 | 32 / 32 MiB |
+
+Warm request p99 fell from 1,773 to 12.3 microseconds. The core-volume
+read counters agreed with Linux `read_bytes`; OCF reported no errors or
+dirty data. Median warm process RSS was 632 MiB plain vs 747 MiB cached,
+so the cost is not just the 64 MiB cache payload.
+
+For the matched SQL probe, use the equal-CPU environment above with
+`PG_SPD_BENCH_TEST_SERVICE` pointing at the **OCF-linked** release binary.
+The `spdk_comparison::ocf_write_through` selector needs only the patched
+PG install and that one binary. It alternates plain `serve` and
+`serve --ocf-wt` while keeping the 8 MiB PostgreSQL pool, durability, CPU
+placement, workload sizes, and checkpoint schedule fixed.
+
+On the ext4 AIO fixture, all 48 SQL windows succeeded (468,480 measured
+transactions), and balances matched across each pair after PostgreSQL restart.
+An earlier, incomplete matrix was discarded after a clean shutdown outlasted
+the fixture's 10-second teardown limit; the rerun allowed 60 seconds for
+untimed shutdown. Medians of three runs per arm:
+
+| Clients | Workload | Plain TPS | WT TPS | p99 ms, plain / WT |
+|---:|---|---:|---:|---:|
+| 1 | Point read | 3,970 | 10,461 | 0.676 / 0.180 |
+| 1 | Whole-heap scan | 4.44 | 64.68 | 355.5 / 26.4 |
+| 1 | Insert | 623 | 623 | 9.63 / 9.68 |
+| 1 | `pgbench -N` update | 319 | 318 | 12.28 / 14.26 |
+| 4 | Point read | 5,374 | 11,923 | 1.97 / 1.10 |
+| 4 | Whole-heap scan | 14.96 | 100.56 | 405.2 / 67.2 |
+| 4 | Insert | 1,328 | 1,282 | 12.40 / 17.75 |
+| 4 | `pgbench -N` update | 375 | 401 | 58.15 / 47.48 |
+
+At one client, both services received the same median 22,476 scan read
+callbacks (86,605 pages); backing storage reads fell from 676.6 MiB to zero.
+At four clients, concurrent SQL scans did not produce identical callback
+counts, so use the fixed physical replay for per-request attribution.
+Including the final checkpoint, four-client inserts took 2.70 / 2.79 s and
+updates took 11.70 / 11.09 s (plain / WT). The cache helps this fitting read
+working set; it does not eliminate per-write durability costs or establish a
+gain on cold misses or native NVMe.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded
