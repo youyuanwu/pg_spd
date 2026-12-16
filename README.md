@@ -60,13 +60,14 @@ cargo install just --locked --jobs 2
 The [rust-spdk-io](./rust-spdk-io) submodule pins the Rust bindings for the
 [experimental SPDK physical backend](docs/spdk-page-io-design.md#file-backed-blobstore-probe)
 and [opt-in file-backed SPDK service](docs/storage-service.md#spdk-file-backed-service).
-To populate it alone, run `git submodule update --init rust-spdk-io`.
-The file service does not depend on it.
+Run `git submodule update --init rust-spdk-io` before resolving workspace
+dependencies. Default builds, including the file service, do not compile
+the bindings or require the native SPDK SDK.
 
+All project crates share the [root workspace](Cargo.toml) and [lockfile](Cargo.lock).
 Declare dependency versions and paths in `[workspace.dependencies]` and inherit
-them with `workspace = true` in each crate. Use the [root manifest](Cargo.toml)
-for the default workspace and the [SPDK manifest](crates/spdk/Cargo.toml) for
-the standalone SPDK workspace.
+them with `workspace = true` in each crate. Use `-p pg_spd_spdk` to select the
+SPDK crate, or `--workspace` to include it alongside the default members.
 
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,

@@ -583,7 +583,7 @@ The [standalone contract test](../crates/spdk/tests/blob_reopen.rs) runs on
 Linux without PCI, hugepages, root, or PostgreSQL. Each fixture uses an exclusively
 locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting direct I/O; tested
 on ext4). Children run one at a time, each with a single reactor and 512 MiB
-of SPDK memory. The ordinary Cargo workspace does not build this probe.
+of SPDK memory. The SPDK crate is a workspace member but is not built by default.
 
 Initialize the `rust-spdk-io` submodule and use its SPDK 26.01 SDK with
 bundled DPDK 25.11.0. For a system install, set `PKG_CONFIG_PATH` to
@@ -601,7 +601,7 @@ export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 From the repository root, run:
 
 ```sh
-cargo test -j 2 --locked --manifest-path crates/spdk/Cargo.toml --test blob_reopen
+cargo test -j 2 --locked -p pg_spd_spdk --test blob_reopen
 ```
 
 This runs the same exact byte-I/O and page-store contract cases as the POSIX

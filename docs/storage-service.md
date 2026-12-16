@@ -28,8 +28,8 @@ and build the optional binary. Use existing private mode-0700 directories on
 a filesystem supporting direct I/O (tested on ext4). For example:
 
 ```sh
-cargo build -j 2 --locked --manifest-path crates/spdk/Cargo.toml --bin pg_spd_spdk_io
-service="${CARGO_TARGET_DIR:-crates/spdk/target}/debug/pg_spd_spdk_io"
+cargo build -j 2 --locked -p pg_spd_spdk --bin pg_spd_spdk_io
+service="${CARGO_TARGET_DIR:-target}/debug/pg_spd_spdk_io"
 root=$(mktemp -d /var/tmp/pg-spd-demo.XXXXXX)
 install -d -m 700 "$root/store" "$root/ipc"
 "$service" init "$root/store" 12345

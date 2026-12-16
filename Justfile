@@ -79,13 +79,13 @@ smoke: install
     echo "PG19 extension load and restart smoke test passed."
 
 fmt:
-    cargo fmt --all
+    cargo fmt
 
 fmt-check:
-    cargo fmt --all -- --check
+    cargo fmt --check
 
 lint:
-    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo clippy --all-targets --locked -- -D warnings
 
 test:
     cargo pgrx test pg19 --package pg_spd --cargo=--locked
