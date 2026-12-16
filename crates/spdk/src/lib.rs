@@ -14,6 +14,31 @@ use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, DmaBuf, SpdkThread};
 const BOUNCE: usize = 128 * 1024;
 const COUNT: &std::ffi::CStr = c"pg_spd.slots";
 
+// OCF initializes its request pools even if this process opens the plain AIO device.
+pub const APP_MEM_MIB: i32 = if cfg!(feature = "ocf") { 1024 } else { 512 };
+
+/// Optionally put a fresh 64 MiB RAM write-through cache in front of the core bdev.
+pub fn cache_device<'a>(
+    commands: &mut Vec<serde_json::Value>,
+    core: &'a str,
+    cached: bool,
+) -> io::Result<&'a str> {
+    if !cached {
+        return Ok(core);
+    }
+    if !cfg!(feature = "ocf") {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "--ocf-wt requires the ocf Cargo feature and an OCF-enabled SPDK SDK",
+        ));
+    }
+    commands.push(serde_json::json!({"method":"bdev_malloc_create","params":{
+        "name":"CacheRam","block_size":4096,"num_blocks":16384}}));
+    commands.push(serde_json::json!({"method":"bdev_ocf_create","params":{
+        "name":"Wt","mode":"wt","cache_bdev_name":"CacheRam","core_bdev_name":core,"cache_line_size":4}}));
+    Ok("Wt")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mount {
     FormatNew,

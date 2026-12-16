@@ -8,6 +8,13 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+ocf = []
+
+[[test]]
+name = "ocf_replay"
+required-features = ["ocf"]
+
 [dependencies]
 libc.workspace = true
 pg_spd_io.workspace = true

@@ -584,7 +584,8 @@ unsafe extern "C-unwind" fn writev(
     .expect("ERROR-level write returned");
 }
 
-unsafe fn sync_relation(reln: SMgrRelation, forknum: ForkNumber::Type) {
+#[pg_guard]
+unsafe extern "C-unwind" fn sync(reln: SMgrRelation, forknum: ForkNumber::Type) {
     let level = PgLogLevel::from(unsafe { pg_sys::data_sync_elevel(pg_sys::ERROR as c_int) });
     // Replace deferred md fsync registration with a real service-wide barrier.
     call(
@@ -598,21 +599,13 @@ unsafe fn sync_relation(reln: SMgrRelation, forknum: ForkNumber::Type) {
 }
 
 #[pg_guard]
-unsafe extern "C-unwind" fn sync(reln: SMgrRelation, forknum: ForkNumber::Type) {
-    unsafe { sync_relation(reln, forknum) };
-}
-
-#[pg_guard]
 unsafe extern "C-unwind" fn writeback(
-    reln: SMgrRelation,
-    forknum: ForkNumber::Type,
+    _reln: SMgrRelation,
+    _forknum: ForkNumber::Type,
     _block: BlockNumber,
     _count: BlockNumber,
 ) {
-    // This range is an advisory writeback hint, not a durability boundary.
-    if !CHECKPOINT_WRITES.get() {
-        unsafe { sync_relation(reln, forknum) }
-    }
+    // Advisory only: durable writes already flushed; buffered writes owe an explicit barrier.
 }
 
 #[cfg(pg_spd_checkpoint_sync)]

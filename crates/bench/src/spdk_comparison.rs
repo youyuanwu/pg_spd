@@ -35,6 +35,29 @@ fn pinned(command: &Command, cpu: u32) -> Command {
     pinned
 }
 
+fn snapshot(f: &Fixture, db: &mut postgres::Client, service: Option<u32>) -> Result<Value> {
+    let mut snapshot = f.snapshot()?;
+    let row = db.query_one(
+        "SELECT heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit
+         FROM pg_statio_user_tables WHERE relid='pgbench_accounts'::regclass",
+        &[],
+    )?;
+    snapshot["accounts_buffers"] = json!({
+        "heap_read":row.try_get::<_, i64>(0)?, "heap_hit":row.try_get::<_, i64>(1)?,
+        "index_read":row.try_get::<_, i64>(2)?, "index_hit":row.try_get::<_, i64>(3)?,
+    });
+    if let Some(pid) = service {
+        let io = fs::read_to_string(format!("/proc/{pid}/io"))?;
+        let bytes = io
+            .lines()
+            .find_map(|s| s.strip_prefix("read_bytes: "))
+            .context("missing service storage read_bytes")?
+            .parse::<u64>()?;
+        snapshot["service_storage_read_bytes"] = json!(bytes);
+    }
+    Ok(snapshot)
+}
+
 fn measure(
     f: &Fixture,
     root: &Path,
@@ -42,6 +65,7 @@ fn measure(
     cpu: u32,
     workload: &str,
     count: u32,
+    warmup_per_client: u32,
 ) -> Result<Value> {
     let out = root.join(workload);
     fs::create_dir(&out)?;
@@ -80,11 +104,11 @@ fn measure(
         _ => bail!("unknown workload"),
     }
     let stop = AtomicBool::new(false);
-    if !write {
+    if warmup_per_client > 0 {
         process::run(
             pinned(&cmd, cpu)
                 .arg("-t")
-                .arg(if workload == "scan" { "2" } else { "128" }),
+                .arg(warmup_per_client.to_string()),
             &out,
             "warmup",
             Duration::from_secs(30),
@@ -93,10 +117,11 @@ fn measure(
     }
     let mut db = f.connect()?;
     db.batch_execute("CHECKPOINT")?;
-    let before = f.snapshot()?;
     let (pg, service) = f.process_ids()?;
+    let before = snapshot(f, &mut db, service)?;
     let mut resources = profile::Resources::new(pg, service)?;
-    let reactor_start = service.map(profile::main_thread_cpu).transpose()?;
+    let reactor_pid = service.filter(|_| f.mode == Mode::SpdkService);
+    let reactor_start = reactor_pid.map(profile::main_thread_cpu).transpose()?;
     let start = Instant::now();
     let mut verified = false;
     let exe = PathBuf::from(cmd.get_program()).canonicalize()?;
@@ -141,7 +166,7 @@ fn measure(
     } else {
         0.0
     };
-    let reactor = service
+    let reactor = reactor_pid
         .map(profile::main_thread_cpu)
         .transpose()?
         .zip(reactor_start)
@@ -149,7 +174,10 @@ fn measure(
     let resources = resources.finish(true)?;
     write_json(&out.join("resources.json"), &resources)?;
     write_json(&out.join("stats-before.json"), &before)?;
-    write_json(&out.join("stats-after.json"), &f.snapshot()?)?;
+    write_json(
+        &out.join("stats-after.json"),
+        &snapshot(f, &mut db, service)?,
+    )?;
     let tx = results::transactions(&out)?;
     ensure!(tx.successful == count as usize, "fixed work differs");
     Ok(
@@ -158,9 +186,7 @@ fn measure(
     )
 }
 
-#[test]
-#[ignore = "requires vanilla and patched PG installs, release SPDK service, taskset and a disk-backed work root"]
-fn equal_cpu_budget() -> Result<()> {
+fn cpu_budget() -> Result<(BTreeSet<u32>, u32)> {
     let server = cpus(&env::var("PG_SPD_BENCH_SERVER_CPUS")?)?;
     ensure!(
         cpus(&affinity(std::process::id())?)? == server,
@@ -171,40 +197,126 @@ fn equal_cpu_budget() -> Result<()> {
         !server.contains(&cpu),
         "load generator CPU overlaps the server mask"
     );
-    let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
-    let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
+    Ok((server, cpu))
+}
+
+fn record_affinity(
+    f: &Fixture,
+    db: &mut postgres::Client,
+    path: &Path,
+    server: &BTreeSet<u32>,
+) -> Result<()> {
+    let (postmaster, service) = f.process_ids()?;
+    let pg_mask = affinity(postmaster)?;
+    let backend: i32 = db.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    let backend_mask = affinity(backend.try_into()?)?;
     ensure!(
-        upstream != patched,
-        "vanilla requires a separate upstream install"
+        cpus(&pg_mask)? == *server && cpus(&backend_mask)? == *server,
+        "PostgreSQL mask differs"
     );
-    let service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
+    let mut service_threads = vec![];
+    if let Some(pid) = service {
+        for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+            let tid: u32 = task?.file_name().to_string_lossy().parse()?;
+            let mask = affinity(tid)?;
+            ensure!(
+                cpus(&mask)?.is_subset(server),
+                "service thread {tid} escaped server budget: {mask}"
+            );
+            service_threads.push(json!({"tid":tid,"name":fs::read_to_string(format!("/proc/{tid}/comm"))?.trim(),"affinity":mask}));
+        }
+    }
+    write_json(
+        path,
+        &json!({"postmaster":pg_mask,"backend":backend_mask,"service_threads":service_threads}),
+    )
+}
+
+#[test]
+#[ignore = "requires vanilla and patched PG installs, release file and SPDK services, taskset and a disk-backed work root"]
+fn equal_cpu_budget() -> Result<()> {
+    compare_services(false)
+}
+
+#[test]
+#[ignore = "requires patched PG and a release OCF-enabled service"]
+fn ocf_write_through() -> Result<()> {
+    compare_services(true)
+}
+
+fn compare_services(ocf: bool) -> Result<()> {
+    let (server, cpu) = cpu_budget()?;
+    let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
+    let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
+    let controls = if ocf {
+        None
+    } else {
+        let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
+        let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
+        ensure!(
+            upstream != patched,
+            "vanilla requires a separate upstream install"
+        );
+        ensure!(
+            spdk_service != file,
+            "select distinct SPDK and file service executables"
+        );
+        Some((upstream, file))
+    };
     let work = path_var("PG_SPD_BENCH_WORK")?;
     let out = PathBuf::from(env::var_os("PG_SPD_BENCH_OUTPUT").context("set PG_SPD_BENCH_OUTPUT")?);
     fs::create_dir(&out)?;
     let out = out.canonicalize()?;
     preflight(&work, 512 << 20)?;
     let stop = AtomicBool::new(false);
-    let mut opts = Cli::try_parse_from(["pg_spd_bench", "--modes", "spdk-service"])?.resolve()?;
-    opts.work_root = work;
-    opts.ipc_root = Some("/dev/shm".into());
-    opts.service = service.clone();
-    opts.shared_buffers_mib = 8;
     let pg = |config: &Path, arg| process::text(Command::new(config).arg(arg));
-    for flag in ["--cc", "--cflags", "--version"] {
-        ensure!(
-            pg(&upstream, flag)? == pg(&patched, flag)?,
-            "PostgreSQL build mismatch: {flag}"
-        );
+    let mut arms = vec![];
+    if let Some((upstream, file)) = &controls {
+        for flag in ["--cc", "--cflags", "--version"] {
+            ensure!(
+                pg(upstream, flag)? == pg(&patched, flag)?,
+                "PostgreSQL build mismatch: {flag}"
+            );
+        }
+        arms.push((Mode::Md, upstream, "vanilla", None, false));
+        arms.push((
+            Mode::FileService,
+            &patched,
+            "file-service",
+            Some(file),
+            false,
+        ));
+    }
+    arms.push((
+        Mode::SpdkService,
+        &patched,
+        "spdk-aio",
+        Some(&spdk_service),
+        false,
+    ));
+    if ocf {
+        arms.push((
+            Mode::SpdkService,
+            &patched,
+            "spdk-ocf-wt",
+            Some(&spdk_service),
+            true,
+        ));
     }
     let mut builds = Vec::new();
-    for config in [&upstream, &patched] {
+    for config in controls
+        .iter()
+        .map(|(pg, _)| pg)
+        .chain(std::iter::once(&patched))
+    {
         let bin = PathBuf::from(pg(config, "--bindir")?);
         builds.push(json!({"pg_config":config,"configure":pg(config,"--configure")?,
             "cflags":pg(config,"--cflags")?, "postgres":process::text(Command::new("sha256sum").arg(bin.join("postgres")))?}));
     }
     write_json(
         &out.join("builds.json"),
-        &json!({"builds":builds,"service":process::text(Command::new("sha256sum").arg(service))?,
+        &json!({"builds":builds,"service":process::text(Command::new("sha256sum").arg(&spdk_service))?,
+        "file_service":controls.as_ref().map(|(_,file)|process::text(Command::new("sha256sum").arg(file))).transpose()?,
         "extension":process::text(Command::new("sha256sum").arg(PathBuf::from(pg(&patched,"--pkglibdir")?).join("pg_spd.so")))?,
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
@@ -212,18 +324,25 @@ fn equal_cpu_budget() -> Result<()> {
     for repetition in 1..=3 {
         for clients in [1, 4] {
             let mut digest = None;
-            let mut arms = [
-                (Mode::Md, &upstream, "vanilla"),
-                (Mode::SpdkService, &patched, "spdk-aio"),
-            ];
-            if (repetition + u32::from(clients == 4)) % 2 == 0 {
-                arms.reverse();
+            let mut order = arms.clone();
+            order.rotate_left((repetition - 1) % arms.len());
+            if clients == 4 {
+                order.reverse();
             }
-            for (mode, config, label) in arms {
+            for (mode, config, label, service_bin, cached) in order {
+                let mut opts =
+                    Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
+                opts.work_root.clone_from(&work);
+                opts.ipc_root = Some("/dev/shm".into());
+                opts.shared_buffers_mib = 8;
+                if let Some(service_bin) = service_bin {
+                    opts.service.clone_from(service_bin);
+                }
                 let dir = out.join(format!("{repetition}-{clients}-{label}"));
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
+                f.ocf_wt = cached;
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
@@ -231,35 +350,15 @@ fn equal_cpu_budget() -> Result<()> {
                 drop(db);
                 f.restart_pg(&stop)?;
                 let mut db = f.connect()?;
-                let (postmaster, service) = f.process_ids()?;
-                let backend: i32 = db.query_one("SELECT pg_backend_pid()", &[])?.get(0);
-                for pid in [postmaster, backend.try_into()?] {
-                    ensure!(cpus(&affinity(pid)?)? == server, "PostgreSQL mask differs");
-                }
-                let mut service_threads = vec![];
-                if let Some(pid) = service {
-                    for task in fs::read_dir(format!("/proc/{pid}/task"))? {
-                        let tid: u32 = task?.file_name().to_string_lossy().parse()?;
-                        let mask = affinity(tid)?;
-                        ensure!(
-                            cpus(&mask)?.is_subset(&server),
-                            "SPDK thread {tid} escaped server budget: {mask}"
-                        );
-                        service_threads.push(json!({"tid":tid,"name":fs::read_to_string(format!("/proc/{tid}/comm"))?.trim(),"affinity":mask}));
-                    }
-                }
-                write_json(
-                    &dir.join("affinity.json"),
-                    &json!({"postmaster":affinity(postmaster)?,"backend":affinity(backend as u32)?,"service_threads":service_threads}),
-                )?;
+                record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
                 f.scan_geometry()?;
-                for (wl, n) in [
-                    ("point", 32768),
-                    ("scan", 128),
-                    ("insert", 3072),
-                    ("update", 3072),
+                for (wl, n, warmup) in [
+                    ("point", 32768, 128),
+                    ("scan", 128, 2),
+                    ("insert", 3072, 0),
+                    ("update", 3072, 0),
                 ] {
-                    let mut row = measure(&f, &dir, clients, cpu, wl, n)?;
+                    let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
                     row["clients"] = json!(clients);
                     row["repetition"] = json!(repetition);
@@ -279,8 +378,79 @@ fn equal_cpu_budget() -> Result<()> {
                 let hash: String = row.get(1);
                 ensure!(
                     digest.get_or_insert(hash.clone()) == &hash,
-                    "paired update digests differ"
+                    "update digest differs for {label} at {clients} clients, repetition {repetition}"
                 );
+                f.finish(false)?;
+                write_json(&out.join("rows.json"), &rows)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires patched PG, release file and SPDK services, taskset and a disk-backed work root"]
+fn postgres_memory_control() -> Result<()> {
+    let (server, cpu) = cpu_budget()?;
+    let config = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
+    let bin = PathBuf::from(process::text(Command::new(config).arg("--bindir"))?);
+    let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
+    let spdk = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
+    ensure!(file != spdk, "select distinct service binaries");
+    let work = path_var("PG_SPD_BENCH_WORK")?;
+    let out = PathBuf::from(env::var_os("PG_SPD_BENCH_OUTPUT").context("set PG_SPD_BENCH_OUTPUT")?);
+    fs::create_dir(&out)?;
+    let out = out.canonicalize()?;
+    preflight(&work, 512 << 20)?;
+    let stop = AtomicBool::new(false);
+    let mut rows = vec![];
+    for rep in 1..=3 {
+        let mut pools = [8, 16, 64];
+        pools.rotate_left(rep - 1);
+        for (i, mib) in pools.into_iter().enumerate() {
+            let mut arms = [(Mode::FileService, &file), (Mode::SpdkService, &spdk)];
+            if (i + rep) % 2 == 0 {
+                arms.reverse();
+            }
+            for (mode, service) in arms {
+                let mut opts =
+                    Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
+                opts.work_root.clone_from(&work);
+                opts.ipc_root = Some("/dev/shm".into());
+                opts.service.clone_from(service);
+                opts.shared_buffers_mib = 8;
+                opts.scan_combine_pages = Some(4);
+                let dir = out.join(format!("{rep}-{mib}m-{}", mode.name()));
+                fs::create_dir(&dir)?;
+                let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
+                f.provision(&opts, &stop)?;
+                let mut db = f.connect()?;
+                db.batch_execute(&format!("ALTER SYSTEM SET shared_buffers='{mib}MB'"))?;
+                db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
+                drop(db);
+                for (wl, n, warmup) in [("point", 32768, 16384), ("scan", 128, 2)] {
+                    f.restart_pg(&stop)?;
+                    record_affinity(
+                        &f,
+                        &mut f.connect()?,
+                        &dir.join(format!("{wl}-affinity.json")),
+                        &server,
+                    )?;
+                    let (geometry, shared) = f.scan_plan()?;
+                    ensure!(shared == mib * 1024 * 1024, "wrong measurement buffer pool");
+                    let mut row = measure(&f, &dir, 1, cpu, wl, n, warmup)?;
+                    row["mode"] = json!(mode.name());
+                    row["pool_mib"] = json!(mib);
+                    row["heap_pages"] = json!(geometry.heap_pages);
+                    row["rep"] = json!(rep);
+                    println!(
+                        "{} {mib} MiB #{rep} {wl}: {} TPS",
+                        mode.name(),
+                        row["transactions"]["tps"]
+                    );
+                    rows.push(row);
+                }
+                f.verify(1)?;
                 f.finish(false)?;
                 write_json(&out.join("rows.json"), &rows)?;
             }
