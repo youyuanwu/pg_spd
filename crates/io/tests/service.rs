@@ -165,9 +165,24 @@ impl Service {
     }
 
     fn start(&mut self, profile_every: u32) -> io::Result<()> {
+        self.start_with(profile_every, |_| {})
+    }
+
+    fn start_with(
+        &mut self,
+        profile_every: u32,
+        configure: impl FnOnce(&mut Command),
+    ) -> io::Result<()> {
         assert!(self.child.is_none());
         let log = File::create(self.directory.path().join("service.log"))?;
         let mut command = Command::new(&self.binary);
+        #[cfg(feature = "telemetry")]
+        for (name, _) in env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"OTEL_") {
+                command.env_remove(name);
+            }
+        }
+        configure(&mut command);
         command
             .arg("serve")
             .arg(&self.store)
@@ -869,6 +884,10 @@ mod support;
 
 #[path = "service/read_overlap.rs"]
 mod read_overlap;
+
+#[cfg(feature = "telemetry")]
+#[path = "service/telemetry.rs"]
+mod telemetry;
 
 #[cfg(target_os = "linux")]
 #[path = "service/durable_write.rs"]

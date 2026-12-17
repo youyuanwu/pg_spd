@@ -10,6 +10,7 @@ publish = false
 
 [features]
 ocf = []
+telemetry = ["pg_spd_io/telemetry", "dep:tracing"]
 
 [[test]]
 name = "ocf_replay"
@@ -23,6 +24,7 @@ pg_spd_storage.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 spdk-io.workspace = true
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

@@ -15,13 +15,23 @@ use pg_spd_storage::{file::FileBackend, store::PageStore};
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 
 fn main() -> ExitCode {
-    match file_runtime().and_then(|runtime| runtime.block_on(run())) {
+    match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pg_spd_io: {error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn start() -> io::Result<()> {
+    #[cfg(feature = "telemetry")]
+    let _telemetry = if env::args_os().nth(1).is_some_and(|arg| arg == "serve") {
+        pg_spd_io::telemetry::Telemetry::start("pg_spd_io")?
+    } else {
+        None
+    };
+    file_runtime()?.block_on(run())
 }
 
 async fn run() -> io::Result<()> {

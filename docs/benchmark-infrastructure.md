@@ -200,7 +200,7 @@ The runner records:
   separate staging allocation, reply-to-owned, owned-to-staging, and final
   scatter timings. Its `typed_exchange` excluded the last two copies. Compare
   whole chunks across schemas, not differently scoped individual stages.
-- `service-profile.json` for `spdk-service` (`backend: "spdk"`, schema 1):
+- `service-profile.json` for `spdk-service` (`backend: "spdk"`, schema 2):
   the same SIGUSR1/SIGUSR2 admission window as the file service, but only
   **reads** are timed on the service. `reads.requests` and `reads.pages`
   cover all validated read admissions in the window. `sampled`, `failed`
@@ -209,9 +209,10 @@ The runner records:
   `total` runs from admission through client notification. It includes
   `admission_to_reactor` (including scheduler waits), `reactor`,
   `reactor_to_ipc`, `loan`, `payload_copy`, `send` and `notification`.
-  Inside `reactor`, `blobstore` sums submission through completion observed
-  by the future, and `dma_copy` sums copies from DMA into the owned response.
-  These are nested wall times, not raw device latency. `payload_copy` is the
+  Schema 1 also reported nested `blobstore` and `dma_copy` timings. These
+  are no longer part of the storage API or JSON report. Use the optional
+  [OpenTelemetry](storage-service.md#opentelemetry) `blobstore.read` and
+  `dma.copy` spans for per-chunk wall times. `payload_copy` is the
   later copy into the IPC loan. No stage includes pre-admission transport
   queueing or the time until PostgreSQL actually resumes.
 - `service-profile.json` for `file-service`: sampled page jobs admitted after validation in a
@@ -308,6 +309,24 @@ transactions, not individual reads. Grouped and ungrouped TPS are not comparable
 units of SQL work; use point-read throughput and retain both labels. Grouping
 also changes transaction/statement overhead, so it is a controlled diagnostic,
 not proof that all improvement comes from one implementation detail.
+
+### OpenTelemetry overhead
+
+Keep the ordinary service profiler off when measuring the independent
+`telemetry` feature. For a local release check, three pairs of four-client
+point-read runs used the OCF service with `--poll-ipc --read-depth 4`, the
+default scale-1, 4 MiB PostgreSQL fixture, `/dev/shm` IPC, one second of
+warmup and five seconds of measurement. Both binaries received a loopback
+OTLP endpoint. The control omitted `telemetry`; the other exported all
+request metrics every two seconds and sampled 1% of traces with a one-second
+batch delay. The local receiver acknowledged HTTP requests during the run
+and decoded the protobuf bodies afterwards.
+
+All six cases passed verification (618,334 transactions). Median TPS was
+20,996 off vs 20,576 on (-2.0%); median transaction p99 was 0.387 vs
+0.398 ms. Paired TPS changes ranged from -4.6% to +4.6%. These short,
+unpinned runs do not establish a fixed overhead or cover slow collectors.
+No OTLP requests arrived from the feature-off binary.
 
 ### Sequential scans and batching
 
@@ -1589,7 +1608,7 @@ opt-in: OCF inserts lost 4.9% throughput and their p99 rose. Including the
 final checkpoint, OCF inserts took 2.81 / 2.96 s and updates 11.79 / 11.27 s.
 These measurements do not cover buffered overwrites or native NVMe.
 
-**Where the time went.** Separate `--modes spdk-service --clients 4
+**Where the time went (service schema 1).** Separate `--modes spdk-service --clients 4
 --warmup 2 --seconds 8 --profile-io-every 8 --ipc-root /dev/shm` runs used
 the same release service, with a launcher appending `--read-depth 4` and
 the selected `--ocf-wt` and `--poll-ipc` flags to `serve` only. These

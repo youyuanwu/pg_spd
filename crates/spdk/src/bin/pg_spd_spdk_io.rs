@@ -144,6 +144,12 @@ fn run() -> io::Result<()> {
     signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
     let config = store_config(cluster_id);
     let image = image(&root, mode)?;
+    #[cfg(feature = "telemetry")]
+    let _telemetry = if ipc.is_some() {
+        pg_spd_io::telemetry::Telemetry::start("pg_spd_spdk_io")?
+    } else {
+        None
+    };
     let profiling = match (every, output) {
         (None, None) => None,
         (Some(every), Some(path)) => {

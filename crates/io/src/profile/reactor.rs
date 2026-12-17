@@ -8,16 +8,13 @@ use std::{
 };
 
 use pg_spd_protocol::{Header, Operation, profile::Histogram, shm::ReplyTimings};
-use pg_spd_storage::ReadTimings;
 use serde_json::{Value, json};
 
 use super::stage_report;
 
-const STAGES: [&str; 10] = [
+const STAGES: [&str; 8] = [
     "admission_to_reactor",
     "reactor",
-    "blobstore",
-    "dma_copy",
     "reactor_to_ipc",
     "loan",
     "payload_copy",
@@ -30,7 +27,6 @@ pub(crate) struct Sample {
     admitted: Instant,
     pub started: Instant,
     pub finished: Instant,
-    pub read: ReadTimings,
 }
 
 #[derive(Default)]
@@ -88,7 +84,6 @@ impl ReactorProfile {
             admitted: now,
             started: now,
             finished: now,
-            read: ReadTimings::default(),
         })))
     }
 
@@ -111,8 +106,6 @@ impl ReactorProfile {
         let durations = [
             sample.started - sample.admitted,
             sample.finished - sample.started,
-            sample.read.transfer,
-            sample.read.copy,
             received - sample.finished,
             reply.loan,
             reply.payload_copy,
@@ -132,10 +125,10 @@ impl ReactorProfile {
             .lock()
             .map_err(|e| io::Error::other(e.to_string()))?;
         Ok(json!({
-            "schema_version": 1, "backend":"spdk", "sample_every": self.every,
+            "schema_version": 2, "backend":"spdk", "sample_every": self.every,
             "started": self.started.load(Ordering::Relaxed),
             "stopped": self.stopped.load(Ordering::Relaxed),
-            "scope":"successful sampled reads from validated IPC admission through reply notification; blobstore and dma_copy are inside reactor",
+            "scope":"successful sampled reads from validated IPC admission through reply notification",
             "reads": {
                 "requests": stats.requests, "pages": stats.pages,
                 "sampled": stats.sampled, "failed": stats.failed,
@@ -150,7 +143,6 @@ impl ReactorProfile {
 mod tests {
     use super::*;
     use pg_spd_protocol::StoreIdentity;
-    use std::time::Duration;
 
     #[test]
     fn only_sampled_reads_finish_timing_after_window_closes() -> io::Result<()> {
@@ -165,7 +157,7 @@ mod tests {
         profile.started.store(true, Ordering::Relaxed);
         assert!(profile.admit(header)?.is_none());
         header.request_id = 2;
-        let mut sample = profile.admit(header)?.expect("even read sampled");
+        let sample = profile.admit(header)?.expect("even read sampled");
         assert!(
             profile
                 .admit(Header {
@@ -177,16 +169,12 @@ mod tests {
         profile.stopped.store(true, Ordering::Relaxed);
         assert!(profile.admit(header)?.is_none());
         assert_eq!(profile.report()?["reads"]["unfinished"], 1);
-        sample.read.transfer = Duration::from_micros(3);
-        sample.read.copy = Duration::from_micros(1);
         profile.finish(*sample, Instant::now(), ReplyTimings::default(), true)?;
         let report = profile.report()?;
         let reads = &report["reads"];
         assert_eq!(reads["requests"], 2);
         assert_eq!(reads["pages"], 4);
         assert_eq!(reads["unfinished"], 0);
-        assert_eq!(reads["stages"]["blobstore"]["total_ns"], 3000);
-        assert_eq!(reads["stages"]["dma_copy"]["total_ns"], 1000);
         assert_eq!(reads["stages"]["total"]["samples"], 1);
         Ok(())
     }

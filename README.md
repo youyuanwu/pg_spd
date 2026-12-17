@@ -69,6 +69,9 @@ Declare dependency versions and paths in `[workspace.dependencies]` and inherit
 them with `workspace = true` in each crate. Use `-p pg_spd_spdk` to select the
 SPDK crate, or `--workspace` to include it alongside the default members.
 
+Both storage executables have an optional [OpenTelemetry exporter](docs/storage-service.md#opentelemetry).
+It is compiled out by default and does not run in PostgreSQL.
+
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,
 Neon-inspired callback-registration patch and a synchronous AIO completion

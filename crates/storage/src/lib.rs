@@ -3,7 +3,7 @@
 //! The shared engine owns relation mapping, logical EOF, initialization, and
 //! lifecycle metadata. Physical backends own capacity and durability barriers.
 
-use std::{future::Future, io, time::Duration};
+use std::{future::Future, io};
 
 pub mod file;
 pub mod store;
@@ -37,12 +37,6 @@ pub trait PreparedStorageBackend: StorageBackendOps {
     fn prepare_io(&mut self, id: ObjectId, offset: u64, operation: PageIo) -> io::Result<Self::Io>;
 }
 
-#[derive(Default)]
-pub struct ReadTimings {
-    pub transfer: Duration,
-    pub copy: Duration,
-}
-
 /// Concurrent I/O on open objects. The caller checks that each whole request
 /// fits the existing object and orders overlapping ranges involving a write.
 /// Lifecycle changes and barriers require exclusive access.
@@ -52,16 +46,6 @@ pub trait SharedIoBackend: StorageBackendOps {
         id: ObjectId,
         offset: u64,
         buffer: &mut [u8],
-    ) -> impl Future<Output = io::Result<()>> {
-        self.read_open_at_with_timings(id, offset, buffer, None)
-    }
-
-    fn read_open_at_with_timings(
-        &self,
-        id: ObjectId,
-        offset: u64,
-        buffer: &mut [u8],
-        timings: Option<&mut ReadTimings>,
     ) -> impl Future<Output = io::Result<()>>;
 
     /// Alignment required to overwrite without a read-modify-write.

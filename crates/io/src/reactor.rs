@@ -22,6 +22,8 @@ struct Message {
     slot: usize,
     frame: Frame,
     sample: Option<Box<Sample>>,
+    #[cfg(feature = "telemetry")]
+    span: tracing::Span,
 }
 
 #[derive(Clone, Copy)]
@@ -284,7 +286,7 @@ async fn page_io(store: &PageStore<impl SharedIoBackend>, mut job: Message) -> M
     }
     let request = job.frame.header;
     let relation = request.relation.expect("validated page operation");
-    let result = async {
+    let operation = async {
         if request.operation == Operation::BufferedWrite {
             store
                 .write_pages_buffered_shared(relation, request.block, &job.frame.payload)
@@ -293,16 +295,13 @@ async fn page_io(store: &PageStore<impl SharedIoBackend>, mut job: Message) -> M
         }
         let mut pages = vec![0; request.identity.page_bytes(request.count)?];
         store
-            .read_pages_shared_with_timings(
-                relation,
-                request.block,
-                &mut pages,
-                job.sample.as_mut().map(|s| &mut s.read),
-            )
+            .read_pages_shared(relation, request.block, &mut pages)
             .await?;
         Ok((request.count, pages))
-    }
-    .await;
+    };
+    #[cfg(feature = "telemetry")]
+    let operation = tracing::Instrument::instrument(operation, job.span.clone());
+    let result = operation.await;
     job.frame = match result {
         Ok((count, payload)) => Frame {
             header: request.response(Status::Ok, count, payload.len()),
@@ -336,7 +335,8 @@ async fn receive(
             )
         }?)
     };
-    let mut slots: Vec<Option<shm::Request>> = (0..submit.max_capacity()).map(|_| None).collect();
+    let mut slots: Vec<Option<crate::Admitted<shm::Request>>> =
+        (0..submit.max_capacity()).map(|_| None).collect();
     let mut cleanup = Instant::now();
     loop {
         if Instant::now() >= cleanup {
@@ -365,9 +365,11 @@ async fn receive(
             if let Some(error) =
                 request_error(frame.header, server.targets_this_server(&request), identity)
             {
-                respond(server, &request, &error);
+                let request = crate::Admitted::new(request, frame.header);
+                respond(server, &request, &error, None);
                 continue;
             }
+            let request = crate::Admitted::new(request, frame.header);
             let sample = profile
                 .map(|p| p.admit(frame.header))
                 .transpose()?
@@ -377,6 +379,8 @@ async fn receive(
                     slot,
                     frame,
                     sample,
+                    #[cfg(feature = "telemetry")]
+                    span: request.span(),
                 })
                 .map_err(|e| io::Error::other(format!("submitting reactor request: {e}")))?;
             *loan = Some(request);
@@ -415,6 +419,7 @@ async fn receive(
             slot,
             frame,
             sample,
+            ..
         } = reply.ok_or_else(|| io::Error::other("storage owner stopped"))?;
         let request = slots
             .get_mut(slot)
@@ -423,26 +428,33 @@ async fn receive(
         if let Some(sample) = sample {
             let received = Instant::now();
             let mut timings = shm::ReplyTimings::default();
-            let result = server.respond_with_timings(&request, &frame, Some(&mut timings));
+            let delivered = respond(server, &request, &frame, Some(&mut timings));
             profile.expect("sampled request").finish(
                 *sample,
                 received,
                 timings,
-                result.is_ok() && frame.header.status == Status::Ok,
+                delivered && frame.header.status == Status::Ok,
             )?;
-            if let Err(e) = result {
-                eprintln!("pg_spd_spdk_io: completion not delivered: {e}");
-            }
         } else {
-            respond(server, &request, &frame);
+            respond(server, &request, &frame, None);
         }
     }
 }
 
-fn respond(server: &shm::Server, request: &shm::Request, reply: &Frame) {
-    if let Err(e) = server.respond(request, reply) {
+fn respond(
+    server: &shm::Server,
+    request: &crate::Admitted<shm::Request>,
+    reply: &Frame,
+    timings: Option<&mut shm::ReplyTimings>,
+) -> bool {
+    let result = server.respond_with_timings(&request.loan, reply, timings);
+    #[cfg(feature = "telemetry")]
+    request.finish(reply.header.status, result.is_ok());
+    if let Err(e) = result {
         eprintln!("pg_spd_spdk_io: completion not delivered: {e}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -458,6 +470,8 @@ mod tests {
             slot,
             frame,
             sample: None,
+            #[cfg(feature = "telemetry")]
+            span: tracing::Span::none(),
         }
     }
 
