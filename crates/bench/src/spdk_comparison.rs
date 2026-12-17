@@ -250,10 +250,17 @@ fn read_depth() -> Result<()> {
     compare_services(Comparison::ReadDepth)
 }
 
+#[test]
+#[ignore = "requires patched PG and a release OCF-enabled SPDK service with --poll-ipc"]
+fn poll_ipc() -> Result<()> {
+    compare_services(Comparison::Polling)
+}
+
 enum Comparison {
     Backends,
     Cache,
     ReadDepth,
+    Polling,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
@@ -333,8 +340,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
     let mut rows = vec![];
-    let depth_probe = matches!(comparison, Comparison::ReadDepth);
-    let client_counts: &[u32] = if depth_probe { &[4] } else { &[1, 4] };
+    let client_counts: &[u32] = match comparison {
+        Comparison::ReadDepth | Comparison::Polling => &[4],
+        _ => &[1, 4],
+    };
     for repetition in 1..=3 {
         for &clients in client_counts {
             let mut digest = None;
@@ -343,13 +352,17 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             if clients == 4 {
                 order.reverse();
             }
-            let mut depths = [Some(1), Some(2), Some(4)];
-            depths.rotate_left(repetition - 1);
-            let depths: &[Option<usize>] = if depth_probe { &depths } else { &[None] };
+            let mut settings = match comparison {
+                Comparison::ReadDepth => vec![(Some(1), false), (Some(2), false), (Some(4), false)],
+                Comparison::Polling => vec![(Some(4), false), (Some(4), true)],
+                _ => vec![(None, false)],
+            };
+            let shift = (repetition - 1) % settings.len();
+            settings.rotate_left(shift);
             let cases = order
                 .into_iter()
-                .flat_map(|arm| depths.iter().map(move |&depth| (arm, depth)));
-            for ((mode, config, label, service_bin, cached), depth) in cases {
+                .flat_map(|arm| settings.iter().map(move |&setting| (arm, setting)));
+            for ((mode, config, label, service_bin, cached), (depth, poll_ipc)) in cases {
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -359,6 +372,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     opts.service.clone_from(service_bin);
                 }
                 let case = match depth {
+                    Some(n) if poll_ipc => format!("{label}-d{n}-poll"),
                     Some(n) => format!("{label}-d{n}"),
                     None => label.to_owned(),
                 };
@@ -368,6 +382,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
                 f.ocf_wt = cached;
                 f.spdk_depth = depth.map(pg_spd_io::ReactorDepth::Reads);
+                f.poll_ipc = poll_ipc;
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
@@ -387,6 +402,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     row["backend"] = json!(label);
                     if let Some(depth) = depth {
                         row["read_depth"] = json!(depth);
+                    }
+                    if matches!(comparison, Comparison::Polling) {
+                        row["poll_ipc"] = json!(poll_ipc);
                     }
                     row["clients"] = json!(clients);
                     row["repetition"] = json!(repetition);

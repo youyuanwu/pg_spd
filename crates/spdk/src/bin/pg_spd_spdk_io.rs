@@ -13,12 +13,15 @@ use std::{
     },
 };
 
-use pg_spd_io::{ReactorDepth, ReactorOwner, ServerOptions, store_config, with_reactor_service};
+use pg_spd_io::{
+    ReactorDepth, ReactorOwner, ServerOptions, profile::reactor::ReactorProfile, store_config,
+    with_reactor_service,
+};
 use pg_spd_protocol::shm;
 use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
 use pg_spd_storage::store::PageStore;
 use serde_json::json;
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 use spdk_io::SpdkApp;
 
 // Register the file bdev's configuration method in the SPDK app.
@@ -31,7 +34,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] (depth: 1, 2 or 4)",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] [--poll-ipc] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
     )
 }
 
@@ -91,6 +94,9 @@ fn run() -> io::Result<()> {
     let mut max_clients = None;
     let mut depth = None;
     let mut cached = false;
+    let mut poll_ipc = false;
+    let mut every = None;
+    let mut output = None;
     while let Some(flag) = args.next() {
         if ipc.is_none() {
             return Err(usage());
@@ -116,6 +122,17 @@ fn run() -> io::Result<()> {
                 });
             }
             Some("--ocf-wt") if !cached => cached = true,
+            Some("--poll-ipc") if !poll_ipc => poll_ipc = true,
+            Some("--profile-every") if every.is_none() => {
+                every = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse().ok())
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--profile-output") if output.is_none() => {
+                output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
+            }
             _ => return Err(usage()),
         }
     }
@@ -127,6 +144,16 @@ fn run() -> io::Result<()> {
     signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
     let config = store_config(cluster_id);
     let image = image(&root, mode)?;
+    let profiling = match (every, output) {
+        (None, None) => None,
+        (Some(every), Some(path)) => {
+            let profile = Arc::new(ReactorProfile::new(every)?);
+            signal_hook::flag::register(SIGUSR1, profile.started.clone())?;
+            signal_hook::flag::register(SIGUSR2, profile.stopped.clone())?;
+            Some((profile, fs::File::create_new(path)?))
+        }
+        _ => return Err(usage()),
+    };
     let rpc = root.join("spdk.sock");
     let mut commands = vec![json!({
         "method":"bdev_aio_create","params":{"name":DEVICE,"filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}
@@ -166,13 +193,28 @@ fn run() -> io::Result<()> {
         result_rx.try_recv().map_err(io::Error::other)?
     };
     if let Some(ipc) = ipc {
-        with_reactor_service(
+        let outcome = with_reactor_service(
             ipc,
             options,
             depth.unwrap_or(ReactorDepth::Reads(1)),
+            poll_ipc,
+            profiling.as_ref().map(|(profile, _)| profile.clone()),
             move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),
-        )?;
+        );
+        if let Some((profile, output)) = profiling {
+            let mut report = profile.report()?;
+            report["status"] = json!(if outcome.is_ok() { "ok" } else { "failed" });
+            if let Err(error) = serde_json::to_writer_pretty(output, &report) {
+                if let Err(service_error) = &outcome {
+                    eprintln!(
+                        "pg_spd_spdk_io: service failed before profile output: {service_error}"
+                    );
+                }
+                return Err(error.into());
+            }
+        }
+        outcome?;
     } else {
         start(None)?;
         println!("pg_spd_spdk_io: initialized cluster {cluster_id}");

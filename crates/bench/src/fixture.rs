@@ -41,6 +41,8 @@ pub struct Fixture {
     pub ocf_wt: bool,
     #[cfg(test)]
     pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
+    #[cfg(test)]
+    pub poll_ipc: bool,
 }
 
 impl Fixture {
@@ -78,6 +80,8 @@ impl Fixture {
             ocf_wt: false,
             #[cfg(test)]
             spdk_depth: None,
+            #[cfg(test)]
+            poll_ipc: false,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -330,7 +334,7 @@ impl Fixture {
 
     pub fn signal_profile(&self, start: bool) -> Result<()> {
         ensure!(
-            self.profile_io_every > 0 && self.mode == Mode::FileService,
+            self.profile_io_every > 0 && self.mode.service(),
             "service profiling is disabled"
         );
         let pid = self
@@ -428,6 +432,10 @@ impl Fixture {
             command.arg("--ocf-wt");
         }
         #[cfg(test)]
+        if self.poll_ipc {
+            command.arg("--poll-ipc");
+        }
+        #[cfg(test)]
         let expected_depth = self.spdk_depth.map(|mode| {
             let (flag, name, depth) = match mode {
                 pg_spd_io::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
@@ -487,6 +495,13 @@ impl Fixture {
                         "service did not confirm {depth}: {_ready}"
                     );
                 }
+                #[cfg(test)]
+                if self.poll_ipc {
+                    ensure!(
+                        _ready.contains("poll_ipc=true,"),
+                        "service did not confirm IPC polling: {_ready}"
+                    );
+                }
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "service readiness timeout");
@@ -521,7 +536,7 @@ impl Fixture {
             serde_json::from_str(&raw)?
         };
         snapshot.insert("smgr".into(), smgr);
-        if self.mode == Mode::FileService && self.profile_io_every > 0 {
+        if self.mode.service() && self.profile_io_every > 0 {
             let raw: String = client
                 .query_one("SELECT json_agg(s)::text FROM pg_spd_io_profile() s", &[])?
                 .get(0);
@@ -665,7 +680,7 @@ impl Fixture {
             self.service = None;
             ensure!(status.success(), "service shutdown failed: {status}");
         }
-        if !preserve && self.mode == Mode::FileService && self.profile_io_every > 0 {
+        if !preserve && self.mode.service() && self.profile_io_every > 0 {
             let report: Value =
                 serde_json::from_slice(&fs::read(self.output.join("service-profile.json"))?)?;
             ensure!(
@@ -675,7 +690,7 @@ impl Fixture {
             if self.workload == Workload::SeqScan {
                 ensure!(
                     report["reads"]["requests"].as_u64().context(
-                        "missing service read admissions; use a matching pg_spd_io binary"
+                        "missing service read admissions; use a matching service binary"
                     )? > 0,
                     "no reads admitted during profiled scan"
                 );

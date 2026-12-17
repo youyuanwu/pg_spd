@@ -7,9 +7,11 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
     io::{self, ErrorKind},
+    time::Instant,
 };
 
-use pg_spd_storage::{ObjectId, SharedIoBackend, StorageBackendOps};
+use pg_spd_protocol::profile::timed;
+use pg_spd_storage::{ObjectId, ReadTimings, SharedIoBackend, StorageBackendOps};
 use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, BufResult, DmaBuf, SpdkThread};
 
 const BOUNCE: usize = 128 * 1024;
@@ -348,7 +350,13 @@ impl<'a> SpdkBackend<'a> {
 }
 
 impl SharedIoBackend for SpdkBackend<'_> {
-    async fn read_open_at(&self, id: ObjectId, offset: u64, data: &mut [u8]) -> io::Result<()> {
+    async fn read_open_at_with_timings(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        data: &mut [u8],
+        mut timings: Option<&mut ReadTimings>,
+    ) -> io::Result<()> {
         let native = self.lookup(id)?;
         offset
             .checked_add(data.len() as u64)
@@ -357,9 +365,15 @@ impl SharedIoBackend for SpdkBackend<'_> {
         let mut copied = 0;
         while copied < data.len() {
             let chunk = self.chunk(offset + copied as u64, data.len() - copied);
+            let started = timings.as_ref().map(|_| Instant::now());
             bounce = self.transfer_chunk(native, &chunk, bounce, false).await?;
-            data[copied..copied + chunk.bytes]
-                .copy_from_slice(&bounce.as_slice()[chunk.start..chunk.start + chunk.bytes]);
+            if let Some((t, start)) = timings.as_deref_mut().zip(started) {
+                t.transfer += start.elapsed();
+            }
+            timed(timings.as_deref_mut().map(|t| &mut t.copy), || {
+                data[copied..copied + chunk.bytes]
+                    .copy_from_slice(&bounce.as_slice()[chunk.start..chunk.start + chunk.bytes]);
+            });
             copied += chunk.bytes;
         }
         self.buffers.borrow_mut().push(bounce);

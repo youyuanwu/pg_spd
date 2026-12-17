@@ -200,7 +200,21 @@ The runner records:
   separate staging allocation, reply-to-owned, owned-to-staging, and final
   scatter timings. Its `typed_exchange` excluded the last two copies. Compare
   whole chunks across schemas, not differently scoped individual stages.
-- `service-profile.json`: sampled page jobs admitted after validation in a
+- `service-profile.json` for `spdk-service` (`backend: "spdk"`, schema 1):
+  the same SIGUSR1/SIGUSR2 admission window as the file service, but only
+  **reads** are timed on the service. `reads.requests` and `reads.pages`
+  cover all validated read admissions in the window. `sampled`, `failed`
+  and `unfinished` account for selected requests, including those finishing
+  after SIGUSR2. Only successful replies contribute to `reads.stages`.
+  `total` runs from admission through client notification. It includes
+  `admission_to_reactor` (including scheduler waits), `reactor`,
+  `reactor_to_ipc`, `loan`, `payload_copy`, `send` and `notification`.
+  Inside `reactor`, `blobstore` sums submission through completion observed
+  by the future, and `dma_copy` sums copies from DMA into the owned response.
+  These are nested wall times, not raw device latency. `payload_copy` is the
+  later copy into the IPC loan. No stage includes pre-admission transport
+  queueing or the time until PostgreSQL actually resumes.
+- `service-profile.json` for `file-service`: sampled page jobs admitted after validation in a
   one-shot profiling window. The runner sends SIGUSR1 to its own service after
   warmup and SIGUSR2 after measurement. Queue, preparation, blocking-worker queue,
   owned file-job execution, completion/reply attempt, and total are recorded.
@@ -1538,6 +1552,63 @@ depth four slowed OCF point reads in all three repetitions. In the second
 depth-four AIO run, point reads fell to 3,804 TPS and four simultaneous
 scans took about 2.33 s each. That run is included; the cause of the stall
 is unknown. These file-backed results do not predict native NVMe behavior.
+
+##### Polling IPC on the SPDK reactor
+
+Using the same equal-CPU environment and OCF-linked release binary as the
+read-depth probe, set a fresh `PG_SPD_BENCH_OUTPUT` and run:
+
+```sh
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::poll_ipc \
+  -- --exact --ignored --nocapture
+```
+
+This compares the default separate IPC thread with `serve --poll-ipc` on
+the same binary. Both use `--read-depth 4`, four clients, 8 MiB shared
+buffers and durable writes. The middle repetition reverses the order.
+On the ext4 SPDK 26.09 fixture with server CPUs `0,2` and pgbench on `3`,
+all 48 unprofiled windows succeeded (468,480 transactions); all 12 fixtures
+reconciled after PostgreSQL restart. Affinity reports confirmed the IPC
+thread was absent only in polling mode. Medians of three runs per arm:
+
+| Device | Workload | TPS threaded / polled | p99 ms threaded / polled |
+|---|---|---:|---:|
+| AIO | Point read | 5,461 / 5,460 | 1.92 / 2.02 |
+| AIO | Whole-heap scan | 14.85 / 14.88 | 412.81 / 402.58 |
+| AIO | Insert | 1,267 / 1,236 | 17.22 / 18.44 |
+| AIO | Update | 372 / 382 | 50.30 / 49.02 |
+| OCF WT | Point read | 11,450 / 15,903 | 1.25 / 0.58 |
+| OCF WT | Whole-heap scan | 96.33 / 110.35 | 64.53 / 47.97 |
+| OCF WT | Insert | 1,280 / 1,217 | 13.87 / 20.98 |
+| OCF WT | Update | 386 / 409 | 48.80 / 49.15 |
+
+Polling improved OCF point throughput by 38.9% and scans by 14.6%, with
+gains in every pair. Plain AIO reads were effectively flat. Keep polling
+opt-in: OCF inserts lost 4.9% throughput and their p99 rose. Including the
+final checkpoint, OCF inserts took 2.81 / 2.96 s and updates 11.79 / 11.27 s.
+These measurements do not cover buffered overwrites or native NVMe.
+
+**Where the time went.** Separate `--modes spdk-service --clients 4
+--warmup 2 --seconds 8 --profile-io-every 8 --ipc-root /dev/shm` runs used
+the same release service, with a launcher appending `--read-depth 4` and
+the selected `--ocf-wt` and `--poll-ipc` flags to `serve` only. These
+diagnostics were unpinned, with the runner's default 4 MiB point pool and
+`--scan-buffers-mib 8` for scans. They explain costs, not the throughput
+comparison above. Mean microseconds per sampled read, threaded / polled:
+
+| Device and workload | Client exchange | Service total | Blobstore | Reactor to IPC |
+|---|---:|---:|---:|---:|
+| AIO point | 1,219 / 1,213 | 1,155 / 1,161 | 1,119 / 1,144 | 14.65 / 0.87 |
+| AIO scan | 1,217 / 1,252 | 1,122 / 1,180 | 1,072 / 1,158 | 25.48 / 0.98 |
+| OCF point | 129.96 / 87.84 | 43.79 / 27.55 | 11.47 / 10.65 | 18.35 / 3.40 |
+| OCF scan | 99.78 / 74.99 | 38.61 / 29.91 | 11.81 / 12.76 | 11.98 / 0.88 |
+
+For OCF point reads, the service's two payload copies together averaged
+0.75 / 0.41 us. The client owner-token check alone averaged 31.55 / 30.96 us.
+The check still runs before every send. Client waiting overlaps service
+execution; do not sum these columns or attribute the entire exchange change
+to a single stage.
 
 #### Isolating transport with a matched request replay
 

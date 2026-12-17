@@ -80,9 +80,19 @@ page ranges. The scheduler checks the complete range against both active
 and earlier queued requests, so a read cannot pass a waiting overwrite of
 the same page. Independent requests can still pass that waiter.
 
-The IPC thread binds only after store recovery. It holds no more request
-loans than the selected depth, sending only owned frames and slot numbers to
-the reactor. Replies can complete out of order through their original loans.
+**Optional reactor polling.** By default a separate IPC thread waits on
+notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
+instead polls iceoryx2 on the existing SPDK reactor, without another polling
+thread. The frontend yields to storage and native completion processing
+when no reply is ready. This avoids waking a separate thread per completion,
+but IPC work including periodic node cleanup now competes with storage on
+one core. Client notifications, liveness checks and the wire format do not
+change. See the [measured tradeoffs](benchmark-infrastructure.md#polling-ipc-on-the-spdk-reactor).
+
+In either mode the IPC frontend binds only after store recovery. It holds no
+more request loans than the selected depth. Only owned frames, slot numbers
+and optional timing data reach the scheduler, not the loans themselves.
+Replies can complete out of order through their original loans.
 Other clients can queue at the shared-memory endpoint. Every operation outside
 the selected group, including `Write`, `Sync`, growth and lifecycle changes,
 drains preceding work and executes alone before later requests can start.
@@ -94,7 +104,9 @@ The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
 admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
-File-specific parallel reads, file workers and profiling options do not apply.
+File-specific workers, tracing and capture options do not apply. SPDK supports
+the same `serve --profile-every N --profile-output NEW_FILE` signals as the
+file service, with a [read-specific report](benchmark-infrastructure.md#optional-steady-state-profiling).
 
 To run the PostgreSQL lifecycle/WAL recovery case with the installed extension
 and repo-local PG19, use the absolute path of the binary just built:

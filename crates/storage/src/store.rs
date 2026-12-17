@@ -541,10 +541,21 @@ impl<B: SharedIoBackend> PageStore<B> {
         block: u32,
         buffer: &mut [u8],
     ) -> io::Result<()> {
+        self.read_pages_shared_with_timings(relation, block, buffer, None)
+            .await
+    }
+
+    pub async fn read_pages_shared_with_timings(
+        &self,
+        relation: RelationId,
+        block: u32,
+        buffer: &mut [u8],
+        timings: Option<&mut crate::ReadTimings>,
+    ) -> io::Result<()> {
         self.require_idle()?;
         let object = self.existing_range(relation, block, buffer.len())?;
         self.backend
-            .read_open_at(object, self.byte_offset(block), buffer)
+            .read_open_at_with_timings(object, self.byte_offset(block), buffer, timings)
             .await
     }
 
