@@ -1448,6 +1448,61 @@ updates took 11.70 / 11.09 s (plain / WT). The cache helps this fitting read
 working set; it does not eliminate per-write durability costs or establish a
 gain on cold misses or native NVMe.
 
+##### SPDK service read depth
+
+Use the same equal-CPU environment and OCF-linked release service as the
+write-through comparison, with a fresh `PG_SPD_BENCH_OUTPUT` directory:
+
+```sh
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::read_depth \
+  -- --exact --ignored --nocapture
+```
+
+This varies only the [service read depth](storage-service.md#spdk-file-backed-service)
+within each device configuration. Four clients can keep up to four requests
+outstanding; one client cannot exercise overlap. In each of three repetitions
+the probe alternates which device runs first and rotates depths `1,2,4` so
+each depth occupies each position once per device. It checks the depth in
+the service readiness line and records `read_depth` in `rows.json`. This is
+an admission limit, **not** measured device queue depth.
+
+Each arm starts a fresh scale-1 fixture with 8 MiB shared buffers and runs
+the same fixed SQL work as the equal-CPU comparison. Writes remain exclusive
+and durable. Each write window ends with a separately timed checkpoint.
+The probe checks inserts and balances after PostgreSQL restart and compares
+account digests across all six arms of each repetition.
+
+With service `533da55`, binding `a7c55c0`, SPDK 26.09 and the same ext4 VM
+placement (server CPUs `0,2`, pgbench `3`), all 72 windows completed:
+702,720 measured transactions, zero failures, and all 18 fixtures reconciled.
+The account heap was 1,640 pages in every arm. Entries are medians of three
+runs at each depth; p99 is the median of the three transaction p99s.
+
+| Device | Workload | TPS at depth 1 / 2 / 4 | p99 ms at depth 1 / 2 / 4 |
+|---|---|---:|---:|
+| AIO | Point read | 5,216 / 5,005 / 5,416 | 3.16 / 5.35 / 2.18 |
+| AIO | Whole-heap scan | 14.85 / 14.98 / 14.59 | 411 / 407 / 426 |
+| AIO | Insert | 1,347 / 1,322 / 1,306 | 17.19 / 18.98 / 13.38 |
+| AIO | Update | 353 / 394 / 390 | 61.30 / 46.17 / 52.36 |
+| OCF WT | Point read | 11,628 / 11,847 / 11,241 | 1.19 / 1.21 / 1.26 |
+| OCF WT | Whole-heap scan | 98.73 / 96.73 / 97.95 | 63.99 / 67.65 / 77.19 |
+| OCF WT | Insert | 1,190 / 1,214 / 1,300 | 18.52 / 13.04 / 15.63 |
+| OCF WT | Update | 378 / 408 / 417 | 48.76 / 43.17 / 44.23 |
+
+At depth four update TPS rose about 10% on both devices and exceeded depth
+one in each repetition. Including the final checkpoint reduced the advantage:
+median elapsed time at depths 1 / 2 / 4 was **12.06 / 11.62 / 11.43 s** on
+AIO and **11.76 / 11.34 / 11.12 s** on OCF. This comparison changes IPC
+admission as well as read execution. In particular, inserts issued **no**
+routed page reads, so their differences cannot be credited to read overlap.
+
+Keep depth one as the default. Scans did not consistently improve, and
+depth four slowed OCF point reads in all three repetitions. In the second
+depth-four AIO run, point reads fell to 3,804 TPS and four simultaneous
+scans took about 2.33 s each. That run is included; the cause of the stall
+is unknown. These file-backed results do not predict native NVMe behavior.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

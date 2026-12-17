@@ -39,6 +39,7 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
+    pub spdk_read_depth: Option<u32>,
 }
 
 impl Fixture {
@@ -74,6 +75,7 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            spdk_read_depth: None,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -423,6 +425,9 @@ impl Fixture {
         if self.ocf_wt {
             command.arg("--ocf-wt");
         }
+        if let Some(depth) = self.spdk_read_depth {
+            command.arg("--read-depth").arg(depth.to_string());
+        }
         if self.scoped_growth_sync {
             command.arg("--scoped-growth-sync");
         }
@@ -454,7 +459,7 @@ impl Fixture {
                 "service exited; see service.log"
             );
             let log = fs::read_to_string(self.output.join("service.log"))?;
-            if let Some((service, _)) = log
+            if let Some((service, ready)) = log
                 .lines()
                 .find_map(|s| s.split_once(": shared-memory service ready "))
             {
@@ -467,6 +472,12 @@ impl Fixture {
                     service == expected,
                     "expected {expected}, but {service} reported ready"
                 );
+                if let Some(depth) = self.spdk_read_depth {
+                    ensure!(
+                        ready.ends_with(&format!("read_depth={depth})")),
+                        "service did not confirm read depth {depth}: {ready}"
+                    );
+                }
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "service readiness timeout");

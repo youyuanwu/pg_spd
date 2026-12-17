@@ -235,22 +235,32 @@ fn record_affinity(
 #[test]
 #[ignore = "requires vanilla and patched PG installs, release file and SPDK services, taskset and a disk-backed work root"]
 fn equal_cpu_budget() -> Result<()> {
-    compare_services(false)
+    compare_services(Comparison::Backends)
 }
 
 #[test]
 #[ignore = "requires patched PG and a release OCF-enabled service"]
 fn ocf_write_through() -> Result<()> {
-    compare_services(true)
+    compare_services(Comparison::Cache)
 }
 
-fn compare_services(ocf: bool) -> Result<()> {
+#[test]
+#[ignore = "requires patched PG and a release OCF-enabled SPDK service with --read-depth"]
+fn read_depth() -> Result<()> {
+    compare_services(Comparison::ReadDepth)
+}
+
+enum Comparison {
+    Backends,
+    Cache,
+    ReadDepth,
+}
+
+fn compare_services(comparison: Comparison) -> Result<()> {
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
-    let controls = if ocf {
-        None
-    } else {
+    let controls = if matches!(comparison, Comparison::Backends) {
         let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
         let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
         ensure!(
@@ -262,6 +272,8 @@ fn compare_services(ocf: bool) -> Result<()> {
             "select distinct SPDK and file service executables"
         );
         Some((upstream, file))
+    } else {
+        None
     };
     let work = path_var("PG_SPD_BENCH_WORK")?;
     let out = PathBuf::from(env::var_os("PG_SPD_BENCH_OUTPUT").context("set PG_SPD_BENCH_OUTPUT")?);
@@ -294,7 +306,7 @@ fn compare_services(ocf: bool) -> Result<()> {
         Some(&spdk_service),
         false,
     ));
-    if ocf {
+    if controls.is_none() {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -321,15 +333,23 @@ fn compare_services(ocf: bool) -> Result<()> {
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
     let mut rows = vec![];
+    let depth_probe = matches!(comparison, Comparison::ReadDepth);
+    let client_counts: &[u32] = if depth_probe { &[4] } else { &[1, 4] };
     for repetition in 1..=3 {
-        for clients in [1, 4] {
+        for &clients in client_counts {
             let mut digest = None;
             let mut order = arms.clone();
             order.rotate_left((repetition - 1) % arms.len());
             if clients == 4 {
                 order.reverse();
             }
-            for (mode, config, label, service_bin, cached) in order {
+            let mut depths = [Some(1), Some(2), Some(4)];
+            depths.rotate_left(repetition - 1);
+            let depths: &[Option<u32>] = if depth_probe { &depths } else { &[None] };
+            let cases = order
+                .into_iter()
+                .flat_map(|arm| depths.iter().map(move |&depth| (arm, depth)));
+            for ((mode, config, label, service_bin, cached), depth) in cases {
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -338,11 +358,16 @@ fn compare_services(ocf: bool) -> Result<()> {
                 if let Some(service_bin) = service_bin {
                     opts.service.clone_from(service_bin);
                 }
-                let dir = out.join(format!("{repetition}-{clients}-{label}"));
+                let case = match depth {
+                    Some(n) => format!("{label}-d{n}"),
+                    None => label.to_owned(),
+                };
+                let dir = out.join(format!("{repetition}-{clients}-{case}"));
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
                 f.ocf_wt = cached;
+                f.spdk_read_depth = depth;
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
@@ -360,11 +385,14 @@ fn compare_services(ocf: bool) -> Result<()> {
                 ] {
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
+                    if let Some(depth) = depth {
+                        row["read_depth"] = json!(depth);
+                    }
                     row["clients"] = json!(clients);
                     row["repetition"] = json!(repetition);
                     println!(
-                        "{label} c{clients} #{repetition} {wl}: {} TPS",
-                        row["transactions"]["tps"]
+                        "{case} c{clients} #{repetition} {wl}: {} TPS, p99 {} ms",
+                        row["transactions"]["tps"], row["transactions"]["p99_ms"]
                     );
                     rows.push(row);
                 }
@@ -378,7 +406,7 @@ fn compare_services(ocf: bool) -> Result<()> {
                 let hash: String = row.get(1);
                 ensure!(
                     digest.get_or_insert(hash.clone()) == &hash,
-                    "update digest differs for {label} at {clients} clients, repetition {repetition}"
+                    "update digest differs for {case} at {clients} clients, repetition {repetition}"
                 );
                 f.finish(false)?;
                 write_json(&out.join("rows.json"), &rows)?;
