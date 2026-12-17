@@ -9,7 +9,7 @@ use std::{
 };
 
 use pg_spd_storage::{ObjectId, StorageBackendOps};
-use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, DmaBuf, SpdkThread};
+use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, BufResult, DmaBuf, SpdkThread};
 
 const BOUNCE: usize = 128 * 1024;
 const COUNT: &std::ffi::CStr = c"pg_spd.slots";
@@ -261,14 +261,19 @@ impl<'a> SpdkBackend<'a> {
             let pos = offset + copied as u64;
             let start = (pos % unit as u64) as usize;
             let bytes = (BOUNCE - start).min(len - copied);
-            let units = (start + bytes).div_ceil(unit);
-            let aligned = pos / unit as u64;
-            if matches!(buf, Buffer::Read(_)) || start != 0 || !bytes.is_multiple_of(unit) {
-                bounce = self
+            let transfer_len = (start + bytes).next_multiple_of(unit);
+            let aligned = pos - start as u64;
+            if matches!(buf, Buffer::Read(_)) || transfer_len != bytes {
+                let BufResult(result, range) = self
                     .blob(native)
                     .await?
-                    .read(aligned, units as u64, bounce)?
-                    .await?;
+                    .read_at(bounce.slice(..transfer_len), aligned)
+                    .await;
+                bounce = range.into_inner();
+                if let Err(e) = result {
+                    self.bounce = Some(bounce);
+                    return Err(e.into());
+                }
             }
             let slice = &mut bounce.as_mut_slice()[start..start + bytes];
             match &mut buf {
@@ -277,11 +282,13 @@ impl<'a> SpdkBackend<'a> {
                     slice.copy_from_slice(&input[copied..copied + bytes]);
                     // Keep the fence set across later chunks, including a failed tail read.
                     self.fenced = true;
-                    bounce = self
+                    let BufResult(result, range) = self
                         .blob(native)
                         .await?
-                        .write(aligned, units as u64, bounce)?
-                        .await?;
+                        .write_at(bounce.slice(..transfer_len), aligned)
+                        .await;
+                    result?;
+                    bounce = range.into_inner();
                 }
             }
             copied += bytes;

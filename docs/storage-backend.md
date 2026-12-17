@@ -146,8 +146,10 @@ absent. Reopen requires the original slot budget and rejects duplicate
 mappings. Object zero uses an ordinary slot for the shared journal. A failed
 format is not resumable; discard the private image rather than retry in place.
 
-Capacity rounds up to whole clusters and is bounded by the device. A reusable
-128 KiB DMA buffer serves exact byte ranges; partial units are read-modify-written
+Capacity rounds up to whole clusters and is bounded by the device. The backend
+passes an owned slice of its reusable 128 KiB DMA buffer to Blobstore `read_at`
+or `write_at` at a byte offset. Only the units covering each chunk are transferred;
+partial units are read-modify-written
 under the exclusive owner, including the journal's 128-byte records. Aligned
 writes skip the preliminary read. Resize synchronizes blob metadata; a barrier
 awaits a whole-device flush (AIO uses `fsync`). Abandoning a submitted barrier

@@ -875,8 +875,9 @@ per eligible poll, including zero. Medians of the three per-run values:
 These are overlapping backend waits, **not** device queue depth. The
 [serial IPC loop](../crates/io/src/serial.rs) waits for each reply before
 receiving the next request. The [Blobstore binding](../rust-spdk-io/spdk-io/src/blob.rs)
-also permits only one pending operation per mount. Before changing either
-limit, measure how often simultaneous requests target independent ranges
+used for these measurements also permitted only one pending operation per
+mount. It now allows concurrent transfers, but the service still submits one
+at a time. Before changing that limit, measure how often requests target independent ranges
 and how much time they spend behind lifecycle operations or barriers.
 
 #### Where update backends wait
