@@ -12,6 +12,10 @@ enum Policy {
     Buffered,
     DurableOcf,
     BufferedOcf,
+    BufferedRead4,
+    BufferedIo4,
+    BufferedOcfRead4,
+    BufferedOcfIo4,
     BufferedGrowthReads,
     BufferedScopedGrowth,
 }
@@ -23,6 +27,10 @@ impl Policy {
             Self::Buffered => "buffered",
             Self::DurableOcf => "durable-ocf",
             Self::BufferedOcf => "buffered-ocf",
+            Self::BufferedRead4 => "buffered-read4",
+            Self::BufferedIo4 => "buffered-io4",
+            Self::BufferedOcfRead4 => "buffered-ocf-read4",
+            Self::BufferedOcfIo4 => "buffered-ocf-io4",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
@@ -33,6 +41,10 @@ impl Policy {
             self,
             Self::Buffered
                 | Self::BufferedOcf
+                | Self::BufferedRead4
+                | Self::BufferedIo4
+                | Self::BufferedOcfRead4
+                | Self::BufferedOcfIo4
                 | Self::BufferedGrowthReads
                 | Self::BufferedScopedGrowth
         )

@@ -39,7 +39,8 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
-    pub spdk_read_depth: Option<u32>,
+    #[cfg(test)]
+    pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
 }
 
 impl Fixture {
@@ -75,7 +76,8 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
-            spdk_read_depth: None,
+            #[cfg(test)]
+            spdk_depth: None,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -425,9 +427,15 @@ impl Fixture {
         if self.ocf_wt {
             command.arg("--ocf-wt");
         }
-        if let Some(depth) = self.spdk_read_depth {
-            command.arg("--read-depth").arg(depth.to_string());
-        }
+        #[cfg(test)]
+        let expected_depth = self.spdk_depth.map(|mode| {
+            let (flag, name, depth) = match mode {
+                pg_spd_io::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
+                pg_spd_io::ReactorDepth::Pages(n) => ("--io-depth", "io_depth", n),
+            };
+            command.arg(flag).arg(depth.to_string());
+            format!("{name}={depth})")
+        });
         if self.scoped_growth_sync {
             command.arg("--scoped-growth-sync");
         }
@@ -459,7 +467,7 @@ impl Fixture {
                 "service exited; see service.log"
             );
             let log = fs::read_to_string(self.output.join("service.log"))?;
-            if let Some((service, ready)) = log
+            if let Some((service, _ready)) = log
                 .lines()
                 .find_map(|s| s.split_once(": shared-memory service ready "))
             {
@@ -472,10 +480,11 @@ impl Fixture {
                     service == expected,
                     "expected {expected}, but {service} reported ready"
                 );
-                if let Some(depth) = self.spdk_read_depth {
+                #[cfg(test)]
+                if let Some(depth) = expected_depth {
                     ensure!(
-                        ready.ends_with(&format!("read_depth={depth})")),
-                        "service did not confirm read depth {depth}: {ready}"
+                        _ready.ends_with(&depth),
+                        "service did not confirm {depth}: {_ready}"
                     );
                 }
                 return Ok(());

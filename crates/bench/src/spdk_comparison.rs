@@ -345,7 +345,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             }
             let mut depths = [Some(1), Some(2), Some(4)];
             depths.rotate_left(repetition - 1);
-            let depths: &[Option<u32>] = if depth_probe { &depths } else { &[None] };
+            let depths: &[Option<usize>] = if depth_probe { &depths } else { &[None] };
             let cases = order
                 .into_iter()
                 .flat_map(|arm| depths.iter().map(move |&depth| (arm, depth)));
@@ -367,7 +367,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
                 f.ocf_wt = cached;
-                f.spdk_read_depth = depth;
+                f.spdk_depth = depth.map(pg_spd_io::ReactorDepth::Reads);
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;

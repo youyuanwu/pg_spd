@@ -877,7 +877,43 @@ These are overlapping backend waits, **not** device queue depth. The
 reply before receiving the next request. The [Blobstore binding](../rust-spdk-io/spdk-io/src/blob.rs)
 used for these measurements also permitted only one pending operation per
 mount. The [SPDK service](storage-service.md#spdk-file-backed-service) now
-supports opt-in concurrent reads; these results do not measure that mode.
+supports opt-in concurrent page I/O; these results do not measure that mode.
+
+##### Concurrent SPDK buffered overwrites
+
+With the same release setup as the SPDK checkpoint comparison, run:
+
+```sh
+cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+    checkpoint_writes::updates::compare_spdk_buffered_concurrency -- --exact --ignored
+```
+
+All arms enable `pg_spd.checkpoint_writes`. For each device, three repetitions
+rotate serial execution, `--read-depth 4` (concurrent reads only), and
+`--io-depth 4` (concurrent reads and disjoint buffered overwrites). Each
+fresh fixture uses four clients, a 4 MiB PostgreSQL pool, 3,072 seeded
+`pgbench -N` updates and three in-workload checkpoints. Every checkpoint
+must include checkpointer writes and exactly one service barrier.
+
+On the ext4 fixture with SPDK 26.09, all 55,296 transactions and 54 measured
+checkpoints succeeded. All 18 runs had the same account digest after restart.
+Medians of three runs; elapsed time includes the final checkpoint, TPS and
+transaction p99 exclude it:
+
+| Device | Scheduling | TPS | p99 ms | Final checkpoint s | Elapsed s |
+|---|---|---:|---:|---:|---:|
+| AIO | Serial | 430 | 57.5 | 0.39 | 7.60 |
+| AIO | Reads 4 | 473 | 30.8 | 0.38 | 6.93 |
+| AIO | Mixed 4 | 590 | 24.1 | 0.35 | 5.61 |
+| OCF WT | Serial | 546 | 35.7 | 0.42 | 6.05 |
+| OCF WT | Reads 4 | 575 | 25.9 | 0.34 | 5.73 |
+| OCF WT | Mixed 4 | 749 | 22.3 | 0.35 | 4.71 |
+
+At the same admission depth, allowing buffered overwrites to overlap raised
+median throughput by 24.7% on AIO and 30.2% on OCF. Including the final
+checkpoint, elapsed time fell by 19.1% and 17.8%, respectively. Mixed mode
+had higher throughput than both controls in every repetition. These results
+do not establish a benefit for durable writes, other workloads or native NVMe.
 
 #### Where update backends wait
 

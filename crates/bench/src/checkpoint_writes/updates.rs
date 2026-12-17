@@ -188,7 +188,18 @@ fn measure_updates(
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
     fixture.scoped_growth_sync = policy == Policy::BufferedScopedGrowth;
-    fixture.ocf_wt = matches!(policy, Policy::DurableOcf | Policy::BufferedOcf);
+    fixture.ocf_wt = matches!(
+        policy,
+        Policy::DurableOcf
+            | Policy::BufferedOcf
+            | Policy::BufferedOcfRead4
+            | Policy::BufferedOcfIo4
+    );
+    fixture.spdk_depth = match policy {
+        Policy::BufferedRead4 | Policy::BufferedOcfRead4 => Some(pg_spd_io::ReactorDepth::Reads(4)),
+        Policy::BufferedIo4 | Policy::BufferedOcfIo4 => Some(pg_spd_io::ReactorDepth::Pages(4)),
+        _ => None,
+    };
     eprintln!("Update fixture: {}", fixture.path().display());
     let capacity = (mode == Mode::FileService).then_some(STORE_MIB);
     fixture.provision_pgbench(options, stop, policy.buffered(), capacity)?;
@@ -446,6 +457,23 @@ fn compare_spdk_update_policies() -> Result<()> {
         &[
             (1, &[Durable, Buffered, DurableOcf, BufferedOcf]),
             (4, &[BufferedOcf, DurableOcf, Buffered, Durable]),
+        ],
+        Instrumentation::Off,
+        None,
+    )
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and OCF-enabled SPDK service"]
+fn compare_spdk_buffered_concurrency() -> Result<()> {
+    use Policy::{
+        Buffered, BufferedIo4, BufferedOcf, BufferedOcfIo4, BufferedOcfRead4, BufferedRead4,
+    };
+    run_updates_with_baseline(
+        Mode::SpdkService,
+        &[
+            (4, &[Buffered, BufferedRead4, BufferedIo4]),
+            (4, &[BufferedOcf, BufferedOcfRead4, BufferedOcfIo4]),
         ],
         Instrumentation::Off,
         None,
