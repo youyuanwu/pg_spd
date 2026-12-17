@@ -18,6 +18,7 @@ use std::{
     thread,
 };
 
+mod overlap;
 pub(super) mod transport;
 use super::tests::support::{TestDirectory, private_dir};
 use transport::{Depths, LocalClient, channel};

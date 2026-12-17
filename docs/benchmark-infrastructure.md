@@ -1519,6 +1519,51 @@ syncs, queueing, scheduling and driver overhead. Neither executes SQL, WAL
 commit waits, PostgreSQL's `PgWait`, or original client think time. Keep the
 uninstrumented pgbench policy comparison as the application-level result.
 
+##### Which file-service requests could overlap?
+
+Analyze the original four-client update capture without starting a service
+or replaying any I/O:
+
+```sh
+PG_SPD_REPLAY_INPUT="<capture-directory>/buffered-4-1/replay-input.json" \
+    cargo test --locked -p pg_spd_io --lib \
+    coordinator::replay::overlap::analyze_admissions -- --exact --ignored --nocapture
+```
+
+The [diagnostic](../crates/io/src/coordinator/replay/overlap.rs) uses the
+validated replay plan but counts **original admissions**, not replay batches
+or request pairs. It excludes setup, non-page arrivals and the synthetic
+final `Sync`. Each read or overwrite is compared with **all** earlier
+requests that had not yet received a reply. The first pending non-page
+request in admission order takes precedence, matching the default scheduler's
+ordering boundary. Otherwise, same-fork durable writes remain exclusive,
+overlapping ranges with a write conflict, and reads may share any range.
+Among disjoint candidates a write/write pair takes precedence over a mixed
+pair, then read/read. `one_predecessor` counts arrivals with exactly one
+earlier outstanding request, not the number of workers in use.
+
+Two successful buffered update captures (3,072 transactions each, SHA-256
+prefixes `fb44731a40ff` and `8dbab0af8ebd`) contained 13,197 page requests.
+9,607 arrived alone. Of the 3,590 with earlier outstanding work:
+
+| Earlier work at admission | Capture 1 | Capture 2 | Total |
+| --- | ---: | ---: | ---: |
+| Other forks only, already eligible for overlap | 456 | 481 | 937 |
+| Same fork, reads only on that fork | 443 | 439 | 882 |
+| Same fork, disjoint read and buffered write | 421 | 451 | 872 |
+| Same fork, disjoint buffered writes | 316 | 258 | 574 |
+| Conflicting page range or same-fork durable write | 0 | 0 | 0 |
+| Growth / Sync / other non-page boundary | 130 / 8 / 16 | 136 / 12 / 23 | 325 |
+
+The current one-ticket-per-fork rule serializes 2,328 potential overlaps
+(64.8% of concurrent page admissions, 17.6% of all page admissions).
+Of these, 1,862 had just one predecessor. A first experiment could allow
+two reads on one fork while retaining exclusive writes and all lifecycle
+barriers. The capture does not distinguish queued from running work or
+measure elapsed blocking time. Rare growth and sync holds can still dominate
+[queue time](#where-update-backends-wait). These counts predict neither a
+TPS gain nor the overlap available on the serial SPDK path.
+
 ### Runner limits and outputs
 
 Current bounds are 1-4 clients, 1-60 measured seconds, 0-30 warmup seconds,
