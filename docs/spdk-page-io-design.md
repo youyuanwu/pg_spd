@@ -11,7 +11,8 @@ service with interrupt draining, shared failure/incarnation fences, and tested
 WAL crash replay. md remains the default. A standalone SPDK Blobstore backend
 passes physical and shared page-store tests on a file bdev. The opt-in
 [SPDK service](storage-service.md#spdk-file-backed-service) routes PostgreSQL
-page I/O through that backend with optional bounded concurrent reads.
+page I/O through that backend with optional bounded concurrent reads and
+disjoint buffered overwrites.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;

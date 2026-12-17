@@ -17,7 +17,7 @@ mod reactor;
 #[cfg(test)]
 #[path = "../../protocol/tests/support/mod.rs"]
 mod support;
-pub use reactor::{ReactorOwner, with_reactor_service};
+pub use reactor::{ReactorDepth, ReactorOwner, with_reactor_service};
 
 const FILE_WORKERS: usize = 2;
 

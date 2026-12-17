@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::{ObjectId, PageIo, PreparedStorageBackend, SharedReadBackend, StorageBackendOps};
+use crate::{ObjectId, PageIo, PreparedStorageBackend, SharedIoBackend, StorageBackendOps};
 use pg_spd_protocol::StoreIdentity;
 pub use pg_spd_protocol::{Fork, OperationMode, RelationId};
 pub mod file_growth;
@@ -529,7 +529,12 @@ impl<B: StorageBackendOps> PageStore<B> {
     }
 }
 
-impl<B: SharedReadBackend> PageStore<B> {
+impl<B: SharedIoBackend> PageStore<B> {
+    pub fn supports_shared_writes(&self) -> bool {
+        (self.config.page_size as usize).is_multiple_of(self.backend.shared_write_unit())
+    }
+
+    /// The scheduler must exclude overlapping writes for the whole request.
     pub async fn read_pages_shared(
         &self,
         relation: RelationId,
@@ -540,6 +545,21 @@ impl<B: SharedReadBackend> PageStore<B> {
         let object = self.existing_range(relation, block, buffer.len())?;
         self.backend
             .read_open_at(object, self.byte_offset(block), buffer)
+            .await
+    }
+
+    /// The scheduler must exclude overlapping reads and writes for the whole
+    /// request. Completion promises visibility, not durability.
+    pub async fn write_pages_buffered_shared(
+        &self,
+        relation: RelationId,
+        block: u32,
+        buffer: &[u8],
+    ) -> io::Result<()> {
+        self.require_idle()?;
+        let object = self.existing_range(relation, block, buffer.len())?;
+        self.backend
+            .write_open_at(object, self.byte_offset(block), buffer)
             .await
     }
 }

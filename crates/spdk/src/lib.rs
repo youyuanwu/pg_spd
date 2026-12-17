@@ -3,13 +3,13 @@
 //! Single-reactor physical storage. Logical EOF and recovery belong to `PageStore`.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
     io::{self, ErrorKind},
 };
 
-use pg_spd_storage::{ObjectId, SharedReadBackend, StorageBackendOps};
+use pg_spd_storage::{ObjectId, SharedIoBackend, StorageBackendOps};
 use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, BufResult, DmaBuf, SpdkThread};
 
 const BOUNCE: usize = 128 * 1024;
@@ -112,7 +112,20 @@ pub struct SpdkBackend<'a> {
     unused: Vec<(u32, u64)>,
     buffers: RefCell<Vec<DmaBuf>>,
     unit: usize,
-    fenced: bool,
+    fenced: Cell<bool>,
+}
+
+struct WriteGuard<'a> {
+    fence: &'a Cell<bool>,
+    armed: bool,
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.fence.set(true);
+        }
+    }
 }
 
 struct Chunk {
@@ -203,12 +216,12 @@ impl<'a> SpdkBackend<'a> {
             unused,
             buffers: RefCell::new(vec![bounce]),
             unit: unit as usize,
-            fenced: false,
+            fenced: Cell::new(false),
         })
     }
 
     fn healthy(&self) -> io::Result<()> {
-        if self.fenced {
+        if self.fenced.get() {
             Err(io::Error::other(
                 "SPDK backend is fenced; reopen and recover",
             ))
@@ -273,29 +286,68 @@ impl<'a> SpdkBackend<'a> {
         }
     }
 
-    async fn read_chunk(&self, native: u64, chunk: &Chunk, bounce: DmaBuf) -> io::Result<DmaBuf> {
+    async fn transfer_chunk(
+        &self,
+        native: u64,
+        chunk: &Chunk,
+        bounce: DmaBuf,
+        write: bool,
+    ) -> io::Result<DmaBuf> {
+        self.healthy()?;
         // Opening even a cached blob drains the channel. Borrow only for submission.
-        let read = {
+        let submitted = {
             let mut blobs = self.blobs.borrow_mut();
             let blob = blobs
                 .cached_blob(native)?
                 .ok_or_else(|| corrupt("object is not open"))?;
-            blob.try_submit_read(bounce.slice(..chunk.transfer_len), chunk.aligned)
+            let range = bounce.slice(..chunk.transfer_len);
+            if write {
+                blob.try_submit_write(range, chunk.aligned)
+            } else {
+                blob.try_submit_read(range, chunk.aligned)
+            }
         };
-        let BufResult(result, range) = match read {
+        let BufResult(result, range) = match submitted {
             Ok(io) => io.await,
             Err((error, range)) => BufResult(Err(error), range),
         };
         let bounce = range.into_inner();
-        if let Err(e) = result {
+        if let Err(e) = result
+            .map_err(io::Error::from)
+            .and_then(|()| self.healthy())
+        {
             self.buffers.borrow_mut().push(bounce);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(bounce)
     }
+
+    async fn write_chunks(&self, native: u64, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut bounce = self.buffer()?;
+        let mut guard = WriteGuard {
+            fence: &self.fenced,
+            armed: false,
+        };
+        let mut copied = 0;
+        while copied < data.len() {
+            let chunk = self.chunk(offset + copied as u64, data.len() - copied);
+            if chunk.transfer_len != chunk.bytes {
+                bounce = self.transfer_chunk(native, &chunk, bounce, false).await?;
+            }
+            bounce.as_mut_slice()[chunk.start..chunk.start + chunk.bytes]
+                .copy_from_slice(&data[copied..copied + chunk.bytes]);
+            // Stay armed across every subsequent chunk, including a failed tail read.
+            guard.armed = true;
+            bounce = self.transfer_chunk(native, &chunk, bounce, true).await?;
+            copied += chunk.bytes;
+        }
+        guard.armed = false;
+        self.buffers.borrow_mut().push(bounce);
+        Ok(())
+    }
 }
 
-impl SharedReadBackend for SpdkBackend<'_> {
+impl SharedIoBackend for SpdkBackend<'_> {
     async fn read_open_at(&self, id: ObjectId, offset: u64, data: &mut [u8]) -> io::Result<()> {
         let native = self.lookup(id)?;
         offset
@@ -305,7 +357,7 @@ impl SharedReadBackend for SpdkBackend<'_> {
         let mut copied = 0;
         while copied < data.len() {
             let chunk = self.chunk(offset + copied as u64, data.len() - copied);
-            bounce = self.read_chunk(native, &chunk, bounce).await?;
+            bounce = self.transfer_chunk(native, &chunk, bounce, false).await?;
             data[copied..copied + chunk.bytes]
                 .copy_from_slice(&bounce.as_slice()[chunk.start..chunk.start + chunk.bytes]);
             copied += chunk.bytes;
@@ -313,11 +365,26 @@ impl SharedReadBackend for SpdkBackend<'_> {
         self.buffers.borrow_mut().push(bounce);
         Ok(())
     }
+
+    fn shared_write_unit(&self) -> usize {
+        self.unit
+    }
+
+    async fn write_open_at(&self, id: ObjectId, offset: u64, data: &[u8]) -> io::Result<()> {
+        let native = self.lookup(id)?;
+        if !offset.is_multiple_of(self.unit as u64)
+            || !data.len().is_multiple_of(self.unit)
+            || offset.checked_add(data.len() as u64).is_none()
+        {
+            return Err(invalid("unaligned or overflowing shared write"));
+        }
+        self.write_chunks(native, offset, data).await
+    }
 }
 
 impl StorageBackendOps for SpdkBackend<'_> {
     fn is_fenced(&self) -> bool {
-        self.fenced
+        self.fenced.get()
     }
 
     fn check_create_object(&self, id: ObjectId) -> io::Result<()> {
@@ -339,7 +406,7 @@ impl StorageBackendOps for SpdkBackend<'_> {
     async fn create_object(&mut self, id: ObjectId) -> io::Result<()> {
         self.check_create_object(id)?;
         let &(slot, native) = self.unused.last().expect("checked slot budget");
-        self.fenced = true;
+        self.fenced.set(true);
         if self.capacity_of(native).await? != 0 {
             return Err(corrupt("unused slot has allocated data"));
         }
@@ -352,7 +419,7 @@ impl StorageBackendOps for SpdkBackend<'_> {
         self.desc.flush().await?;
         self.unused.pop();
         self.objects.insert(id, native);
-        self.fenced = false;
+        self.fenced.set(false);
         Ok(())
     }
     async fn open_object(&mut self, id: ObjectId) -> io::Result<()> {
@@ -378,11 +445,11 @@ impl StorageBackendOps for SpdkBackend<'_> {
                 "insufficient free clusters",
             ));
         }
-        self.fenced = true;
+        self.fenced.set(true);
         let mut blob = self.blob(native).await?;
         blob.resize(count).await?;
         blob.sync_metadata().await?;
-        self.fenced = false;
+        self.fenced.set(false);
         Ok(())
     }
     async fn read_at(&mut self, id: ObjectId, offset: u64, data: &mut [u8]) -> io::Result<()> {
@@ -391,35 +458,13 @@ impl StorageBackendOps for SpdkBackend<'_> {
     }
     async fn write_at(&mut self, id: ObjectId, offset: u64, data: &[u8]) -> io::Result<()> {
         let native = self.check_range(id, offset, data.len()).await?;
-        let mut bounce = self.buffer()?;
-        let mut copied = 0;
-        while copied < data.len() {
-            let chunk = self.chunk(offset + copied as u64, data.len() - copied);
-            if chunk.transfer_len != chunk.bytes {
-                bounce = self.read_chunk(native, &chunk, bounce).await?;
-            }
-            bounce.as_mut_slice()[chunk.start..chunk.start + chunk.bytes]
-                .copy_from_slice(&data[copied..copied + chunk.bytes]);
-            // Keep the fence set across later chunks, including a failed tail read.
-            self.fenced = true;
-            let BufResult(result, range) = self
-                .blob(native)
-                .await?
-                .write_at(bounce.slice(..chunk.transfer_len), chunk.aligned)
-                .await;
-            result?;
-            bounce = range.into_inner();
-            copied += chunk.bytes;
-        }
-        self.buffers.get_mut().push(bounce);
-        self.fenced = false;
-        Ok(())
+        self.write_chunks(native, offset, data).await
     }
     async fn barrier(&mut self) -> io::Result<()> {
         self.healthy()?;
-        self.fenced = true;
+        self.fenced.set(true);
         self.desc.flush().await?;
-        self.fenced = false;
+        self.fenced.set(false);
         Ok(())
     }
     async fn close_object(&mut self, id: ObjectId) -> io::Result<()> {
@@ -432,6 +477,6 @@ impl StorageBackendOps for SpdkBackend<'_> {
             .close_blob(*native)
             .await
             .map_err(io::Error::from)
-            .inspect_err(|_| self.fenced = true)
+            .inspect_err(|_| self.fenced.set(true))
     }
 }

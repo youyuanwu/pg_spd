@@ -37,14 +37,27 @@ pub trait PreparedStorageBackend: StorageBackendOps {
     fn prepare_io(&mut self, id: ObjectId, offset: u64, operation: PageIo) -> io::Result<Self::Io>;
 }
 
-/// Concurrent exact reads from open objects. The shared borrow excludes
-/// mutations and handle changes for the lifetime of all read futures.
-pub trait SharedReadBackend: StorageBackendOps {
+/// Concurrent I/O on open objects. The caller checks that each whole request
+/// fits the existing object and orders overlapping ranges involving a write.
+/// Lifecycle changes and barriers require exclusive access.
+pub trait SharedIoBackend: StorageBackendOps {
     fn read_open_at(
         &self,
         id: ObjectId,
         offset: u64,
         buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<()>>;
+
+    /// Alignment required to overwrite without a read-modify-write.
+    fn shared_write_unit(&self) -> usize;
+
+    /// An uncertain or cancelled overwrite must permanently fence the backend,
+    /// even if another concurrently submitted operation subsequently succeeds.
+    fn write_open_at(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        buffer: &[u8],
     ) -> impl Future<Output = io::Result<()>>;
 }
 

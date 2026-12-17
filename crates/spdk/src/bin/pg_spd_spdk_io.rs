@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use pg_spd_io::{ReactorOwner, ServerOptions, store_config, with_reactor_service};
+use pg_spd_io::{ReactorDepth, ReactorOwner, ServerOptions, store_config, with_reactor_service};
 use pg_spd_protocol::shm;
 use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
 use pg_spd_storage::store::PageStore;
@@ -31,7 +31,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth 1|2|4] [--ocf-wt]",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] (depth: 1, 2 or 4)",
     )
 }
 
@@ -89,7 +89,7 @@ fn run() -> io::Result<()> {
         .filter(|id| *id != 0)
         .ok_or_else(usage)?;
     let mut max_clients = None;
-    let mut read_depth = None;
+    let mut depth = None;
     let mut cached = false;
     while let Some(flag) = args.next() {
         if ipc.is_none() {
@@ -104,12 +104,16 @@ fn run() -> io::Result<()> {
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--read-depth") if read_depth.is_none() => {
-                read_depth = Some(
-                    args.next()
-                        .and_then(|v| v.to_str()?.parse().ok())
-                        .ok_or_else(usage)?,
-                );
+            Some(kind @ ("--read-depth" | "--io-depth")) if depth.is_none() => {
+                let n = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse().ok())
+                    .ok_or_else(usage)?;
+                depth = Some(if kind == "--read-depth" {
+                    ReactorDepth::Reads(n)
+                } else {
+                    ReactorDepth::Pages(n)
+                });
             }
             Some("--ocf-wt") if !cached => cached = true,
             _ => return Err(usage()),
@@ -165,7 +169,7 @@ fn run() -> io::Result<()> {
         with_reactor_service(
             ipc,
             options,
-            read_depth.unwrap_or(1),
+            depth.unwrap_or(ReactorDepth::Reads(1)),
             move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),
         )?;

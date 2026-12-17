@@ -71,11 +71,21 @@ reactor, even for the same pages of one fork. The default `--read-depth 1`
 is serial. The setting works with both plain AIO and `--ocf-wt`. It does
 not change PostgreSQL requests or the per-client limit of one exchange.
 
-The IPC thread binds only after store recovery. It retains at most `read-depth`
-request loans, sending only owned frames and slot numbers to the reactor.
-Reads can complete out of order; each reply goes back through its original
-loan. Other clients can queue at the shared-memory endpoint. Every non-read
-drains preceding reads and executes alone before later reads can start.
+**Optional concurrent buffered writes.** Use `serve --io-depth 2` or
+`--io-depth 4` **instead of** `--read-depth` to also overlap existing-page
+`BufferedWrite` requests. This does not enable checkpoint writes in PostgreSQL
+or change `Write` durability. Reads may overlap each other. If either request
+is a buffered write, they must target different relation forks or disjoint
+page ranges. The scheduler checks the complete range against both active
+and earlier queued requests, so a read cannot pass a waiting overwrite of
+the same page. Independent requests can still pass that waiter.
+
+The IPC thread binds only after store recovery. It holds no more request
+loans than the selected depth, sending only owned frames and slot numbers to
+the reactor. Replies can complete out of order through their original loans.
+Other clients can queue at the shared-memory endpoint. Every operation outside
+the selected group, including `Write`, `Sync`, growth and lifecycle changes,
+drains preceding work and executes alone before later requests can start.
 `Write` waits for a whole-device flush. With experimental
 [checkpoint writes](#restricted-postgresql-storage-mode), `BufferedWrite`
 waits for the Blobstore overwrite, not a flush. A subsequent `Sync` flushes
@@ -302,8 +312,9 @@ required, off by default) require service routing and the fork's
 [checkpoint sync hook](postgresql-smgr-api.md). Only existing-page overwrites
 use `BufferedWrite`: OK means written and visible, **not** durable. The file
 service keeps the object dirty until a successful barrier or a later durable
-write syncing that object. SPDK serializes these writes with all other
-requests and always flushes the bdev on `Sync`, without a dirty-object list.
+write syncing that object. SPDK serializes buffered writes unless mixed
+I/O is enabled with `--io-depth`. It always flushes the bdev on `Sync`,
+without a dirty-object list.
 Immediate-sync and register-sync still perform real barriers, including for
 bulk operations; extend, truncate, create, drop and journal ordering are
 unchanged. Neither acknowledgement policy relies on `skipFsync` to avoid a

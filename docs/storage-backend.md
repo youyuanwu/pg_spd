@@ -148,11 +148,14 @@ format is not resumable; discard the private image rather than retry in place.
 
 Capacity rounds up to whole clusters and is bounded by the device. The backend
 reuses one 128 KiB DMA buffer per active transfer, growing its pool on demand
-up to the service read depth. Each chunk uses an owned slice covering only the
-required I/O units. A shared read submits immediately through `cached_blob`
+up to the service admission depth. Each chunk uses an owned slice covering only the
+required I/O units. Shared I/O submits immediately through `cached_blob`
 and releases the handle borrow before awaiting completion. Recovery opens
-every live object and creation opens new ones, so a read need not drain
-unrelated I/O to open a handle. Partial units are read-modify-written
+every live object and creation opens new ones. Mixed concurrency requires
+the page size to be a multiple of the I/O unit, so disjoint pages never
+share a read-modify-write. Each write keeps its own cancellation guard
+across all chunks. A failed or abandoned write fences the backend; peers
+cannot clear the fence by completing successfully. Partial units are read-modify-written
 under the exclusive owner, including the journal's 128-byte records. Aligned
 writes skip the preliminary read. Resize synchronizes blob metadata; a barrier
 awaits a whole-device flush (AIO uses `fsync`). Abandoning a submitted barrier

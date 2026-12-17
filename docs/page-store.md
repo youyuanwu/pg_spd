@@ -40,10 +40,12 @@ returns `NotFound`. Invalid ranges, non-page-sized/empty I/O, attempts to write
 past EOF, and truncate-to-grow requests return `InvalidInput`.
 
 The engine serializes lifecycle/metadata changes through its mutable owner.
-For backends implementing `SharedReadBackend`, `read_pages_shared` checks the
-same logical EOF and health conditions as ordinary reads. Concurrent reads
-borrow the store immutably, including for the same fork. This excludes
-mutations until all such borrows end and requires no outstanding tickets.
+For backends implementing `SharedIoBackend`, `read_pages_shared` and
+`write_pages_buffered_shared` check the same logical EOF and health conditions
+as ordinary page I/O. These shared borrows require no outstanding tickets and
+exclude lifecycle operations and sync until completion. The scheduler must
+order overlapping ranges involving a write for the full request, not just
+one physical chunk. The backend must fence uncertain or cancelled writes.
 
 Prepared file I/O can overlap across distinct relation forks, while
 one ticket per fork serializes all its reads and writes. The ordinary borrowed
