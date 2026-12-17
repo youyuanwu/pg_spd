@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use pg_spd_spdk::{APP_MEM_MIB, Mount, SpdkBackend, cache_device, with_bdev};
 use pg_spd_storage::{
-    ObjectId, StorageBackendOps,
+    ObjectId, SharedReadBackend, StorageBackendOps,
     store::{Fork, PageStore, RelationId, StoreConfig},
 };
 use serde_json::json;
@@ -123,7 +123,9 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
             backend.read_at(exact_io::FIRST, 4092, &mut actual).await?;
             assert_eq!(actual, [0x51, 2, 3, 5, 7, 0x51]);
             let mut range = vec![0; 129 * 1024 + 2];
-            backend.read_at(exact_io::FIRST, 8192, &mut range).await?;
+            backend
+                .read_open_at(exact_io::FIRST, 8192, &mut range)
+                .await?;
             assert_eq!(range[0], 0x51);
             assert_eq!(range[range.len() - 1], 0x51);
             assert!(range[1..range.len() - 1].iter().all(|&b| b == 0x37));
@@ -142,6 +144,40 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
     let mut store = PageStore::open(backend, config).await?;
     let expected = if phase == "verify-six" { 6 } else { 5 };
     assert_eq!(store.nblocks(MAIN)?, expected);
+    if phase == "verify-five" {
+        let visibility = RelationId {
+            fork: Fork::VisibilityMap,
+            ..MAIN
+        };
+        let mut pages = vec![[0xff; PAGE]; 4];
+        let mut reads = Vec::new();
+        for (page, (relation, block)) in
+            pages
+                .iter_mut()
+                .zip([(MAIN, 0), (MAIN, 1), (MAIN, 0), (visibility, 0)])
+        {
+            let mut read = Box::pin(store.read_pages_shared(relation, block, page));
+            // All four native submissions must succeed before the reactor runs callbacks.
+            assert!(
+                read.as_mut()
+                    .poll(&mut TaskContext::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            reads.push(read);
+        }
+        exact_io::assert_error(
+            store
+                .read_pages_shared(MAIN, expected, &mut [0; PAGE])
+                .await,
+            io::ErrorKind::InvalidInput,
+        );
+        for read in reads {
+            read.await?;
+        }
+        for (page, value) in pages.iter().zip([29, 0, 29, 41]) {
+            assert_eq!(*page, [value; PAGE]);
+        }
+    }
     let mut buf = [0xff; PAGE];
     for i in 0..expected {
         store.read_pages(MAIN, i, &mut buf).await?;

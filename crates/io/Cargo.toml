@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+futures-util.workspace = true
 pg_spd_protocol = { workspace = true, default-features = true }
 pg_spd_storage.workspace = true
 signal-hook.workspace = true

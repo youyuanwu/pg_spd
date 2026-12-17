@@ -147,9 +147,12 @@ mappings. Object zero uses an ordinary slot for the shared journal. A failed
 format is not resumable; discard the private image rather than retry in place.
 
 Capacity rounds up to whole clusters and is bounded by the device. The backend
-passes an owned slice of its reusable 128 KiB DMA buffer to Blobstore `read_at`
-or `write_at` at a byte offset. Only the units covering each chunk are transferred;
-partial units are read-modify-written
+reuses one 128 KiB DMA buffer per active transfer, growing its pool on demand
+up to the service read depth. Each chunk uses an owned slice covering only the
+required I/O units. A shared read submits immediately through `cached_blob`
+and releases the handle borrow before awaiting completion. Recovery opens
+every live object and creation opens new ones, so a read need not drain
+unrelated I/O to open a handle. Partial units are read-modify-written
 under the exclusive owner, including the journal's 128-byte records. Aligned
 writes skip the preliminary read. Resize synchronizes blob metadata; a barrier
 awaits a whole-device flush (AIO uses `fsync`). Abandoning a submitted barrier

@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use pg_spd_io::{SerialOwner, ServerOptions, store_config, with_serial_service};
+use pg_spd_io::{ReactorOwner, ServerOptions, store_config, with_reactor_service};
 use pg_spd_protocol::shm;
 use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
 use pg_spd_storage::store::PageStore;
@@ -31,7 +31,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--ocf-wt]",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth 1|2|4] [--ocf-wt]",
     )
 }
 
@@ -89,6 +89,7 @@ fn run() -> io::Result<()> {
         .filter(|id| *id != 0)
         .ok_or_else(usage)?;
     let mut max_clients = None;
+    let mut read_depth = None;
     let mut cached = false;
     while let Some(flag) = args.next() {
         if ipc.is_none() {
@@ -100,6 +101,13 @@ fn run() -> io::Result<()> {
                     args.next()
                         .and_then(|v| v.to_str()?.parse().ok())
                         .filter(|n| (1..=shm::MAX_CLIENTS).contains(n))
+                        .ok_or_else(usage)?,
+                );
+            }
+            Some("--read-depth") if read_depth.is_none() => {
+                read_depth = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse().ok())
                         .ok_or_else(usage)?,
                 );
             }
@@ -131,7 +139,7 @@ fn run() -> io::Result<()> {
             .no_pci(true)
             .no_huge(true)
             .mem_size_mb(APP_MEM_MIB);
-    let start = |owner: Option<SerialOwner>| -> io::Result<()> {
+    let start = |owner: Option<ReactorOwner>| -> io::Result<()> {
         let (result_tx, result_rx) = mpsc::channel();
         app.run_async(move || async move {
             let result = with_bdev(
@@ -154,9 +162,10 @@ fn run() -> io::Result<()> {
         result_rx.try_recv().map_err(io::Error::other)?
     };
     if let Some(ipc) = ipc {
-        with_serial_service(
+        with_reactor_service(
             ipc,
             options,
+            read_depth.unwrap_or(1),
             move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),
         )?;

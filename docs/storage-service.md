@@ -65,10 +65,18 @@ formats the plain core and reopens through a fresh cache, including injection
 of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
 side of the checkpoint barrier were also tested with `serve --ocf-wt`.
 
-The IPC thread binds only after store recovery. It holds at most one received
-request and passes an owned frame across a bounded queue. Other clients can
-queue at the shared-memory endpoint. One polling SPDK reactor executes storage
-operations in order. `Write` waits for a whole-device flush. With experimental
+**Optional concurrent reads.** `serve --read-depth 2` or `--read-depth 4`
+allows consecutive reads from multiple clients to overlap on one SPDK
+reactor, even for the same pages of one fork. The default `--read-depth 1`
+is serial. The setting works with both plain AIO and `--ocf-wt`. It does
+not change PostgreSQL requests or the per-client limit of one exchange.
+
+The IPC thread binds only after store recovery. It retains at most `read-depth`
+request loans, sending only owned frames and slot numbers to the reactor.
+Reads can complete out of order; each reply goes back through its original
+loan. Other clients can queue at the shared-memory endpoint. Every non-read
+drains preceding reads and executes alone before later reads can start.
+`Write` waits for a whole-device flush. With experimental
 [checkpoint writes](#restricted-postgresql-storage-mode), `BufferedWrite`
 waits for the Blobstore overwrite, not a flush. A subsequent `Sync` flushes
 the entire bdev, including through OCF. A failed flush fences the store.

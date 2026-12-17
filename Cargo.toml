@@ -26,6 +26,7 @@ anyhow = "1"
 clap = { version = "4.6.10", features = ["derive"] }
 crc32fast = "1"
 futures-executor = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 iceoryx2 = { version = "=0.10.1", default-features = false, features = ["std", "console"] }
 iceoryx2-cal = "=0.10.1"
 libc = "0.2"

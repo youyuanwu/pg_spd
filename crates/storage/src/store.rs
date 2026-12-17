@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
+use crate::{ObjectId, PageIo, PreparedStorageBackend, SharedReadBackend, StorageBackendOps};
 use pg_spd_protocol::StoreIdentity;
 pub use pg_spd_protocol::{Fork, OperationMode, RelationId};
 pub mod file_growth;
@@ -526,6 +526,21 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.backend.barrier().await?;
         self.failed = false;
         Ok(())
+    }
+}
+
+impl<B: SharedReadBackend> PageStore<B> {
+    pub async fn read_pages_shared(
+        &self,
+        relation: RelationId,
+        block: u32,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        self.require_idle()?;
+        let object = self.existing_range(relation, block, buffer.len())?;
+        self.backend
+            .read_open_at(object, self.byte_offset(block), buffer)
+            .await
     }
 }
 

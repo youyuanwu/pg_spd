@@ -37,6 +37,17 @@ pub trait PreparedStorageBackend: StorageBackendOps {
     fn prepare_io(&mut self, id: ObjectId, offset: u64, operation: PageIo) -> io::Result<Self::Io>;
 }
 
+/// Concurrent exact reads from open objects. The shared borrow excludes
+/// mutations and handle changes for the lifetime of all read futures.
+pub trait SharedReadBackend: StorageBackendOps {
+    fn read_open_at(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<()>>;
+}
+
 /// One exclusively owned physical store.
 ///
 /// Operations retain their borrowed buffers until their futures complete. A

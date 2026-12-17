@@ -6,8 +6,7 @@ use pg_spd_storage::store::OperationMode;
 use super::*;
 use crate::{file_options, file_runtime, store_config};
 
-#[path = "../../../protocol/tests/support/mod.rs"]
-pub(super) mod support;
+pub(super) use crate::support;
 
 const PAGE: usize = 8192;
 const MAIN: RelationId = RelationId {

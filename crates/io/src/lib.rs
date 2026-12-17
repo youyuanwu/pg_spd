@@ -13,8 +13,11 @@ use pg_spd_storage::{
 
 mod coordinator;
 pub mod profile;
-mod serial;
-pub use serial::{SerialOwner, with_serial_service};
+mod reactor;
+#[cfg(test)]
+#[path = "../../protocol/tests/support/mod.rs"]
+mod support;
+pub use reactor::{ReactorOwner, with_reactor_service};
 
 const FILE_WORKERS: usize = 2;
 
