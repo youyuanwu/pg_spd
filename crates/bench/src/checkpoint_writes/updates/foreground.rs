@@ -90,6 +90,7 @@ pub(super) fn observe<T>(
 struct Waits {
     polls: usize,
     backend_observations: usize,
+    polls_by_ipc_waiters: BTreeMap<usize, usize>,
     events: BTreeMap<String, usize>,
 }
 
@@ -123,6 +124,12 @@ pub(super) fn wait_phases(
         };
         phase.polls += 1;
         phase.backend_observations += poll.events.len();
+        let waiting = poll
+            .events
+            .iter()
+            .filter(|event| *event == "Extension:PgSpdIpc")
+            .count();
+        *phase.polls_by_ipc_waiters.entry(waiting).or_default() += 1;
         for event in &poll.events {
             *phase.events.entry(event.clone()).or_default() += 1;
         }
@@ -266,6 +273,12 @@ mod tests {
                 poll(10, 11, "IO:WalSync"),
                 poll(19, 20, "straddled"),
                 poll(20, 21, "Extension:PgSpdIpc"),
+                Poll {
+                    start_us: 25,
+                    end_us: 26,
+                    events: vec!["Extension:PgSpdIpc".into(); 2],
+                    pids: vec![1, 2],
+                },
                 poll(29, 30, "straddled"),
                 poll(30, 31, "LWLock:WALWrite"),
             ],
@@ -278,7 +291,12 @@ mod tests {
             result["between"]["events"],
             json!({"IO:WalSync":1,"LWLock:WALWrite":1,"no reported wait":2})
         );
-        assert_eq!(result["during"]["backend_observations"], 2);
+        assert_eq!(result["during"]["backend_observations"], 4);
+        assert_eq!(
+            result["during"]["polls_by_ipc_waiters"],
+            json!({"1":1,"2":1})
+        );
+        assert_eq!(result["between"]["polls_by_ipc_waiters"], json!({"0":2}));
         assert_eq!(result["boundary_polls_discarded"], 2);
         Ok(())
     }

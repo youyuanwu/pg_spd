@@ -816,6 +816,69 @@ during and between checkpoints. Profile foreground relation reads/writes,
 WAL flush waits and stalls at the service barrier separately before attributing
 the remaining gap to IPC or changing the checkpoint write loop.
 
+##### SPDK updates across checkpoints
+
+Use the same update workload and checkpoint schedule with a single release
+SPDK service built with the `ocf` feature. Set `PGRX_HOME` to a short,
+disk-backed work path and `PG_SPD_BENCH_TEST_PG_CONFIG` to the matching
+checkpoint-enabled PG19 `pg_config`. With the [SDK environment](spdk-page-io-design.md#file-backed-blobstore-probe)
+configured, run:
+
+```sh
+cargo build --release --locked -p pg_spd_spdk --features ocf
+export PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_spdk_io"
+cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+    checkpoint_writes::updates::compare_spdk_update_policies -- --exact --ignored --nocapture
+```
+
+The four policies use plain file-backed AIO or `serve --ocf-wt` (fresh
+64 MiB write-through cache), with `pg_spd.checkpoint_writes` off or on.
+Neither the image nor the cache is shared across cases. All use the same
+1 GiB SPDK reservation, 4 MiB PostgreSQL pool and ordinary local WAL.
+Unlike the equal-CPU comparison, this diagnostic does not pin PostgreSQL
+or pgbench. SQL work is fixed; the resulting I/O sequence can differ.
+
+On ext4 with SPDK 26.09 and assertion-enabled PG19, all 24 timing cases
+passed: 73,728 transactions, 72 in-workload checkpoints and matching
+balances after restart. Medians of three rotated runs per cell. TPS and
+p99 exclude the final checkpoint; elapsed time includes it.
+
+| Clients | Device | Overwrites | TPS | p99 ms | Final checkpoint s | Elapsed s |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | AIO | Durable | 190 | 24.1 | 1.04 | 17.16 |
+| 1 | AIO | Buffered | 328 | 12.0 | 0.37 | 9.78 |
+| 1 | OCF | Durable | 206 | 22.9 | 0.93 | 15.97 |
+| 1 | OCF | Buffered | 374 | 10.9 | 0.35 | 8.61 |
+| 4 | AIO | Durable | 202 | 140.1 | 0.89 | 16.14 |
+| 4 | AIO | Buffered | 455 | 58.1 | 0.36 | 7.14 |
+| 4 | OCF | Durable | 224 | 93.9 | 0.85 | 14.63 |
+| 4 | OCF | Buffered | 538 | 37.3 | 0.36 | 6.11 |
+
+Buffering improved four-client update throughput by 2.25x on AIO and 2.41x
+through OCF. OCF improved the buffered workload by another 18%; this
+workload includes reads, so that is not a write-only cache result. The
+ranking holds after paying for the final checkpoint.
+
+Replace the selector with `checkpoint_writes::updates::profile_spdk_foreground_waits`
+for six separate four-client buffered runs (18,432 transactions, 18 measured
+checkpoints). `foreground.json` includes `polls_by_ipc_waiters`, a histogram
+of the number of tagged backends simultaneously reporting `Extension:PgSpdIpc`
+per eligible poll, including zero. Medians of the three per-run values:
+
+| Four clients, buffered | AIO | OCF |
+| --- | ---: | ---: |
+| Polls with at least two IPC waiters, between / during checkpoints | 43.6% / 90.2% | 39.1% / 76.4% |
+| Foreground relation read ms/transaction | 2.56 | 1.79 |
+| Foreground relation write ms/transaction | 1.51 | 1.47 |
+| Foreground WAL fsync ms/transaction | 1.43 | 1.21 |
+
+These are overlapping backend waits, **not** device queue depth. The
+[serial IPC loop](../crates/io/src/serial.rs) waits for each reply before
+receiving the next request. The [Blobstore binding](../rust-spdk-io/spdk-io/src/blob.rs)
+also permits only one pending operation per mount. Before changing either
+limit, measure how often simultaneous requests target independent ranges
+and how much time they spend behind lifecycle operations or barriers.
+
 #### Where update backends wait
 
 For a separate diagnostic, use the same release binaries and
@@ -1606,7 +1669,7 @@ Disable parallel query in the initial comparison to avoid hidden client demand.
 The read-only runner supports scale 1 and a fresh scale-2 scan fixture under
 these unchanged limits. Provisioning and content/placement checks must succeed
 before timing. Neither size guarantees that a sustained write run fits.
-The fixed-work update probe passes `--store-mib 448` on init and reopen:
+The file-service fixed-work update probe passes `--store-mib 448` on init and reopen:
 28,672 journal records, without preallocating 448 MiB of data. Before timing
 it checks actual setup object lengths and a conservative journal-record bound
 from routed lifecycle counters against the original 64 MiB / 4,096-record
@@ -1617,6 +1680,13 @@ schemas or an unbounded duration. Disk preflight also reserves space for the
 cluster/WAL and bounded logs. A setup or projection that does not fit blocks
 timing; the service enforces actual capacity throughout the run. Neither path
 silently enlarges limits, shrinks work or reports partial success.
+
+The SPDK update probe instead checks its fixed 256 MiB image and reserves
+half of the 4,096-record journal for updates. It rejects setup above 2,048
+estimated records before timing and rejects growth above 2,048 records
+afterwards. These routed lifecycle bounds were 2,016 and 48-52 respectively
+in the runs above. This is a workload-specific limit, not the file service's
+eight-record-per-transaction allowance or a measurement of free blob clusters.
 
 Use the debug/assertion-enabled development PostgreSQL build only for smoke
 validation unless clearly labeled. Publish performance results from a separately

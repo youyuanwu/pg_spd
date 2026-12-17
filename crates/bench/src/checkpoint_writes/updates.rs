@@ -19,15 +19,9 @@ const TRANSACTIONS: usize = 3072;
 const STORE_MIB: u32 = 448;
 const CHECKPOINTS: usize = 3;
 const REPETITIONS: usize = 3;
+const SPDK_IMAGE_BYTES: u64 = 256 << 20;
 
-fn check_setup(fixture: &Fixture, snapshot: &Value) -> Result<Value> {
-    let mut bytes = 0;
-    for entry in fs::read_dir(fixture.path().join("store"))? {
-        let entry = entry?;
-        if entry.path().extension().is_some_and(|ext| ext == "object") {
-            bytes += entry.metadata()?.len();
-        }
-    }
+fn journal_bound(snapshot: &Value) -> Result<u64> {
     let rows = snapshot["smgr"]
         .as_array()
         .context("missing service setup counters")?;
@@ -43,7 +37,29 @@ fn check_setup(fixture: &Fixture, snapshot: &Value) -> Result<Value> {
             .iter()
             .find(|r| r["operation"] == op)
             .with_context(|| format!("missing {op} counter"))?;
-        records += row[field].as_u64().context("invalid setup counter")? * weight;
+        records += row[field].as_u64().context("invalid lifecycle counter")? * weight;
+    }
+    Ok(records)
+}
+
+fn check_setup(fixture: &Fixture, snapshot: &Value) -> Result<Value> {
+    let records = journal_bound(snapshot)?;
+    let store = fixture.path().join("store");
+    if fixture.mode == Mode::SpdkService {
+        let image = fs::metadata(store.join("store.aio"))?.len();
+        let config = pg_spd_io::store_config(1);
+        ensure!(
+            image == SPDK_IMAGE_BYTES && records <= u64::from(config.journal_records / 2),
+            "blocked before timing: SPDK image {image} bytes, setup used up to {records} journal records"
+        );
+        return Ok(json!({"image_bytes":image, "journal_record_upper_bound":records}));
+    }
+    let mut bytes = 0;
+    for entry in fs::read_dir(store)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|ext| ext == "object") {
+            bytes += entry.metadata()?.len();
+        }
     }
     ensure!(
         bytes > 0 && bytes <= 64 << 20 && records <= 4096,
@@ -163,7 +179,7 @@ fn measure_updates(
     let mode = if policy == Policy::Native {
         Mode::Md
     } else {
-        Mode::FileService
+        options.modes[0]
     };
     let mut fixture = Fixture::new(options, out, bin, mode)?;
     let trace_reads = instrumentation == Instrumentation::ReadPath;
@@ -172,8 +188,10 @@ fn measure_updates(
     fixture.capture_requests = instrumentation == Instrumentation::Capture;
     fixture.growth_reads = policy == Policy::BufferedGrowthReads;
     fixture.scoped_growth_sync = policy == Policy::BufferedScopedGrowth;
+    fixture.ocf_wt = matches!(policy, Policy::DurableOcf | Policy::BufferedOcf);
     eprintln!("Update fixture: {}", fixture.path().display());
-    fixture.provision_pgbench(options, stop, policy.buffered(), Some(STORE_MIB))?;
+    let capacity = (mode == Mode::FileService).then_some(STORE_MIB);
+    fixture.provision_pgbench(options, stop, policy.buffered(), capacity)?;
     let mut client = fixture.connect()?;
     let checkpointer = if trace_reads {
         Some(u64::try_from(
@@ -220,7 +238,7 @@ fn measure_updates(
         .arg("-t")
         .arg((TRANSACTIONS / options.clients as usize).to_string());
     let snapshot = fixture.snapshot()?;
-    if mode == Mode::FileService {
+    if mode.service() {
         write_json(
             &out.join("setup-budget.json"),
             &check_setup(&fixture, &snapshot)?,
@@ -267,14 +285,7 @@ fn measure_updates(
                         .map(|(a, b)| a - b);
                     ensure!(
                         calls > 0
-                            && barriers
-                                == match policy {
-                                    Policy::Native => None,
-                                    Policy::Durable => Some(0),
-                                    Policy::Buffered
-                                    | Policy::BufferedGrowthReads
-                                    | Policy::BufferedScopedGrowth => Some(1),
-                                },
+                            && barriers == mode.service().then_some(i64::from(policy.buffered())),
                         "checkpoint did not exercise the requested write policy"
                     );
                     windows.push(Window {
@@ -311,6 +322,15 @@ fn measure_updates(
         "unexpected checkpoints during workload"
     );
     let after_snapshot = fixture.snapshot()?;
+    if mode == Mode::SpdkService {
+        let growth = journal_bound(&after_snapshot)?
+            .checked_sub(journal_bound(&snapshot)?)
+            .context("SPDK lifecycle counters decreased")?;
+        ensure!(
+            growth <= u64::from(pg_spd_io::store_config(1).journal_records / 2),
+            "SPDK update growth exceeded the reserved half journal: {growth} records"
+        );
+    }
     if trace_reads {
         write_json(
             &out.join("client-profile.json"),
@@ -396,7 +416,7 @@ fn measure_updates(
     if let Some((pids, checkpointer)) = pgbench_pids.zip(checkpointer) {
         read_path::summarize(out, &pids, checkpointer, tx.successful, policy)?;
     }
-    let result = json!({"policy":policy.name(),"clients":options.clients,"seed":options.seed,"transactions":tx,
+    let result = json!({"mode":mode,"policy":policy.name(),"clients":options.clients,"seed":options.seed,"transactions":tx,
         "windows":windows,"phases":by_phase,"before":before,"after":after,"transaction_wall_seconds":seconds,
         "final_checkpoint_seconds":final_seconds,"transaction_plus_final_checkpoint_seconds":seconds+final_seconds,
         "account_digest":digest});
@@ -414,6 +434,32 @@ fn compare_update_policies() -> Result<()> {
             (4, &[Policy::Buffered, Policy::Durable, Policy::Native]),
         ],
         Instrumentation::Off,
+    )
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and OCF-enabled SPDK service"]
+fn compare_spdk_update_policies() -> Result<()> {
+    use Policy::{Buffered, BufferedOcf, Durable, DurableOcf};
+    run_updates_with_baseline(
+        Mode::SpdkService,
+        &[
+            (1, &[Durable, Buffered, DurableOcf, BufferedOcf]),
+            (4, &[BufferedOcf, DurableOcf, Buffered, Durable]),
+        ],
+        Instrumentation::Off,
+        None,
+    )
+}
+
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and OCF-enabled SPDK service"]
+fn profile_spdk_foreground_waits() -> Result<()> {
+    run_updates_with_baseline(
+        Mode::SpdkService,
+        &[(4, &[Policy::Buffered, Policy::BufferedOcf])],
+        Instrumentation::Waits,
+        None,
     )
 }
 
@@ -455,7 +501,7 @@ fn scoped_growth_comparison() -> Result<()> {
 }
 
 fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) -> Result<()> {
-    run_updates_with_baseline(groups, instrumentation, None)
+    run_updates_with_baseline(Mode::FileService, groups, instrumentation, None)
 }
 
 #[test]
@@ -466,6 +512,7 @@ fn compare_upstream_updates() -> Result<()> {
             .context("select the unmodified upstream PostgreSQL pg_config")?,
     );
     run_updates_with_baseline(
+        Mode::FileService,
         &[(
             4,
             &[
@@ -481,11 +528,12 @@ fn compare_upstream_updates() -> Result<()> {
 }
 
 fn run_updates_with_baseline(
+    service: Mode,
     groups: &[(u32, &[Policy])],
     instrumentation: Instrumentation,
     upstream: Option<&Path>,
 ) -> Result<()> {
-    let (mut options, bin) = probe_options(Mode::FileService)?;
+    let (mut options, bin) = probe_options(service)?;
     let native_bin = if let Some(pg_config) = upstream {
         let native_bin = PathBuf::from(process::text(Command::new(pg_config).arg("--bindir"))?);
         ensure!(
@@ -523,13 +571,23 @@ fn run_updates_with_baseline(
         .iter()
         .map(|(_, policies)| policies.len() * repetitions)
         .sum();
-    let reserve = ((512 + u64::from(STORE_MIB)) << 20) + cases as u64 * process::LOG_LIMIT;
+    let (storage_bytes, limits) = if service == Mode::SpdkService {
+        let config = pg_spd_io::store_config(1);
+        // The fixed SPDK image has no --store-mib. Split its journal between
+        // scale-1 setup and the measured updates, checking both against routed counters.
+        (
+            SPDK_IMAGE_BYTES,
+            json!({"image_bytes":SPDK_IMAGE_BYTES,
+            "journal_records":config.journal_records, "growth_records":config.journal_records / 2,
+            "transactions":TRANSACTIONS}),
+        )
+    } else {
+        (u64::from(STORE_MIB) << 20, budget(STORE_MIB, TRANSACTIONS)?)
+    };
+    let reserve = (512 << 20) + storage_bytes + cases as u64 * process::LOG_LIMIT;
     preflight(&options.work_root, reserve)?;
     preflight(&options.output, reserve)?;
-    write_json(
-        &options.output.join("budget.json"),
-        &budget(STORE_MIB, TRANSACTIONS)?,
-    )?;
+    write_json(&options.output.join("budget.json"), &limits)?;
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGINT, stop.clone())?;
     signal_hook::flag::register(SIGTERM, stop.clone())?;

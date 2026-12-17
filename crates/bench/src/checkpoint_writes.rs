@@ -10,6 +10,8 @@ enum Policy {
     Native,
     Durable,
     Buffered,
+    DurableOcf,
+    BufferedOcf,
     BufferedGrowthReads,
     BufferedScopedGrowth,
 }
@@ -19,6 +21,8 @@ impl Policy {
             Self::Native => "md",
             Self::Durable => "durable",
             Self::Buffered => "buffered",
+            Self::DurableOcf => "durable-ocf",
+            Self::BufferedOcf => "buffered-ocf",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
@@ -27,7 +31,10 @@ impl Policy {
     fn buffered(self) -> bool {
         matches!(
             self,
-            Self::Buffered | Self::BufferedGrowthReads | Self::BufferedScopedGrowth
+            Self::Buffered
+                | Self::BufferedOcf
+                | Self::BufferedGrowthReads
+                | Self::BufferedScopedGrowth
         )
     }
 }
