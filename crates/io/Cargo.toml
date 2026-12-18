@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
+retained-token = ["pg_spd_protocol/retained-token"]
 telemetry = [
     "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp",
     "dep:rand", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber",

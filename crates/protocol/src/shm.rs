@@ -39,6 +39,13 @@ use crate::{
     profile::timed,
 };
 
+#[cfg(all(
+    feature = "retained-token",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+mod token;
+
 pub const DEFAULT_MAX_CLIENTS: usize = 8;
 pub const MAX_CLIENTS: usize = 128;
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
@@ -127,23 +134,69 @@ type Factory = PortFactory<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type ClientPort = IoxClient<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type ServerPort = IoxServer<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type OwnerMonitoring = <ipc::Service as iceoryx2::service::Service>::Monitoring;
-type OwnerMonitor = <OwnerMonitoring as Monitoring>::Monitor;
+type CalMonitor = <OwnerMonitoring as Monitoring>::Monitor;
 pub type Request = ActiveRequest<ipc::Service, [u8], RequestTarget, [u8], ()>;
 pub type Pending = PendingResponse<ipc::Service, [u8], RequestTarget, [u8], ()>;
 type Response = iceoryx2::response::Response<ipc::Service, [u8], ()>;
 
-fn owner_monitor(config: &Config, node: UniqueNodeId) -> io::Result<OwnerMonitor> {
+struct OwnerMonitor {
+    cal: CalMonitor,
+    #[cfg(all(
+        feature = "retained-token",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    token: Option<token::RemoteToken>,
+}
+
+impl OwnerMonitor {
+    fn alive(&self) -> io::Result<bool> {
+        #[cfg(all(
+            feature = "retained-token",
+            target_os = "linux",
+            target_pointer_width = "64"
+        ))]
+        if let Some(token) = &self.token {
+            return token.alive();
+        }
+        cal_alive(&self.cal)
+    }
+}
+
+fn cal_alive(monitor: &CalMonitor) -> io::Result<bool> {
+    monitor
+        .state()
+        .map(|state| state == MonitorState::Alive)
+        .map_err(|error| ipc_error("inspect IPC owner monitor", error))
+}
+
+fn owner_monitor(local: &Node<ipc::Service>, node: UniqueNodeId) -> io::Result<OwnerMonitor> {
     // Match the pinned iceoryx2 node-monitor layout, without loading node details.
+    let config = local.config();
     let monitoring = <OwnerMonitoring as NamedConceptMgmt>::Configuration::default()
         .prefix(&config.global.prefix)
         .suffix(&config.global.node.monitor_suffix)
         .path_hint(&config.global.node_dir());
     let name = FileName::new(node.value().to_string().as_bytes())
         .map_err(|error| ipc_error("IPC owner monitor name", error))?;
-    <OwnerMonitoring as Monitoring>::Builder::new(&name)
+    let cal = <OwnerMonitoring as Monitoring>::Builder::new(&name)
         .config(&monitoring)
         .monitor()
-        .map_err(|error| ipc_error("open IPC owner monitor", error))
+        .map_err(|error| ipc_error("open IPC owner monitor", error))?;
+    Ok(OwnerMonitor {
+        #[cfg(all(
+            feature = "retained-token",
+            target_os = "linux",
+            target_pointer_width = "64"
+        ))]
+        token: token::RemoteToken::bind(
+            local.id(),
+            &node,
+            monitoring.path_for(&name).as_bytes(),
+            &cal,
+        )?,
+        cal,
+    })
 }
 
 struct Endpoint {
@@ -636,10 +689,7 @@ impl Client {
                         "IPC service has no storage owner",
                     )
                 })?;
-                Ok((
-                    server_id,
-                    owner_monitor(endpoint.node.config(), server_node)?,
-                ))
+                Ok((server_id, owner_monitor(&endpoint.node, server_node)?))
             },
         )?;
         let port = timed(
@@ -692,12 +742,7 @@ impl Client {
 
     fn check_server(&self, mut timings: Option<&mut OwnerChecks>) -> io::Result<()> {
         time_check(timings.as_deref_mut().map(|t| &mut t.token), || {
-            if self
-                .server_monitor
-                .state()
-                .map_err(|error| ipc_error("inspect IPC owner monitor", error))?
-                != MonitorState::Alive
-            {
+            if !self.server_monitor.alive()? {
                 return Err(io::Error::new(
                     ErrorKind::NotConnected,
                     "original IPC storage owner stopped",
@@ -882,7 +927,7 @@ impl Client {
                 break response;
             }
             // The first empty poll follows a fresh pre-send probe. Keep the ID and
-            // connection checks, but don't reopen the token files back-to-back.
+            // connection checks, but don't probe the token back-to-back.
             let first_wait_until = first_recheck
                 .take()
                 .filter(|due| deadline > *due && Instant::now() < *due && pending.is_connected());
@@ -976,6 +1021,12 @@ pub fn cleanup_config(config: &Config) -> io::Result<CleanupReport> {
     let mut result = Ok(());
     Node::<ipc::Service>::list(config, |state| {
         if let NodeState::Dead(dead) = state {
+            #[cfg(all(
+                feature = "retained-token",
+                target_os = "linux",
+                target_pointer_width = "64"
+            ))]
+            let _guard = token::cleanup_guard();
             match cleanup_result(dead.try_remove_stale_resources()) {
                 Ok(true) => report.deferred += 1,
                 Ok(false) => {}

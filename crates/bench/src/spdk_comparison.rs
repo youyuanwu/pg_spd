@@ -256,29 +256,38 @@ fn poll_ipc() -> Result<()> {
     compare_services(Comparison::Polling)
 }
 
+#[test]
+#[ignore = "requires two patched PG installs differing only in the extension, file and OCF services"]
+fn ipc_client() -> Result<()> {
+    compare_services(Comparison::Client)
+}
+
 enum Comparison {
     Backends,
     Cache,
     ReadDepth,
     Polling,
+    Client,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
-    let controls = if matches!(comparison, Comparison::Backends) {
-        let upstream = path_var("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")?;
+    let clients_only = matches!(comparison, Comparison::Client);
+    let controls = if clients_only || matches!(comparison, Comparison::Backends) {
+        let control = path_var(if clients_only {
+            "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
+        } else {
+            "PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG"
+        })?;
         let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
-        ensure!(
-            upstream != patched,
-            "vanilla requires a separate upstream install"
-        );
+        ensure!(control != patched, "control requires a separate install");
         ensure!(
             spdk_service != file,
             "select distinct SPDK and file service executables"
         );
-        Some((upstream, file))
+        Some((control, file))
     } else {
         None
     };
@@ -290,14 +299,31 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let stop = AtomicBool::new(false);
     let pg = |config: &Path, arg| process::text(Command::new(config).arg(arg));
     let mut arms = vec![];
-    if let Some((upstream, file)) = &controls {
+    if let Some((control, file)) = &controls {
         for flag in ["--cc", "--cflags", "--version"] {
             ensure!(
-                pg(upstream, flag)? == pg(&patched, flag)?,
+                pg(control, flag)? == pg(&patched, flag)?,
                 "PostgreSQL build mismatch: {flag}"
             );
         }
-        arms.push((Mode::Md, upstream, "vanilla", None, false));
+        if clients_only {
+            arms.push((
+                Mode::FileService,
+                control,
+                "file-control",
+                Some(file),
+                false,
+            ));
+            arms.push((
+                Mode::SpdkService,
+                control,
+                "ocf-control",
+                Some(&spdk_service),
+                true,
+            ));
+        } else {
+            arms.push((Mode::Md, control, "vanilla", None, false));
+        }
         arms.push((
             Mode::FileService,
             &patched,
@@ -306,14 +332,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             false,
         ));
     }
-    arms.push((
-        Mode::SpdkService,
-        &patched,
-        "spdk-aio",
-        Some(&spdk_service),
-        false,
-    ));
-    if controls.is_none() {
+    if !clients_only {
+        arms.push((
+            Mode::SpdkService,
+            &patched,
+            "spdk-aio",
+            Some(&spdk_service),
+            false,
+        ));
+    }
+    if controls.is_none() || clients_only {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -329,8 +357,25 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         .chain(std::iter::once(&patched))
     {
         let bin = PathBuf::from(pg(config, "--bindir")?);
-        builds.push(json!({"pg_config":config,"configure":pg(config,"--configure")?,
-            "cflags":pg(config,"--cflags")?, "postgres":process::text(Command::new("sha256sum").arg(bin.join("postgres")))?}));
+        let mut build = json!({"pg_config":config,"configure":pg(config,"--configure")?,
+            "cflags":pg(config,"--cflags")?, "postgres":process::text(Command::new("sha256sum").arg(bin.join("postgres")))?});
+        if clients_only {
+            let extension = PathBuf::from(pg(config, "--pkglibdir")?).join("pg_spd.so");
+            build["extension"] = json!(process::text(Command::new("sha256sum").arg(extension))?);
+        }
+        builds.push(build);
+    }
+    if clients_only {
+        let hash =
+            |i: usize, field: &str| builds[i][field].as_str().unwrap().split_whitespace().next();
+        ensure!(
+            hash(0, "postgres") == hash(1, "postgres"),
+            "different postgres binaries"
+        );
+        ensure!(
+            hash(0, "extension") != hash(1, "extension"),
+            "identical client extensions"
+        );
     }
     write_json(
         &out.join("builds.json"),
@@ -341,14 +386,19 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     )?;
     let mut rows = vec![];
     let client_counts: &[u32] = match comparison {
-        Comparison::ReadDepth | Comparison::Polling => &[4],
+        Comparison::ReadDepth | Comparison::Polling | Comparison::Client => &[4],
         _ => &[1, 4],
     };
     for repetition in 1..=3 {
         for &clients in client_counts {
             let mut digest = None;
             let mut order = arms.clone();
-            order.rotate_left((repetition - 1) % arms.len());
+            let shift = if clients_only {
+                2 * (repetition - 1)
+            } else {
+                repetition - 1
+            };
+            order.rotate_left(shift % arms.len());
             if clients == 4 {
                 order.reverse();
             }
@@ -362,7 +412,12 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             let cases = order
                 .into_iter()
                 .flat_map(|arm| settings.iter().map(move |&setting| (arm, setting)));
-            for ((mode, config, label, service_bin, cached), (depth, poll_ipc)) in cases {
+            for ((mode, config, label, service_bin, cached), setting) in cases {
+                let (depth, poll_ipc) = if clients_only && cached {
+                    (Some(4), true)
+                } else {
+                    setting
+                };
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -403,7 +458,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     if let Some(depth) = depth {
                         row["read_depth"] = json!(depth);
                     }
-                    if matches!(comparison, Comparison::Polling) {
+                    if matches!(comparison, Comparison::Polling | Comparison::Client) {
                         row["poll_ipc"] = json!(poll_ipc);
                     }
                     row["clients"] = json!(clients);

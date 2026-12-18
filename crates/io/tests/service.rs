@@ -421,6 +421,39 @@ fn shared_memory_lifecycle_and_durable_contents_survive_service_restarts() -> io
 }
 
 #[test]
+#[cfg(all(
+    feature = "retained-token",
+    target_os = "linux",
+    target_pointer_width = "64"
+))]
+fn replaced_owner_context_rejects_mutation_even_with_live_server() -> io::Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut service = Service::new()?;
+    let config = shm::endpoint_config(&service.ipc)?;
+    let mut contexts = Vec::new();
+    for entry in fs::read_dir(OsStr::from_bytes(config.global.node_dir().as_bytes()))? {
+        let path = entry?.path();
+        if path.as_os_str().as_bytes().ends_with(b"_context") {
+            contexts.push(path);
+        }
+    }
+    let [context] = contexts.as_slice() else {
+        panic!("expected only the server's context, found {contexts:?}");
+    };
+    let mut client = service.client(2)?;
+    client.ping()?;
+    let saved = service.ipc.join("original-context");
+    fs::rename(context, &saved)?;
+    fs::copy(&saved, context)?;
+    let result = client.create(MAIN, OperationMode::Normal);
+    fs::rename(saved, context)?;
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotConnected);
+    assert!(!service.client(3)?.exists(MAIN)?);
+    service.stop(false)
+}
+
+#[test]
 fn concurrent_clients_share_one_consistent_store() -> io::Result<()> {
     let mut service = Service::new()?;
     thread::scope(|scope| -> io::Result<()> {

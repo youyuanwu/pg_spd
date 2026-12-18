@@ -237,6 +237,34 @@ server in the same process is not the original owner. No liveness result is
 cached across requests. Recheck the node-monitor naming/configuration when
 upgrading the pinned iceoryx2 version.
 
+### Client owner checks
+
+**Experimental retained token (64-bit Linux).** To try this with either
+storage service, build the PostgreSQL **client extension** in a separate,
+stopped installation:
+
+```sh
+cargo pgrx install --release --package pg_spd --features retained-token \
+  --pg-config "$PGRX_HOME/pg19/bin/pg_config" --cargo=--locked
+```
+
+No service flag or wire change is required. The default still uses the
+CAL monitor directly: the cheaper
+probe did not consistently improve [end-to-end performance](benchmark-infrastructure.md#retaining-client-owner-token-descriptors).
+
+After CAL verifies a remote node, the client retains three descriptors
+for its `FileLockMonitoring` state, cleaner lock and context. Each probe
+revalidates all three paths against the original files, rereads the
+16-byte process identity, and queries both POSIX locks with `F_GETLK`.
+The cleaner must be unlocked and the original owner must hold the state
+write lock. A missing or changed token fails the exchange; the client
+does not rebind. The independent server-ID check still runs. Same-process
+owners and PIDs that cannot be matched across namespaces use CAL directly.
+Closing a local lock descriptor can release that process's locks, so the
+client never opens its own state guard and serializes cleaner descriptor
+release with local stale-node removal. Recheck these layout and locking
+assumptions on any iceoryx2 upgrade.
+
 On an empty response poll, verify the registered server ID and pending connection.
 Only the **first** such poll may omit a second token probe: the request must still
 be connected, less than one 100 ms liveness interval must have elapsed since the

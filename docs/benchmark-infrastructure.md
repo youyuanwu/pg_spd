@@ -1629,6 +1629,59 @@ The check still runs before every send. Client waiting overlaps service
 execution; do not sum these columns or attribute the entire exchange change
 to a single stage.
 
+##### Retaining client owner-token descriptors
+
+The `spdk_comparison::ipc_client` probe uses the equal-CPU environment
+above, with `PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG` instead of the vanilla
+install. Use two private patched PG19 installs with identical server
+binaries, one with the default extension (control) and the other with
+[`retained-token`](storage-service.md#client-owner-checks)
+(`PG_SPD_BENCH_TEST_PG_CONFIG`). The probe checks server and extension
+hashes. Supply the same release file and OCF-capable SPDK services for
+both clients and a new output directory.
+
+```sh
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::ipc_client \
+  -- --exact --ignored --nocapture
+```
+
+On the four-vCPU VM, the initial comparison against `380dcff` used CPUs
+`0,2` for PostgreSQL and storage, `3` for pgbench, four clients, 8 MiB
+shared buffers and durable writes. SPDK used OCF WT, read depth four and
+reactor polling. The middle repetition reversed the client order. All
+48 unprofiled windows succeeded (468,480 transactions); all 12 fixtures
+reconciled after restart. Medians of three runs, control / retained:
+
+| Service | Workload | TPS | p99 ms |
+|---|---|---:|---:|
+| File | Point read | 18,405 / 19,932 | 0.588 / 0.528 |
+| File | Whole-heap scan | 119.13 / 125.43 | 49.04 / 48.72 |
+| File | Insert | 1,335 / 1,353 | 13.34 / 14.91 |
+| File | Update | 421 / 431 | 38.59 / 37.45 |
+| SPDK OCF WT | Point read | 16,527 / 15,946 | 0.544 / 0.582 |
+| SPDK OCF WT | Whole-heap scan | 117.18 / 118.97 | 47.54 / 55.22 |
+| SPDK OCF WT | Insert | 1,350 / 1,341 | 14.27 / 15.18 |
+| SPDK OCF WT | Update | 427 / 442 | 43.54 / 42.98 |
+
+Keep the feature opt-in. File point reads improved in all pairs, but
+SPDK point throughput fell 3.5% at the median and scan tails varied
+(one retained SPDK run reached 123.84 ms p99). For 32,768 SPDK point
+transactions, median PostgreSQL CPU time fell from 2.24 to 2.13 s while
+service CPU rose from 1.52 to 1.78 s. A faster client probe does not
+guarantee a faster workload under a shared CPU budget.
+
+Separate unpinned release diagnostics with the final feature switch used
+`--clients 4 --warmup 1 --seconds 5 --ipc-root /dev/shm --profile-io-every 8`.
+For SPDK point reads (4 MiB pool, same OCF and polling settings), mean
+pre-send token time fell from 28.11 to 10.43 us and exchange time from
+83.90 to 64.74 us. For file scans (`--scan-buffers-mib 8`), token time
+fell from 17.83 to 5.05 us and exchange time from 91.06 to 77.85 us.
+All 39,807 sampled reads completed with one pre-send token and one
+server-ID check each. A separate Linux syscall trace showed six calls
+per steady remote probe (three path stats, one positional read and two
+lock queries) instead of 13, with no per-probe opens or closes.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded
