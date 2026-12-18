@@ -948,6 +948,39 @@ checkpoint, elapsed time fell by 19.1% and 17.8%, respectively. Mixed mode
 had higher throughput than both controls in every repetition. These results
 do not establish a benefit for durable writes, other workloads or native NVMe.
 
+##### Mixed SPDK writes vs upstream during checkpoints
+
+Use the SPDK release environment above, an extension built with
+[`retained-token`](storage-service.md#client-owner-checks), and a separate
+`PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG` for unmodified PG19. Run without
+`taskset`, like the preceding 4 MiB checkpoint probes:
+
+```sh
+cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
+  checkpoint_writes::updates::compare_upstream_mixed_io -- --exact --ignored
+```
+
+The probe rotates vanilla md and two OCF WT `--io-depth 4` configurations
+with `pg_spd.checkpoint_writes=on`. Only the IPC polling policy differs
+between the SPDK arms. With the same builds as the [equal-CPU comparison](#mixed-spdk-io-vs-upstream),
+all 27,648 transactions and 27 in-workload checkpoints succeeded. Each of
+the 18 SPDK checkpoints issued exactly one service barrier. All nine
+post-restart history and balance checks produced the same digest.
+
+| Median of three runs | TPS | % of vanilla | p99 ms | Final checkpoint s | Elapsed incl. final checkpoint s |
+|---|---:|---:|---:|---:|---:|
+| Vanilla | 910 | 100% | 48.00 | 0.308 | 3.716 |
+| SPDK `--poll-ipc` | 773 | 84.9% | 20.21 | 0.338 | 4.320 |
+| SPDK `--poll-ipc-yield` | 776 | 85.2% | 21.27 | 0.392 | 4.410 |
+
+Yielding made little difference to foreground updates and did not reduce
+end-to-end time. Vanilla's three checkpoint windows totaled 0.925 s at
+the median, versus 2.089 s with yielding. Median throughput during / between
+those windows was 298 / 1,144 TPS for vanilla and 767 / 776 for yielding.
+This is a fresh comparison: vanilla was slower here than the historical
+1,227 TPS run. Do not attribute the entire change in relative throughput
+to the SPDK implementation.
+
 #### Where update backends wait
 
 For a separate diagnostic, use the same release binaries and
@@ -1730,6 +1763,55 @@ that each transfer needs less work. Scans did not route identical numbers
 of pages: concurrent scans can share PostgreSQL buffers. Both read workloads
 improved in every pair; writes did not. These results are for sharing a CPU,
 not a dedicated reactor core or native NVMe.
+
+##### Mixed SPDK I/O vs upstream
+
+Use the [equal-CPU environment](#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux)
+with a fresh `PG_SPD_BENCH_OUTPUT`, the unmodified upstream and patched
+`pg_config` paths, a [`retained-token` extension](storage-service.md#client-owner-checks),
+and an OCF-enabled release SPDK service. No file service is needed.
+
+```sh
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::mixed_upstream \
+  -- --exact --ignored --nocapture
+```
+
+The three arms rotate over three repetitions with four clients, 8 MiB
+shared buffers, server CPUs `0,2` and pgbench on `3`. Vanilla is a fresh
+build of unmodified PG19 `5fb0166`, with no preload. The patched server
+`4542357` uses the same GCC flags and assertions. Both SPDK arms use the
+same release service from `a735974`, SPDK 26.09 file-backed AIO with
+`--ocf-wt --io-depth 4` and `pg_spd.checkpoint_writes=on`. Unlike the
+earlier durable `--read-depth` probes, disjoint buffered overwrites can
+overlap reads. `rows.json` reports `io_depth`, not `read_depth`, for these
+arms. WAL, synchronous commit, checksums, fsync and full-page writes stay on.
+
+All 351,360 transactions succeeded across 36 windows; all nine restarts
+reconciled. The twelve SPDK write windows each recorded one final
+`checkpoint_sync`. Medians of three runs; TPS excludes the final checkpoint.
+Latency columns are vanilla / continuous polling / idle yielding.
+
+| Workload | Vanilla TPS | `--poll-ipc` TPS | `--poll-ipc-yield` TPS | Yield / vanilla | p99 ms |
+|---|---:|---:|---:|---:|---:|
+| Point read | 52,329 | 15,703 | 18,831 | 36.0% | 0.143 / 0.626 / 0.533 |
+| Whole-heap scan | 355.13 | 117.83 | 151.27 | 42.6% | 16.28 / 44.11 / 40.74 |
+| Insert | 1,485 | 1,356 | 1,309 | 88.2% | 4.67 / 13.04 / 18.91 |
+| Update | 1,153 | 937 | 968 | 84.0% | 26.33 / 16.54 / 17.02 |
+
+Yielding improved point reads by 19.9% and scans by 28.4% over continuous
+polling. Inserts slowed in all pairs. Keep the outliers: all four clients
+had overlapping 1.20-1.22 s transactions in the third yielding insert run
+(695 TPS), and overlapping 427-598 ms transactions in the first continuous
+polling update run (778 TPS). The causes were not established.
+
+Including the final checkpoint, inserts took 2.145 / 2.414 / 2.509 s and
+updates took 3.116 / 4.528 / 4.364 s. For updates, yielding thus reached
+**71.4% of vanilla end-to-end throughput**, not 84.0%. Median final
+checkpoint duration was 0.435 / 1.175 / 1.156 s. PostgreSQL reported
+213 / 1,149 / 1,130 ms of checkpoint write time versus 185 / 4 / 5 ms
+of sync time. These are PostgreSQL phases, not device timings. See also
+the [separate 4 MiB in-workload checkpoint test](#mixed-spdk-writes-vs-upstream-during-checkpoints).
 
 #### Isolating transport with a matched request replay
 

@@ -193,13 +193,16 @@ fn measure_updates(
         Policy::DurableOcf
             | Policy::BufferedOcf
             | Policy::BufferedOcfRead4
-            | Policy::BufferedOcfIo4
+            | Policy::BufferedOcfIo4(_)
     );
     fixture.spdk_depth = match policy {
         Policy::BufferedRead4 | Policy::BufferedOcfRead4 => Some(pg_spd_io::ReactorDepth::Reads(4)),
-        Policy::BufferedIo4 | Policy::BufferedOcfIo4 => Some(pg_spd_io::ReactorDepth::Pages(4)),
+        Policy::BufferedIo4 | Policy::BufferedOcfIo4(_) => Some(pg_spd_io::ReactorDepth::Pages(4)),
         _ => None,
     };
+    if let Policy::BufferedOcfIo4(ipc_mode) = policy {
+        fixture.ipc_mode = ipc_mode;
+    }
     eprintln!("Update fixture: {}", fixture.path().display());
     let capacity = (mode == Mode::FileService).then_some(STORE_MIB);
     fixture.provision_pgbench(options, stop, policy.buffered(), capacity)?;
@@ -473,7 +476,14 @@ fn compare_spdk_buffered_concurrency() -> Result<()> {
         Mode::SpdkService,
         &[
             (4, &[Buffered, BufferedRead4, BufferedIo4]),
-            (4, &[BufferedOcf, BufferedOcfRead4, BufferedOcfIo4]),
+            (
+                4,
+                &[
+                    BufferedOcf,
+                    BufferedOcfRead4,
+                    BufferedOcfIo4(ReactorIpc::Threaded),
+                ],
+            ),
         ],
         Instrumentation::Off,
         None,
@@ -535,21 +545,38 @@ fn run_updates(groups: &[(u32, &[Policy])], instrumentation: Instrumentation) ->
 #[test]
 #[ignore = "requires upstream PG19 and a separate matching checkpoint-hook PostgreSQL install"]
 fn compare_upstream_updates() -> Result<()> {
+    compare_upstream(
+        Mode::FileService,
+        &[
+            Policy::Native,
+            Policy::Durable,
+            Policy::Buffered,
+            Policy::BufferedScopedGrowth,
+        ],
+    )
+}
+
+#[test]
+#[ignore = "requires upstream PG19, patched PG19 and an OCF-enabled SPDK service"]
+fn compare_upstream_mixed_io() -> Result<()> {
+    compare_upstream(
+        Mode::SpdkService,
+        &[
+            Policy::Native,
+            Policy::BufferedOcfIo4(ReactorIpc::Poll),
+            Policy::BufferedOcfIo4(ReactorIpc::PollYield),
+        ],
+    )
+}
+
+fn compare_upstream(service: Mode, policies: &[Policy]) -> Result<()> {
     let upstream = PathBuf::from(
         env::var_os("PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG")
             .context("select the unmodified upstream PostgreSQL pg_config")?,
     );
     run_updates_with_baseline(
-        Mode::FileService,
-        &[(
-            4,
-            &[
-                Policy::Native,
-                Policy::Durable,
-                Policy::Buffered,
-                Policy::BufferedScopedGrowth,
-            ],
-        )],
+        service,
+        &[(4, policies)],
         Instrumentation::Off,
         Some(&upstream),
     )

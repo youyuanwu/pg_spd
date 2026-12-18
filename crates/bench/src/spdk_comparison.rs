@@ -312,6 +312,12 @@ fn idle_yield() -> Result<()> {
     compare_services(Comparison::IdleYield)
 }
 
+#[test]
+#[ignore = "requires upstream PG19, patched PG19 and an OCF-enabled SPDK service"]
+fn mixed_upstream() -> Result<()> {
+    compare_services(Comparison::MixedUpstream)
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -319,6 +325,7 @@ enum Comparison {
     Polling,
     Client,
     IdleYield,
+    MixedUpstream,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
@@ -326,7 +333,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let clients_only = matches!(comparison, Comparison::Client | Comparison::IdleYield);
-    let control = if clients_only || matches!(comparison, Comparison::Backends) {
+    let mixed = matches!(comparison, Comparison::MixedUpstream);
+    let control = if clients_only || mixed || matches!(comparison, Comparison::Backends) {
         let control = path_var(if clients_only {
             "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
         } else {
@@ -392,7 +400,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             false,
         ));
     }
-    if !clients_only {
+    if !clients_only && !mixed {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -401,7 +409,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             false,
         ));
     }
-    if control.is_none() || clients_only {
+    if !matches!(comparison, Comparison::Backends) {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -445,14 +453,17 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         Comparison::ReadDepth
         | Comparison::Polling
         | Comparison::Client
-        | Comparison::IdleYield => &[4],
+        | Comparison::IdleYield
+        | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
     for repetition in 1..=3 {
         for &clients in client_counts {
             let mut digest = None;
             let mut order = arms.clone();
-            let shift = if matches!(comparison, Comparison::Client) {
+            let shift = if mixed {
+                0
+            } else if matches!(comparison, Comparison::Client) {
                 2 * (repetition - 1)
             } else {
                 repetition - 1
@@ -461,27 +472,34 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             if clients == 4 {
                 order.reverse();
             }
-            let mut settings = match comparison {
-                Comparison::ReadDepth => vec![
-                    (Some(1), Threaded),
-                    (Some(2), Threaded),
-                    (Some(4), Threaded),
-                ],
-                Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
-                Comparison::IdleYield => vec![(Some(4), Poll), (Some(4), PollYield)],
-                _ => vec![(None, Threaded)],
-            };
-            let shift = (repetition - 1) % settings.len();
-            settings.rotate_left(shift);
-            let cases = order
-                .into_iter()
-                .flat_map(|arm| settings.iter().map(move |&setting| (arm, setting)));
-            for ((mode, config, label, service_bin, cached), setting) in cases {
-                let (depth, ipc_mode) = if matches!(comparison, Comparison::Client) && cached {
-                    (Some(4), Poll)
-                } else {
-                    setting
+            let mut cases = Vec::new();
+            for arm in order {
+                let cached = arm.4;
+                let mut settings = match comparison {
+                    Comparison::ReadDepth => vec![
+                        (Some(1), Threaded),
+                        (Some(2), Threaded),
+                        (Some(4), Threaded),
+                    ],
+                    Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
+                    Comparison::Client if cached => vec![(Some(4), Poll)],
+                    Comparison::IdleYield | Comparison::MixedUpstream if cached => {
+                        vec![(Some(4), Poll), (Some(4), PollYield)]
+                    }
+                    _ => vec![(None, Threaded)],
                 };
+                if !mixed {
+                    let shift = (repetition - 1) % settings.len();
+                    settings.rotate_left(shift);
+                }
+                cases.extend(settings.into_iter().map(|setting| (arm, setting)));
+            }
+            if mixed {
+                // Rotate the two SPDK modes and the single vanilla case as peers.
+                cases.rotate_left(repetition - 1);
+            }
+            for ((mode, config, label, service_bin, cached), (depth, ipc_mode)) in cases {
+                let buffered = mixed && mode == Mode::SpdkService;
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -501,15 +519,29 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
                 f.ocf_wt = cached;
-                f.spdk_depth = depth.map(pg_spd_io::ReactorDepth::Reads);
+                f.spdk_depth = depth.map(if buffered {
+                    pg_spd_io::ReactorDepth::Pages
+                } else {
+                    pg_spd_io::ReactorDepth::Reads
+                });
                 f.ipc_mode = ipc_mode;
-                f.provision(&opts, &stop)?;
+                f.provision_pgbench(&opts, &stop, buffered, None)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
                 db.batch_execute("CREATE TABLE bench_insert(client_id int NOT NULL, payload text NOT NULL) TABLESPACE bench_target")?;
                 drop(db);
                 f.restart_pg(&stop)?;
                 let mut db = f.connect()?;
+                if buffered {
+                    ensure!(
+                        db.query_one(
+                            "SELECT current_setting('pg_spd.checkpoint_writes')::bool",
+                            &[]
+                        )?
+                        .try_get::<_, bool>(0)?,
+                        "buffered policy not active"
+                    );
+                }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
                 f.scan_geometry()?;
                 for (wl, n, warmup) in [
@@ -520,10 +552,14 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 ] {
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
-                    if let Some(depth) = depth {
+                    if buffered {
+                        row["io_depth"] = json!(depth);
+                        row["checkpoint_writes"] = json!(true);
+                        row["yield_idle"] = json!(ipc_mode == PollYield);
+                    } else if let Some(depth) = depth {
                         row["read_depth"] = json!(depth);
                     }
-                    if matches!(comparison, Comparison::Polling) || clients_only {
+                    if matches!(comparison, Comparison::Polling) || clients_only || buffered {
                         row["poll_ipc"] = json!(ipc_mode != Threaded);
                     }
                     if matches!(comparison, Comparison::IdleYield) {

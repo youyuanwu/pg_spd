@@ -1,4 +1,5 @@
 use super::*;
+use pg_spd_io::ReactorIpc;
 use postgres::Client;
 
 mod updates;
@@ -15,7 +16,7 @@ enum Policy {
     BufferedRead4,
     BufferedIo4,
     BufferedOcfRead4,
-    BufferedOcfIo4,
+    BufferedOcfIo4(ReactorIpc),
     BufferedGrowthReads,
     BufferedScopedGrowth,
 }
@@ -30,7 +31,9 @@ impl Policy {
             Self::BufferedRead4 => "buffered-read4",
             Self::BufferedIo4 => "buffered-io4",
             Self::BufferedOcfRead4 => "buffered-ocf-read4",
-            Self::BufferedOcfIo4 => "buffered-ocf-io4",
+            Self::BufferedOcfIo4(ReactorIpc::Threaded) => "buffered-ocf-io4",
+            Self::BufferedOcfIo4(ReactorIpc::Poll) => "buffered-ocf-io4-poll",
+            Self::BufferedOcfIo4(ReactorIpc::PollYield) => "buffered-ocf-io4-yield",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
@@ -44,7 +47,7 @@ impl Policy {
                 | Self::BufferedRead4
                 | Self::BufferedIo4
                 | Self::BufferedOcfRead4
-                | Self::BufferedOcfIo4
+                | Self::BufferedOcfIo4(_)
                 | Self::BufferedGrowthReads
                 | Self::BufferedScopedGrowth
         )
