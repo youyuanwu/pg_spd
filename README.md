@@ -58,8 +58,8 @@ cargo install just --locked --jobs 2
 ```
 
 The [rust-spdk-io](./rust-spdk-io) submodule pins the Rust bindings for the
-[experimental SPDK physical backend](docs/spdk-page-io-design.md#file-backed-blobstore-probe)
-and [opt-in file-backed SPDK service](docs/storage-service.md#spdk-file-backed-service).
+[experimental SPDK physical backend](docs/service/spdk.md#file-backed-blobstore-probe)
+and [opt-in file-backed SPDK service](docs/service/spdk.md#spdk-file-backed-service).
 Run `git submodule update --init rust-spdk-io` before resolving workspace
 dependencies. Default builds, including the file service, do not compile
 the bindings or require the native SPDK SDK.
@@ -69,7 +69,7 @@ Declare dependency versions and paths in `[workspace.dependencies]` and inherit
 them with `workspace = true` in each crate. Use `-p pg_spd_spdk` to select the
 SPDK crate, or `--workspace` to include it alongside the default members.
 
-Both storage executables have an optional [OpenTelemetry exporter](docs/storage-service.md#opentelemetry).
+Both storage executables have an optional [OpenTelemetry exporter](docs/service/telemetry.md#opentelemetry).
 It is compiled out by default and does not run in PostgreSQL.
 
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
@@ -115,9 +115,9 @@ just check
   service restart, concurrent clients, killed-client/loan cleanup, deadlines,
   caller signal-handler preservation, deterministic worker overlap/order,
   object-budget rejection/reopen, cleanup contention, failure draining, and transport failures. It needs no
-  PostgreSQL or SPDK build. See the [storage contract](docs/storage-backend.md),
-  [page-store engine](docs/page-store.md), and
-  [service/transport](docs/storage-service.md) for boundaries and limitations.
+  PostgreSQL or SPDK build. See the [storage contract](docs/architecture/storage-backend.md),
+  [page-store engine](docs/architecture/page-store.md), and
+  [service/transport](docs/service/README.md) for boundaries and limitations.
 - `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
   extension preloaded. It checks that changing routing or completion mode within
   a session is rejected, and that redo truncation of an already-shorter fork
@@ -178,11 +178,11 @@ a separate Cargo profile and is not required for the development checks.
 ## Try the adapter
 
 For the independent file-backed service, see the
-[disposable service workflow](docs/storage-service.md). The PostgreSQL adapter
+[disposable service workflow](docs/service/README.md). The PostgreSQL adapter
 below still uses md; starting the service does not change that routing.
 The service documentation also describes the
-[PostgreSQL wait probe](docs/storage-service.md#postgresql-wait-probe) and the
-[restricted external-storage mode](docs/storage-service.md#restricted-postgresql-storage-mode).
+[PostgreSQL wait probe](docs/service/README.md#postgresql-wait-probe) and the
+[restricted external-storage mode](docs/service/README.md#restricted-postgresql-storage-mode).
 
 Install with `just install`. In a disposable cluster using this project's
 patched PG19 build, configure:
@@ -253,6 +253,6 @@ this is an integration diagnostic, not a performance benchmark.
 
 ## Design
 
-See [the page-I/O design](docs/spdk-page-io-design.md) for the architecture,
+See [the page-I/O design](docs/architecture/overview.md) for the architecture,
 backend abstraction, IPC candidates, and correctness milestones, and the
-[physical storage contract](docs/storage-backend.md) for the file implementation.
+[physical storage contract](docs/architecture/storage-backend.md) for the file implementation.

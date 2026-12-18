@@ -202,7 +202,7 @@ This tests RAM in PostgreSQL, not OCF or competing placements of the same RAM.
 
 ## Write-through OCF with PostgreSQL unchanged
 
-The opt-in [OCF service](../storage-service.md#spdk-file-backed-service) caches
+The opt-in [OCF service](../service/spdk.md#spdk-file-backed-service) caches
 the AIO image below Blobstore. First test the storage path without SQL:
 set `PG_SPD_OCF_TRACE` to the captured `offset<TAB>length` sequence described
 above and `PG_SPD_OCF_OUTPUT` to a new result directory. With the OCF-enabled

@@ -71,7 +71,7 @@ The `spdk_comparison::ipc_client` probe uses the
 with `PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG` instead of the vanilla
 install. Use two private patched PG19 installs with identical server
 binaries, one with the default extension (control) and the other with
-[`retained-token`](../storage-service.md#client-owner-checks)
+[`retained-token`](../service/ipc.md#client-owner-checks)
 (`PG_SPD_BENCH_TEST_PG_CONFIG`). The probe checks server and extension
 hashes. Supply the same release file and OCF-capable SPDK services for
 both clients and a new output directory.

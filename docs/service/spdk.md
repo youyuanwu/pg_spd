@@ -1,0 +1,200 @@
+# SPDK service
+
+For a first build, start with the [SDK and standalone probe](#file-backed-blobstore-probe).
+For PostgreSQL, follow the [cluster setup and restrictions](README.md#restricted-postgresql-storage-mode).
+
+## SPDK file-backed service
+
+On Linux, configure the [pinned SPDK SDK](#file-backed-blobstore-probe)
+and build the optional binary. Use existing private mode-0700 directories on
+a filesystem supporting direct I/O (tested on ext4). For example:
+
+```sh
+cargo build -j 2 --locked -p pg_spd_spdk --bin pg_spd_spdk_io
+service="${CARGO_TARGET_DIR:-target}/debug/pg_spd_spdk_io"
+root=$(mktemp -d /var/tmp/pg-spd-demo.XXXXXX)
+install -d -m 700 "$root/store" "$root/ipc"
+"$service" init "$root/store" 12345
+"$service" serve "$root/store" "$root/ipc" 12345 --max-clients 8
+```
+
+For PostgreSQL use its actual system identifier in place of `12345`.
+`init` exclusively creates `store.aio` (256 MiB logical image, 129 object
+slots including the journal). `serve` only opens it. Both hold the inode lock,
+attach that same file via `/proc/self/fd`, disable PCI/hugepages and use a
+private SPDK administration socket inside the store directory. No raw device
+or PostgreSQL/extension changes are required.
+
+### Optional RAM cache
+
+On Linux, the pinned SPDK 26.09 SDK
+includes OCF by default. For an older CMake build directory with OCF disabled,
+reconfigure with `-DSPDK_WITH_OCF=ON` and rebuild the SDK. Point
+`PKG_CONFIG_PATH` and `LD_LIBRARY_PATH` at that SDK. Build the service with
+`cargo build --release --locked -p pg_spd_spdk --features ocf`. Format the
+private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.
+The default build does not link OCF; it rejects the flag, and even an
+OCF-enabled binary uses plain AIO unless requested.
+
+The cache is a fresh 64 MiB malloc bdev in write-through mode with 4 KiB
+lines; the AIO image remains the backing store. Neither the cache contents nor
+the cache device must survive a restart. Blobstore still issues explicit
+flushes through the selected bdev; never switch the live cache mode or treat
+RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
+in its plain mode: the pinned module's request pools initialize at startup
+and failed to initialize with 512 MiB on the test VM. The normal, non-OCF
+build retains its 512 MiB setting. See the [cache comparison](../investigations/spdk-page-cache.md#write-through-ocf-with-postgresql-unchanged).
+`cargo test --locked -p pg_spd_spdk --features ocf --test blob_reopen`
+formats the plain core and reopens through a fresh cache, including injection
+of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
+side of the checkpoint barrier were also tested with `serve --ocf-wt`.
+
+**Do not use volatile OCF write-back.** The normal bdev flush can succeed
+with dirty pages and journal records still in RAM. The
+[cache-loss probe](../investigations/spdk-ocf-write-back.md#volatile-ocf-write-back) lost both
+acknowledged overwrites and a length change on reopen. There is no
+`--ocf-wb` service flag. A successful clean shutdown is not a test of this
+boundary.
+
+### I/O depth and queued writes
+
+**Optional concurrent reads.** `serve --read-depth 2` or `--read-depth 4`
+allows consecutive reads from multiple clients to overlap on one SPDK
+reactor, even for the same pages of one fork. The default `--read-depth 1`
+is serial. The setting works with both plain AIO and `--ocf-wt`. It does
+not change PostgreSQL requests or the per-client limit of one exchange.
+
+**Optional concurrent buffered writes.** Use `serve --io-depth 2` or
+`--io-depth 4` **instead of** `--read-depth` to also overlap existing-page
+`BufferedWrite` requests. This does not enable checkpoint writes in PostgreSQL
+or change `Write` durability. Reads may overlap each other. If either request
+is a buffered write, they must target different relation forks or disjoint
+page ranges. The scheduler checks the complete range against both active
+and earlier queued requests, so a read cannot pass a waiting overwrite of
+the same page. Independent requests can still pass that waiter.
+
+**Optional queued writes.** `serve --queue-writes` replaces both depth
+flags. It selects mixed I/O at depth four, and allows the service to reply
+to a **single-page** `BufferedWrite` after validation, copying into owned DMA
+memory and successful Blobstore submission. PostgreSQL must still have
+`pg_spd.checkpoint_writes=on` to issue buffered writes. For example:
+
+```sh
+pg_spd_spdk_io serve "$store" "$ipc" "$cluster_id" --queue-writes --poll-ipc-yield
+```
+
+The checkpointer can now send the next page before the preceding transfer
+completes. There are at most four active page operations, **not** four per
+client. At capacity the scheduler waits for a completion before admitting
+another operation. A reply releases an IPC slot, not the storage slot or
+its range. Overlapping reads and writes wait for completion; there is no
+cache lookup or write merging. Multi-page buffered writes still wait for
+all chunks. Durable writes, growth, journal and lifecycle operations do not
+use early replies. Plain AIO and OCF write-through are both supported.
+
+Submission rejection and inline failures are reported on the original
+request. An error after an early reply is logged and fences the mount:
+subsequent requests, including checkpoint `Sync`, cannot succeed. There
+is no second reply or automatic replay. Request telemetry measures through
+the reply attempt, not the lifetime of the deferred transfer. See the
+[queued write comparison](../investigations/spdk-queued-writes.md#queued-spdk-writes).
+
+### IPC scheduling
+
+**Optional reactor polling.** By default a separate IPC thread waits on
+notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
+instead polls iceoryx2 on the existing SPDK reactor, without another polling
+thread. The frontend yields to storage and native completion processing
+when no reply is ready. This avoids waking a separate thread per completion,
+but IPC work including periodic node cleanup now competes with storage on
+one core. Client notifications, liveness checks and the wire format do not
+change. See the [measured tradeoffs](../investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
+
+On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
+Both run IPC on the storage reactor. The yielding mode asks the OS to run
+another runnable thread when the completion queue is empty and **no request
+loans or queued writes are outstanding**. It never sleeps or waits for an IPC event, and it
+keeps polling while any accepted request needs progress. Unlike yielding a
+Rust future to the SPDK executor, this can give PostgreSQL time on the same
+CPU. It is not an idle power-saving mode: without competing work the OS can
+immediately schedule the reactor again. Keep this opt-in; [read gains came
+with mixed write results](../investigations/spdk-ipc-polling.md#yielding-an-idle-spdk-reactor).
+
+### Ordering, shutdown and profiling
+
+In all modes the IPC frontend binds only after store recovery. It holds no
+more request loans than the selected depth. Only owned frames, slot numbers
+and optional timing data reach the scheduler, not the loans themselves.
+Replies can complete out of order through their original loans.
+Other clients can queue at the shared-memory endpoint. Every operation outside
+the selected group, including `Write`, `Sync`, growth and lifecycle changes,
+drains preceding work and executes alone before later requests can start.
+`Write` waits for a whole-device flush. With experimental
+[checkpoint writes](README.md#restricted-postgresql-storage-mode), `BufferedWrite`
+normally waits for the Blobstore overwrite, not a flush. A subsequent
+`Sync` drains all prior submissions, checks their results and flushes
+the entire bdev, including through OCF. A failed flush fences the store.
+The service installs its own SIGINT/SIGTERM handlers before
+SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
+admission; accepted work completes,
+the healthy store is synced and unloaded, and only then is SPDK stopped.
+File-specific workers, tracing and capture options do not apply. SPDK supports
+the same `serve --profile-every N --profile-output NEW_FILE` signals as the
+file service, with a [read-specific report](../benchmarks/profiling.md#optional-steady-state-profiling).
+
+## PostgreSQL recovery test
+
+To run the PostgreSQL lifecycle/WAL recovery case with the installed extension
+and repo-local PG19, use the absolute path of the binary just built:
+
+```sh
+TMPDIR=/var/tmp PG_SPD_TEST_SPDK_SERVICE="$(realpath "$service")" \
+  cargo test --locked -p pg_spd_e2e --test smgr \
+  ipc_wait::service_backed_relations_preserve_lifecycle_and_wal_recovery -- --exact
+```
+
+Without this environment variable the E2E fixture still starts the file
+service. The recovery case checks cold reads, externally stored forks, checksum
+failure on an intentionally damaged page, crash/WAL replay, and rejection of
+a replacement service. The ignored `buffered_checkpoint_recovery_on_either_side_of_barrier`
+case additionally needs a PostgreSQL installation and extension built with the
+matching checkpoint callback and injection points (`PG_SPD_TEST_PG_CONFIG`).
+Both sides of that checkpoint test passed on a private ext4 AIO image. This is
+not a hardware power-loss test.
+
+
+## File-backed Blobstore probe
+
+The [standalone contract test](../../crates/spdk/tests/blob_reopen.rs) runs on
+Linux without PCI, hugepages, root, or PostgreSQL. Each fixture uses an exclusively
+locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting direct I/O; tested
+on ext4). Children run one at a time, each with a single reactor and 512 MiB
+of SPDK memory. The SPDK crate is a workspace member but is not built by default.
+
+Initialize the `rust-spdk-io` submodule and use its [SPDK 26.09 SDK](../../rust-spdk-io/README.md#install-spdk-ubuntudebian)
+with bundled DPDK 26.03.0. For a system install, set `PKG_CONFIG_PATH` to
+`/opt/spdk/lib/pkgconfig`. For the locally built `.deb`, a private extraction
+also works:
+
+```sh
+sdk="$HOME/.local/share/pg_spd/spdk-26.09"
+dpkg-deb -x rust-spdk-io/build/spdk_26.09_amd64.deb "$sdk"
+export PKG_CONFIG_PATH="$sdk/opt/spdk/lib/pkgconfig"
+export PKG_CONFIG_RELOCATE_PATHS=1
+export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+```
+
+From the repository root, run:
+
+```sh
+cargo test -j 2 --locked -p pg_spd_spdk --test blob_reopen
+```
+
+This runs the same exact byte-I/O and page-store contract cases as the POSIX
+file backend. On SPDK it also fails a bdev flush after writing page six, checks
+the fence, and exits before unloading. A fresh process replays the journal and
+verifies the old five-page EOF and contents. A successful retry then exits at
+acknowledgement *without* unloading; a final reopen verifies the six pages.
+The [physical format and barriers](../architecture/storage-backend.md#spdk-blobstore) are
+independent of the shared journal's relation identity and logical length.
+This tests process restart, not power loss, real NVMe, or PostgreSQL recovery.

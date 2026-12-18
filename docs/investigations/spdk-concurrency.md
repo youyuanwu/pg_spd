@@ -18,7 +18,7 @@ taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
   -- --exact --ignored --nocapture
 ```
 
-This varies only the [service read depth](../storage-service.md#spdk-file-backed-service)
+This varies only the [service read depth](../service/spdk.md#spdk-file-backed-service)
 within each device configuration. Four clients can keep up to four requests
 outstanding; one client cannot exercise overlap. In each of three repetitions
 the probe alternates which device runs first and rotates depths `1,2,4` so
@@ -101,7 +101,7 @@ do not establish a benefit for durable writes, other workloads or native NVMe.
 ## Mixed SPDK writes vs upstream during checkpoints
 
 Use the [SPDK checkpoint setup](checkpoint-writes.md#spdk-updates-across-checkpoints), an extension built with
-[`retained-token`](../storage-service.md#client-owner-checks), and a separate
+[`retained-token`](../service/ipc.md#client-owner-checks), and a separate
 `PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG` for unmodified PG19. Run without
 `taskset`, like the preceding 4 MiB checkpoint probes:
 
@@ -135,7 +135,7 @@ to the SPDK implementation.
 
 Use the [equal-CPU environment](../benchmarks/methodology.md#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux)
 with a fresh `PG_SPD_BENCH_OUTPUT`, the unmodified upstream and patched
-`pg_config` paths, a [`retained-token` extension](../storage-service.md#client-owner-checks),
+`pg_config` paths, a [`retained-token` extension](../service/ipc.md#client-owner-checks),
 and an OCF-enabled release SPDK service. No file service is needed.
 
 ```sh

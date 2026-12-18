@@ -12,7 +12,7 @@ Select `checkpoint_writes::updates::growth_read_comparison` in the
 [foreground wait probe's release command](update-contention.md#where-update-backends-wait).
 Both arms use buffered writes and the same four-client
 workload; the only scheduler difference is the service's opt-in
-[`--growth-reads`](../storage-service.md#bounds-notifications-and-ownership).
+[`--growth-reads`](../service/file.md#overlap-unrelated-reads-with-growth).
 The probe alternates arm order across three repetitions, first with profiling
 off, then in separate traced fixtures. It rejects reads selected during a
 same-fork growth or any other lifecycle operation, and requires at least one
@@ -89,7 +89,7 @@ was narrowed or removed in this measurement.
 Select `checkpoint_writes::updates::scoped_growth_comparison` in the same
 release test command. Both arms use buffered overwrites, exclusive growth,
 four clients and 3,072 seeded updates. Only the experimental arm passes
-[`--scoped-growth-sync`](../storage-service.md#bounds-notifications-and-ownership).
+[`--scoped-growth-sync`](../service/file.md#scoped-growth-sync).
 The probe alternates arm order over three pairs, then repeats the comparison
 in separate traced fixtures. It verifies account balances against history
 after a PostgreSQL restart and compares the digest across arms. Performance

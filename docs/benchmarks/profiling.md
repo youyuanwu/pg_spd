@@ -114,7 +114,7 @@ The runner records:
   `reactor_to_ipc`, `loan`, `payload_copy`, `send` and `notification`.
   Schema 1 also reported nested `blobstore` and `dma_copy` timings. These
   are no longer part of the storage API or JSON report. Use the optional
-  [OpenTelemetry](../storage-service.md#opentelemetry) `blobstore.read` and
+  [OpenTelemetry](../service/telemetry.md#opentelemetry) `blobstore.read` and
   `dma.copy` spans for per-chunk wall times. `payload_copy` is the
   later copy into the IPC loan. No stage includes pre-admission transport
   queueing or the time until PostgreSQL actually resumes.

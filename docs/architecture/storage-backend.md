@@ -114,7 +114,7 @@ There is no automatic retry, backend fallback, object deletion, or ID reuse.
 
 ## SPDK Blobstore
 
-The opt-in [`pg_spd_spdk`](../crates/spdk/src/lib.rs) crate implements
+The opt-in [`pg_spd_spdk`](../../crates/spdk/src/lib.rs) crate implements
 `StorageBackendOps`, not the file service's prepared-I/O executor. Its caller
 supplies one exclusively owned bdev on an active SPDK app thread. Format and
 open are distinct; **never format an existing target to recover an open error**.
@@ -163,7 +163,7 @@ leaves the backend fenced, not acknowledged. Both growth barriers retain
 this conservative scope. Validation errors and known space exhaustion precede
 mutation; uncertain mutations or flush failures fence the backend until reopen.
 Shutdown is not an acknowledgement. These tests do not establish sector
-atomicity or power-loss durability. The separate [SPDK service test](storage-service.md#spdk-file-backed-service)
+atomicity or power-loss durability. The separate [SPDK service test](../service/spdk.md#spdk-file-backed-service)
 exercises PostgreSQL checkpoints and WAL replay on the file bdev.
 
 With `--queue-writes`, `PageStore::submit_buffered_page` checks health,
@@ -174,60 +174,9 @@ of reply delivery. Dropping even an unpolled completion fences the mount;
 draining native callbacks alone is not sufficient to check their results.
 The queue does not change Blobstore metadata ordering or device caching.
 
-### Volatile OCF write-back
-
-Keep the service's optional RAM cache in **write-through** mode. With
-SPDK 26.09 and its pinned OCF, a successful `BdevDesc::flush()` is **not**
-a write-back cache drain:
-
-- [SPDK maps a bdev flush to `ocf_core_submit_flush`](https://github.com/spdk/spdk/blob/0bbb7fe4dccfb31e8d446da8822360704949d1e9/module/bdev/ocf/vbdev_ocf.c#L570).
-  [OCF forwards it to both devices](https://github.com/Open-CAS/ocf/blob/6ad1007e6fa47ff6468eaba0b304d77334c34d4a/src/engine/engine_flush.c#L39)
-  without copying dirty cache lines to the core. A malloc bdev cannot
-  preserve those lines across process exit.
-- The separate [management flush](https://github.com/Open-CAS/ocf/blob/6ad1007e6fa47ff6468eaba0b304d77334c34d4a/src/mngt/ocf_mngt_flush.c#L557)
-  collects dirty lines for cleaning. A successful
-  [`bdev_ocf_flush_start`](https://github.com/spdk/spdk/blob/0bbb7fe4dccfb31e8d446da8822360704949d1e9/module/bdev/ocf/vbdev_ocf_rpc.c#L423)
-  only means the operation was accepted; wait for `bdev_ocf_flush_status`
-  to report `in_progress=false` and check `status`. SPDK also
-  [drains during unregister](https://github.com/spdk/spdk/blob/0bbb7fe4dccfb31e8d446da8822360704949d1e9/module/bdev/ocf/vbdev_ocf.c#L330),
-  so orderly teardown can hide a broken durability boundary.
-
-With the [OCF SDK environment](spdk-page-io-design.md#file-backed-blobstore-probe)
-and disk-backed `/var/tmp`, run the ignored [native characterization](../crates/spdk/tests/blob_reopen/ocf_flush.rs):
-
-```sh
-cargo test --release --locked -p pg_spd_spdk --features ocf \
-  --test blob_reopen ocf_flush::volatile_cache_barriers -- --exact --ignored --nocapture
-```
-
-Each case starts from a fresh five-page relation on a disposable AIO
-image. The writer issues a durable overwrite, a buffered overwrite with
-`Sync`, and an extension to six pages followed by `Sync`. All three new
-pages read back correctly through OCF before exit. The writer exits
-without Blobstore unload or SPDK shutdown. A fresh process reopens the
-plain image without the cache. Observed dirty counts are in 4 KiB units:
-
-| Test mode | Dirty after `Sync` | Management status | Dirty at exit | Recovered length |
-|---|---:|---:|---:|---:|
-| Write-through | 0 | Not requested | 0 | 6 |
-| Write-back | 7 | Not requested | 7 | 5 |
-| Write-back, drain then `Sync` | 7 | 0 | 0 | 6 |
-| Write-back, failed backing write during drain | 7 | -1000025 | 7 | 5 |
-| Write-back, failed backing flush during drain | 7 | -1000025 | 7 | 6 |
-
-Ordinary write-back recovered the original five pages byte for byte,
-losing **both** overwrites as well as the extension. Write-through and
-the successful drain recovered all six expected pages. The failed drains
-illustrate why a failure must fence storage even when the new bytes happen
-to be readable. Their recovered lengths are observations, not guarantees.
-
-One drain at checkpoint time cannot protect earlier durable writes, growth
-or journal publication. Even a drain at each application barrier would
-need a separate crash-ordering proof: [Blobstore writes metadata chains
-before their root](https://github.com/spdk/spdk/blob/0bbb7fe4dccfb31e8d446da8822360704949d1e9/lib/blob/blobstore.c#L2246),
-whereas the [OCF cleaner sorts by core address](https://github.com/Open-CAS/ocf/blob/6ad1007e6fa47ff6468eaba0b304d77334c34d4a/src/utils/utils_cleaner.c#L793).
-The successful diagnostic drain does not prove safety during partial
-write-back or hardware power loss. Keep write-back test-only.
+Volatile OCF write-back is not supported. An ordinary bdev flush can
+leave acknowledged pages and length metadata only in RAM. See the
+[cache-loss experiment](../investigations/spdk-ocf-write-back.md).
 
 ## Validation and remaining work
 
@@ -246,9 +195,67 @@ only private temporary directories. `just check` includes this suite.
 These physical-backend tests do not establish power-loss safety or PostgreSQL
 recovery against external storage. The [shared engine tests](page-store.md)
 add logical EOF, lifecycle, explicit initialization, and model-based recovery
-checks. The [standalone service/transport](storage-service.md) adds real
+checks. The [standalone service/transport](../service/README.md) adds real
 multi-process client I/O; full smgr integration remains next. No SPDK dependency
 or hardware access is needed for these standalone suites.
 
-Run the [SPDK contract suite](spdk-page-io-design.md#file-backed-blobstore-probe)
+Run the [SPDK contract suite](../service/spdk.md#file-backed-blobstore-probe)
 separately with the pinned SDK.
+
+## Backend abstraction
+
+For implementation details, see the [file store](#file-store) and
+[SPDK Blobstore](#spdk-blobstore). The shared [page store](page-store.md)
+applies the same logical operations to both.
+
+Keep transport and storage variation on separate boundaries:
+
+| Layer | Responsibility |
+| --- | --- |
+| PostgreSQL adapter and IPC client | Translate smgr calls, preserve PostgreSQL completion/error semantics, and route selected relations |
+| Transport | Deliver bounded requests/completions through iceoryx2 without changing operation semantics |
+| Shared service/page-store engine | Validate requests, serialize conflicting operations, manage relation identities, logical EOF, lifecycle/replay state, and durable acknowledgements |
+| `StorageBackendOps` | Store opaque byte-addressed objects and establish an explicit durability boundary |
+
+The backend contract is deliberately smaller than smgr. It has no PostgreSQL
+buffer handles, WAL callbacks, SQL concepts, or exposed file descriptors.
+Initially it needs these primitives:
+
+| Primitive | Contract |
+| --- | --- |
+| Create/open object | Resolve a service-owned object ID, distinguish absence from I/O failure, and never overwrite an existing object implicitly |
+| Read/write at offset | Complete an exact byte range or report failure, including short I/O; no implicit logical extension |
+| Ensure capacity | Make physical capacity available without changing the relation's logical EOF |
+| Durability barrier | Wait for covered writes and persist their data, object metadata, and namespace changes before success |
+| Close object | Release resources; not an implicit replacement for a durability barrier |
+
+The file backend uses ordinary files, positional I/O, capacity management, and
+appropriate file/directory synchronization. The SPDK backend uses blobs,
+alignment-aware buffers, metadata synchronization, and a verified device flush
+path. Each backend is responsible for making its object names/mapping
+recoverable; neither may equate write completion with durability.
+
+Use one completion convention in the service: the file backend may complete
+inline and SPDK may complete later, but ownership lasts until exactly one
+completion and both produce the same result/error categories. PostgreSQL clients
+remain synchronous initially. Do not turn the interface into blocking calls
+that prevent the SPDK owner thread from polling outstanding I/O.
+
+Keep the relation-mapping and lifecycle state machine, including its persistent
+record format and replay rules, in the shared engine. Store its authoritative
+records in reserved objects through the same backend interface, with a defined
+bootstrap identity and commit/barrier ordering. Backend-specific indexes are
+reconstructible physical object locators, not a second authority for logical
+relation state. Defining recovery ordering remains a durability milestone, not
+something the abstraction makes automatic.
+
+For both backends, keep allocated capacity distinct from logical EOF and
+explicitly initialize newly exposed pages. Do not let POSIX sparse-file or EOF
+behavior hide a missing zero-extension or truncate/regrow rule. The file backend
+is a reference implementation, not an infallible oracle: compare both backends
+against the specified operation model and SQL results.
+
+Choose the backend when opening a store and record its format and identity.
+Changing it means creating a fresh test store, not hot-switching an existing
+dataset. There is no per-request backend fallback and no migration framework in
+the initial experiment.

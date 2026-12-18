@@ -230,7 +230,7 @@ the remaining gap to IPC or changing the checkpoint write loop.
 Use the same update workload and checkpoint schedule with a single release
 SPDK service built with the `ocf` feature. Set `PGRX_HOME` to a short,
 disk-backed work path and `PG_SPD_BENCH_TEST_PG_CONFIG` to the matching
-checkpoint-enabled PG19 `pg_config`. With the [SDK environment](../spdk-page-io-design.md#file-backed-blobstore-probe)
+checkpoint-enabled PG19 `pg_config`. With the [SDK environment](../service/spdk.md#file-backed-blobstore-probe)
 configured, run:
 
 ```sh
@@ -285,5 +285,5 @@ These are overlapping backend waits, **not** device queue depth. The
 [IPC loop](../../crates/io/src/reactor.rs) ran at depth one, waiting for each
 reply before receiving the next request. The [Blobstore binding](../../rust-spdk-io/spdk-io/src/blob.rs)
 used for these measurements also permitted only one pending operation per
-mount. The [SPDK service](../storage-service.md#spdk-file-backed-service) now
+mount. The [SPDK service](../service/spdk.md#spdk-file-backed-service) now
 supports opt-in concurrent page I/O; these results do not measure that mode.

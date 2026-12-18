@@ -30,9 +30,9 @@ policy separately before optimizing. Answer:
 - How much write work remains after the timed transactions finish?
 
 Benchmarks do not replace the recovery suite or prove power-loss durability.
-See the [architecture](../spdk-page-io-design.md),
-[service restrictions](../storage-service.md#restricted-postgresql-storage-mode),
-and [physical storage contract](../storage-backend.md).
+See the [architecture](../architecture/overview.md),
+[service restrictions](../service/README.md#restricted-postgresql-storage-mode),
+and [physical storage contract](../architecture/storage-backend.md).
 
 ## Run the initial smoke milestone
 
@@ -124,6 +124,7 @@ not necessarily the current defaults.
 | Can growth avoid blocking unrelated work? | [File growth and sync](../investigations/growth-sync.md) |
 | How much does cross-process IPC cost? | [Matched transport replay](../investigations/transport-replay.md) |
 | Why do file-backed SPDK scans miss the Linux page cache? | [AIO and OCF write-through](../investigations/spdk-page-cache.md) |
+| Does a flush protect volatile OCF write-back data? | [Cache-loss and failed-drain tests](../investigations/spdk-ocf-write-back.md) |
 | Does higher admission depth improve throughput? | [SPDK read and write concurrency](../investigations/spdk-concurrency.md) |
 | How do CPU sharing and IPC wakeups interact? | [SPDK polling and yielding](../investigations/spdk-ipc-polling.md) |
 | What changes when PostgreSQL also uses direct I/O? | [Native direct I/O vs SPDK](../investigations/spdk-direct-io.md) |

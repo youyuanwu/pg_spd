@@ -188,7 +188,7 @@ that a different implementation would necessarily save.
 The direct adapter copies each successful reply from shared memory into the
 PostgreSQL pages, without allocating an owned frame or staging vector.
 It still reads the shared memory and writes all destination bytes. The
-[validation and lifetime contract](../storage-service.md#client-behavior-and-recovery)
+[validation and lifetime contract](../service/ipc.md#client-behavior-and-recovery)
 applies before any destination in that request is touched.
 
 Three staged/direct pairs used the same PostgreSQL, file service, and

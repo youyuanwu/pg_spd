@@ -14,7 +14,7 @@ Run one mode at a time on the same host and storage placement:
 | `md-preload` | Same binary, extension preloaded, routing disabled | Preload/hook overhead |
 | `md-adapter` | Same binary, selected tablespace routed through the md wrapper; `pg_spd.sync_reads=off` | Adapter/counter overhead |
 | `file-service` | Same binary, selected tablespace served by `pg_spd_io` | Complete current implementation |
-| `spdk-service` | [Opt-in SPDK service](../storage-service.md#spdk-file-backed-service) | File-backed AIO only; use the equal-budget comparison for upstream and reactor CPU |
+| `spdk-service` | [Opt-in SPDK service](../service/spdk.md#spdk-file-backed-service) | File-backed AIO only; use the equal-budget comparison for upstream and reactor CPU |
 
 The primary `md` baseline isolates the storage changes but is not an unpatched
 upstream build. A separate optional upstream baseline must use the recorded

@@ -9,7 +9,7 @@
 ## Queued SPDK writes
 
 Compare `--io-depth 4` (wait for completion) against
-[`--queue-writes`](../storage-service.md#spdk-file-backed-service) (reply on
+[`--queue-writes`](../service/spdk.md#spdk-file-backed-service) (reply on
 successful single-page submission) on plain AIO and OCF write-through.
 All arms use `--poll-ipc-yield`, `pg_spd.checkpoint_writes=on`, and the
 same release service. Use the [equal-CPU environment](../benchmarks/methodology.md#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux)

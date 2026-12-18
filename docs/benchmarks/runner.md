@@ -64,7 +64,7 @@ restrictions, then bind the store to the actual cluster system identifier.
 Route both heap tables and indexes; TOAST follows its table. Never switch an
 existing populated tablespace between md and service modes.
 
-Use the [documented service startup sequence](../storage-service.md#restricted-postgresql-storage-mode).
+Use the [documented service startup sequence](../service/README.md#restricted-postgresql-storage-mode).
 Check PostgreSQL readiness and an actual service exchange before loading data.
 On restart, start/reopen the service before PostgreSQL can recover external
 relations. Never replace a live service transparently or retry uncertain SQL
@@ -98,7 +98,7 @@ The service defaults are unchanged:
 | Payload per request | 256 KiB |
 
 Limits come from the [service defaults](../../crates/io/src/lib.rs) and
-[transport contract](../storage-service.md). Drop/truncate does not reclaim the
+[transport contract](../service/README.md). Drop/truncate does not reclaim the
 physical allocation or journal budget. Repeatedly initializing pgbench tables
 in the same store is not a valid reset strategy.
 
