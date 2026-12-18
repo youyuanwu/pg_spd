@@ -175,13 +175,15 @@ fn measure_updates(
     policy: Policy,
     stop: &AtomicBool,
     instrumentation: Instrumentation,
+    verify_direct_io: bool,
 ) -> Result<String> {
-    let mode = if policy == Policy::Native {
+    let mode = if policy.native() {
         Mode::Md
     } else {
         options.modes[0]
     };
     let mut fixture = Fixture::new(options, out, bin, mode)?;
+    fixture.direct_data = policy == Policy::NativeDirect;
     let trace_reads = instrumentation == Instrumentation::ReadPath;
     let profile_foreground = instrumentation != Instrumentation::Off;
     fixture.trace_reads = trace_reads;
@@ -197,16 +199,24 @@ fn measure_updates(
     );
     fixture.spdk_depth = match policy {
         Policy::BufferedRead4 | Policy::BufferedOcfRead4 => Some(pg_spd_io::ReactorDepth::Reads(4)),
-        Policy::BufferedIo4 | Policy::BufferedOcfIo4(_) => Some(pg_spd_io::ReactorDepth::Pages(4)),
+        Policy::BufferedIo4(_) | Policy::BufferedOcfIo4(_) => {
+            Some(pg_spd_io::ReactorDepth::Pages(4))
+        }
         _ => None,
     };
-    if let Policy::BufferedOcfIo4(ipc_mode) = policy {
+    if let Policy::BufferedIo4(ipc_mode) | Policy::BufferedOcfIo4(ipc_mode) = policy {
         fixture.ipc_mode = ipc_mode;
     }
     eprintln!("Update fixture: {}", fixture.path().display());
     let capacity = (mode == Mode::FileService).then_some(STORE_MIB);
     fixture.provision_pgbench(options, stop, policy.buffered(), capacity)?;
     let mut client = fixture.connect()?;
+    if verify_direct_io {
+        #[cfg(target_os = "linux")]
+        spdk_comparison::verify_data_io(&fixture, &mut client, out)?;
+        #[cfg(not(target_os = "linux"))]
+        bail!("direct I/O verification requires Linux");
+    }
     let checkpointer = if trace_reads {
         Some(u64::try_from(
             client
@@ -475,7 +485,10 @@ fn compare_spdk_buffered_concurrency() -> Result<()> {
     run_updates_with_baseline(
         Mode::SpdkService,
         &[
-            (4, &[Buffered, BufferedRead4, BufferedIo4]),
+            (
+                4,
+                &[Buffered, BufferedRead4, BufferedIo4(ReactorIpc::Threaded)],
+            ),
             (
                 4,
                 &[
@@ -564,6 +577,21 @@ fn compare_upstream_mixed_io() -> Result<()> {
         &[
             Policy::Native,
             Policy::BufferedOcfIo4(ReactorIpc::Poll),
+            Policy::BufferedOcfIo4(ReactorIpc::PollYield),
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires upstream PG19, patched PG19, OCF-enabled SPDK and direct I/O support"]
+fn compare_direct_io() -> Result<()> {
+    compare_upstream(
+        Mode::SpdkService,
+        &[
+            Policy::Native,
+            Policy::NativeDirect,
+            Policy::BufferedIo4(ReactorIpc::PollYield),
             Policy::BufferedOcfIo4(ReactorIpc::PollYield),
         ],
     )
@@ -666,13 +694,16 @@ fn run_updates_with_baseline(
                     .output
                     .join(format!("{}-{clients}-{rep}", policy.name()));
                 fs::create_dir(&out)?;
-                let case_bin = if policy == Policy::Native {
-                    &native_bin
-                } else {
-                    &bin
-                };
-                let digest =
-                    measure_updates(&options, case_bin, &out, policy, &stop, instrumentation)?;
+                let case_bin = if policy.native() { &native_bin } else { &bin };
+                let digest = measure_updates(
+                    &options,
+                    case_bin,
+                    &out,
+                    policy,
+                    &stop,
+                    instrumentation,
+                    policies.contains(&Policy::NativeDirect),
+                )?;
                 ensure!(
                     expected.get_or_insert(digest.clone()) == &digest,
                     "seeded update outcomes differ between policies or repetitions"

@@ -9,12 +9,13 @@ const ROWS: i32 = 1536;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Native,
+    NativeDirect,
     Durable,
     Buffered,
     DurableOcf,
     BufferedOcf,
     BufferedRead4,
-    BufferedIo4,
+    BufferedIo4(ReactorIpc),
     BufferedOcfRead4,
     BufferedOcfIo4(ReactorIpc),
     BufferedGrowthReads,
@@ -24,12 +25,15 @@ impl Policy {
     fn name(self) -> &'static str {
         match self {
             Self::Native => "md",
+            Self::NativeDirect => "md-direct",
             Self::Durable => "durable",
             Self::Buffered => "buffered",
             Self::DurableOcf => "durable-ocf",
             Self::BufferedOcf => "buffered-ocf",
             Self::BufferedRead4 => "buffered-read4",
-            Self::BufferedIo4 => "buffered-io4",
+            Self::BufferedIo4(ReactorIpc::Threaded) => "buffered-io4",
+            Self::BufferedIo4(ReactorIpc::Poll) => "buffered-io4-poll",
+            Self::BufferedIo4(ReactorIpc::PollYield) => "buffered-io4-yield",
             Self::BufferedOcfRead4 => "buffered-ocf-read4",
             Self::BufferedOcfIo4(ReactorIpc::Threaded) => "buffered-ocf-io4",
             Self::BufferedOcfIo4(ReactorIpc::Poll) => "buffered-ocf-io4-poll",
@@ -39,13 +43,17 @@ impl Policy {
         }
     }
 
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeDirect)
+    }
+
     fn buffered(self) -> bool {
         matches!(
             self,
             Self::Buffered
                 | Self::BufferedOcf
                 | Self::BufferedRead4
-                | Self::BufferedIo4
+                | Self::BufferedIo4(_)
                 | Self::BufferedOcfRead4
                 | Self::BufferedOcfIo4(_)
                 | Self::BufferedGrowthReads
@@ -67,7 +75,7 @@ struct Counters {
 }
 
 fn counters(client: &mut Client, policy: Policy) -> Result<Counters> {
-    let sql = if policy == Policy::Native {
+    let sql = if policy.native() {
         "SELECT writes, (write_bytes / current_setting('block_size')::int)::bigint, writes, num_requested, num_done, num_timed, buffers_written, NULL::bigint
          FROM pg_stat_io, pg_stat_checkpointer WHERE backend_type='checkpointer' AND object='relation' AND context='normal'"
     } else {
@@ -137,12 +145,13 @@ fn measure(
     stop: &AtomicBool,
     policy: Policy,
 ) -> Result<Value> {
-    let mode = if policy == Policy::Native {
+    let mode = if policy.native() {
         Mode::Md
     } else {
         options.modes[0]
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
+    fixture.direct_data = policy == Policy::NativeDirect;
     fixture.trace_reads = options.profile_io_every != 0;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
     let mut client = fixture.provision_cluster(options, stop, policy.buffered(), None)?;
@@ -228,7 +237,7 @@ fn measure(
         "occupied_heap_pages": pages, "checkpoint_seconds": seconds, "before": before, "after": after,
         "checkpointer_writes": calls, "all_checkpoint_buffers": all_buffers,
     });
-    if policy == Policy::Native {
+    if policy.native() {
         return Ok(row);
     }
     let barriers = after

@@ -276,6 +276,69 @@ fn record_affinity(
     )
 }
 
+pub(super) fn verify_data_io(f: &Fixture, db: &mut postgres::Client, dir: &Path) -> Result<()> {
+    let mut tx = db.transaction()?;
+    // Touch the actual heap on every arm; pg_relation_size alone only stats the path.
+    let row = tx.query_one(
+        "SELECT pg_backend_pid(), pg_relation_filepath('pgbench_accounts'), \
+         current_setting('debug_io_direct'), abalance FROM pgbench_accounts WHERE aid=1",
+        &[],
+    )?;
+    let setting: String = row.try_get(2)?;
+    ensure!(
+        setting == if f.direct_data { "data" } else { "" },
+        "unexpected debug_io_direct={setting:?}"
+    );
+    let (pid, path) = if let Some(service) = f.process_ids()?.1 {
+        (service, f.path().join("store/store.aio"))
+    } else {
+        let pid: i32 = row.try_get(0)?;
+        (
+            pid.try_into()?,
+            f.path().join("data").join(row.try_get::<_, String>(1)?),
+        )
+    };
+    let target = path.canonicalize()?;
+    let mut flags = Vec::new();
+    let mut direct_count = 0;
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    for entry in fs::read_dir(proc.join("fd"))? {
+        let entry = entry?;
+        match fs::read_link(entry.path()) {
+            Ok(path) if path == target => (),
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let info = fs::read_to_string(proc.join("fdinfo").join(entry.file_name()))?;
+        let raw = info
+            .lines()
+            .find_map(|s| s.strip_prefix("flags:"))
+            .context("missing fd flags")?
+            .trim();
+        let direct = u32::from_str_radix(raw, 8)? & libc::O_DIRECT as u32 != 0;
+        direct_count += usize::from(direct);
+        flags.push(json!({"flags":raw, "direct":direct}));
+    }
+    tx.commit()?;
+    write_json(
+        &dir.join("data-io.json"),
+        &json!({"debug_io_direct":setting,"path":target,"pid":pid,"descriptors":flags}),
+    )?;
+    // SPDK also holds a buffered descriptor for the exclusive image lock.
+    let valid = match f.mode {
+        Mode::SpdkService => direct_count > 0,
+        _ if f.direct_data => direct_count == flags.len(),
+        _ => direct_count == 0,
+    };
+    ensure!(
+        !flags.is_empty() && valid,
+        "unexpected descriptors for {}: {flags:?}",
+        target.display()
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires vanilla and patched PG installs, release file and SPDK services, taskset and a disk-backed work root"]
 fn equal_cpu_budget() -> Result<()> {
@@ -318,6 +381,12 @@ fn mixed_upstream() -> Result<()> {
     compare_services(Comparison::MixedUpstream)
 }
 
+#[test]
+#[ignore = "requires upstream PG19, patched PG19, OCF-enabled SPDK and direct I/O support"]
+fn direct_io() -> Result<()> {
+    compare_services(Comparison::DirectIo)
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -326,25 +395,36 @@ enum Comparison {
     Client,
     IdleYield,
     MixedUpstream,
+    DirectIo,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageOption {
+    Standard,
+    PgDirect,
+    Ocf,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
+    use StorageOption::{Ocf, PgDirect, Standard};
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let clients_only = matches!(comparison, Comparison::Client | Comparison::IdleYield);
     let mixed = matches!(comparison, Comparison::MixedUpstream);
-    let control = if clients_only || mixed || matches!(comparison, Comparison::Backends) {
-        let control = path_var(if clients_only {
-            "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
+    let direct_io = matches!(comparison, Comparison::DirectIo);
+    let control =
+        if clients_only || mixed || direct_io || matches!(comparison, Comparison::Backends) {
+            let control = path_var(if clients_only {
+                "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
+            } else {
+                "PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG"
+            })?;
+            ensure!(control != patched, "control requires a separate install");
+            Some(control)
         } else {
-            "PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG"
-        })?;
-        ensure!(control != patched, "control requires a separate install");
-        Some(control)
-    } else {
-        None
-    };
+            None
+        };
     let file = if matches!(comparison, Comparison::Client | Comparison::Backends) {
         let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
         ensure!(
@@ -377,7 +457,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     control,
                     "file-control",
                     Some(file),
-                    false,
+                    Standard,
                 ));
             }
             arms.push((
@@ -385,10 +465,13 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 control,
                 "ocf-control",
                 Some(&spdk_service),
-                true,
+                Ocf,
             ));
         } else {
-            arms.push((Mode::Md, control, "vanilla", None, false));
+            arms.push((Mode::Md, control, "vanilla", None, Standard));
+            if direct_io {
+                arms.push((Mode::Md, control, "vanilla-direct", None, PgDirect));
+            }
         }
     }
     if let Some(file) = &file {
@@ -397,7 +480,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             &patched,
             "file-service",
             Some(file),
-            false,
+            Standard,
         ));
     }
     if !clients_only && !mixed {
@@ -406,7 +489,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             &patched,
             "spdk-aio",
             Some(&spdk_service),
-            false,
+            Standard,
         ));
     }
     if !matches!(comparison, Comparison::Backends) {
@@ -415,7 +498,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             &patched,
             "spdk-ocf-wt",
             Some(&spdk_service),
-            true,
+            Ocf,
         ));
     }
     let mut builds = Vec::new();
@@ -454,10 +537,12 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         | Comparison::Polling
         | Comparison::Client
         | Comparison::IdleYield
+        | Comparison::DirectIo
         | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
-    for repetition in 1..=3 {
+    let repetitions = if direct_io { arms.len() } else { 3 };
+    for repetition in 1..=repetitions {
         for &clients in client_counts {
             let mut digest = None;
             let mut order = arms.clone();
@@ -474,7 +559,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             }
             let mut cases = Vec::new();
             for arm in order {
-                let cached = arm.4;
+                let cached = arm.4 == Ocf;
                 let mut settings = match comparison {
                     Comparison::ReadDepth => vec![
                         (Some(1), Threaded),
@@ -483,6 +568,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     ],
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
                     Comparison::Client if cached => vec![(Some(4), Poll)],
+                    Comparison::DirectIo if arm.0 == Mode::SpdkService => {
+                        vec![(Some(4), PollYield)]
+                    }
                     Comparison::IdleYield | Comparison::MixedUpstream if cached => {
                         vec![(Some(4), Poll), (Some(4), PollYield)]
                     }
@@ -498,8 +586,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 // Rotate the two SPDK modes and the single vanilla case as peers.
                 cases.rotate_left(repetition - 1);
             }
-            for ((mode, config, label, service_bin, cached), (depth, ipc_mode)) in cases {
-                let buffered = mixed && mode == Mode::SpdkService;
+            for ((mode, config, label, service_bin, option), (depth, ipc_mode)) in cases {
+                let buffered = (mixed || direct_io) && mode == Mode::SpdkService;
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -518,7 +606,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
-                f.ocf_wt = cached;
+                f.ocf_wt = option == Ocf;
+                f.direct_data = option == PgDirect;
                 f.spdk_depth = depth.map(if buffered {
                     pg_spd_io::ReactorDepth::Pages
                 } else {
@@ -543,6 +632,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
+                if direct_io {
+                    verify_data_io(&f, &mut db, &dir)?;
+                }
                 f.scan_geometry()?;
                 for (wl, n, warmup) in [
                     ("point", 32768, 128),

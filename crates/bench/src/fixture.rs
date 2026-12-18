@@ -40,6 +40,8 @@ pub struct Fixture {
     pub capture_requests: bool,
     pub ocf_wt: bool,
     #[cfg(test)]
+    pub direct_data: bool,
+    #[cfg(test)]
     pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
     #[cfg(test)]
     pub ipc_mode: pg_spd_io::ReactorIpc,
@@ -78,6 +80,8 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            #[cfg(test)]
+            direct_data: false,
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
@@ -167,6 +171,14 @@ impl Fixture {
         )?;
         if let Some(pages) = options.scan_combine_pages {
             writeln!(config, "io_combine_limit = {pages}")?;
+        }
+        #[cfg(test)]
+        if self.direct_data {
+            ensure!(
+                self.mode == Mode::Md,
+                "direct data control requires native md"
+            );
+            writeln!(config, "debug_io_direct = 'data'")?;
         }
         drop(config);
         self.start_pg(stop)?;
