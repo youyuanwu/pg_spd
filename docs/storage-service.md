@@ -59,7 +59,7 @@ flushes through the selected bdev; never switch the live cache mode or treat
 RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
 in its plain mode: the pinned module's request pools initialize at startup
 and failed to initialize with 512 MiB on the test VM. The normal, non-OCF
-build retains its 512 MiB setting. See the [cache comparison](benchmark-infrastructure.md#write-through-ocf-with-postgresql-unchanged).
+build retains its 512 MiB setting. See the [cache comparison](investigations/spdk-page-cache.md#write-through-ocf-with-postgresql-unchanged).
 `cargo test --locked -p pg_spd_spdk --features ocf --test blob_reopen`
 formats the plain core and reopens through a fresh cache, including injection
 of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
@@ -111,7 +111,7 @@ request. An error after an early reply is logged and fences the mount:
 subsequent requests, including checkpoint `Sync`, cannot succeed. There
 is no second reply or automatic replay. Request telemetry measures through
 the reply attempt, not the lifetime of the deferred transfer. See the
-[queued write comparison](benchmark-infrastructure.md#queued-spdk-writes).
+[queued write comparison](investigations/spdk-queued-writes.md#queued-spdk-writes).
 
 **Optional reactor polling.** By default a separate IPC thread waits on
 notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
@@ -120,7 +120,7 @@ thread. The frontend yields to storage and native completion processing
 when no reply is ready. This avoids waking a separate thread per completion,
 but IPC work including periodic node cleanup now competes with storage on
 one core. Client notifications, liveness checks and the wire format do not
-change. See the [measured tradeoffs](benchmark-infrastructure.md#polling-ipc-on-the-spdk-reactor).
+change. See the [measured tradeoffs](investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
 
 On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
 Both run IPC on the storage reactor. The yielding mode asks the OS to run
@@ -130,7 +130,7 @@ keeps polling while any accepted request needs progress. Unlike yielding a
 Rust future to the SPDK executor, this can give PostgreSQL time on the same
 CPU. It is not an idle power-saving mode: without competing work the OS can
 immediately schedule the reactor again. Keep this opt-in; [read gains came
-with mixed write results](benchmark-infrastructure.md#yielding-an-idle-spdk-reactor).
+with mixed write results](investigations/spdk-ipc-polling.md#yielding-an-idle-spdk-reactor).
 
 In either mode the IPC frontend binds only after store recovery. It holds no
 more request loans than the selected depth. Only owned frames, slot numbers
@@ -150,7 +150,7 @@ admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
 File-specific workers, tracing and capture options do not apply. SPDK supports
 the same `serve --profile-every N --profile-output NEW_FILE` signals as the
-file service, with a [read-specific report](benchmark-infrastructure.md#optional-steady-state-profiling).
+file service, with a [read-specific report](benchmarks/profiling.md#optional-steady-state-profiling).
 
 To run the PostgreSQL lifecycle/WAL recovery case with the installed extension
 and repo-local PG19, use the absolute path of the binary just built:
@@ -222,7 +222,7 @@ SPDK reactor. Defaults are a 60 s metric interval, 5 s trace delay and
 in spans. A full queue can drop traces. Clean shutdown attempts to flush
 both providers after storage stops; crashes can lose pending telemetry.
 Exporter diagnostics go to stderr. The separate `--profile-every` benchmark
-window does not control OTLP. See the [overhead measurement](benchmark-infrastructure.md#opentelemetry-overhead).
+window does not control OTLP. See the [overhead measurement](benchmarks/profiling.md#opentelemetry-overhead).
 
 ## Run a disposable service
 
@@ -294,7 +294,7 @@ cargo pgrx install --release --package pg_spd --features retained-token \
 
 No service flag or wire change is required. The default still uses the
 CAL monitor directly: the cheaper
-probe did not consistently improve [end-to-end performance](benchmark-infrastructure.md#retaining-client-owner-token-descriptors).
+probe did not consistently improve [end-to-end performance](investigations/spdk-ipc-polling.md#retaining-client-owner-token-descriptors).
 
 After CAL verifies a remote node, the client retains three descriptors
 for its `FileLockMonitoring` state, cleaner lock and context. Each probe
@@ -327,7 +327,7 @@ the CLI. iceoryx2 synchronizes control files during client creation; a disk-back
 IPC directory can add storage latency even to read-only SQL. Never move relation
 data into that directory, delete it while users are live, or treat its loss as
 permission to reconnect/replay an uncertain request. See the
-[benchmark placement controls](benchmark-infrastructure.md#run-the-initial-smoke-milestone).
+[benchmark placement controls](benchmarks/README.md#run-the-initial-smoke-milestone).
 
 SIGINT/SIGTERM stops admitting requests, then drains already accepted queued and
 executing storage operations before releasing IPC or store ownership.
@@ -653,7 +653,7 @@ holds, relative to one monotonic service clock. The trace contains caller
 IDs, fork identities (tablespace, database, relfilenumber, fork number) and
 block numbers, not page contents. It retains at most 8,192 events in total;
 `omitted` counts overflow without failing storage requests. The trace is null
-unless explicitly requested. See the [foreground read breakdown](benchmark-infrastructure.md#why-foreground-reads-wait)
+unless explicitly requested. See the [foreground read breakdown](investigations/update-contention.md#why-foreground-reads-wait)
 for interval definitions and limits on attribution.
 Schema 8 adds `growth` to successful `Extend` and `ZeroExtend` lifecycle spans
 dispatched inside the trace window. It records allocation calls and bytes
@@ -674,7 +674,7 @@ counts, never page bytes. The capture still identifies the cluster, requester
 PIDs, relation forks and accessed blocks; treat it as operator diagnostics.
 It is a new private file, not a backup. An incomplete/overflowed capture
 (32,768 setup and measured headers combined) is rejected on shutdown.
-The [Linux replay control](benchmark-infrastructure.md#isolating-transport-with-a-matched-request-replay)
+The [Linux replay control](investigations/transport-replay.md#isolating-transport-with-a-matched-request-replay)
 is compiled only into the library test binary. It cannot be selected by the
 service and is not an IPC fallback.
 The report is written on quiescent shutdown. Without the flags, profiling and
@@ -685,7 +685,7 @@ also times direct loan-to-page scatter for successful 128 KiB read chunks.
 The client never scatters an unvalidated response into PostgreSQL buffers. Profiling
 adds clocks/counter updates, not new wait sets, IPC ports, or storage work.
 Keep it off for ordinary runs and compare matched profiling-off/on runs.
-See [profiling units and limitations](benchmark-infrastructure.md#optional-steady-state-profiling).
+See [profiling units and limitations](benchmarks/profiling.md#optional-steady-state-profiling).
 
 Reads and writes to different relation forks can overlap. All page I/O within
 one fork is ordered by its in-flight ticket. Create, extend/zero-extend,

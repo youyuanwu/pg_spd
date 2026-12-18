@@ -22,7 +22,7 @@ The service uses a single-threaded Tokio coordinator and at most two blocking
 file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
 operations and durability publication remain ordered.
 
-The [benchmark infrastructure design](docs/benchmark-infrastructure.md) defines
+The [benchmark infrastructure design](docs/benchmarks/README.md) defines
 the comparison modes, workloads, safety limits, and result format. Its first
 milestone is runnable: after `just install`, use `just bench-smoke` for short
 md/preload/adapter/file-service select-only comparisons with JSON/CSV results.
@@ -31,11 +31,11 @@ These debug-build smoke runs are not performance claims.
 probes; `just bench-attribution 32` groups 32 point reads per transaction to
 diagnose transaction-scoped setup costs.
 Use `--workload seq-scan --profile-io-every 64` for [scan throughput,
-read batch sizes, and service concurrency](docs/benchmark-infrastructure.md#sequential-scans-and-batching).
-The [fixed-work update comparison](docs/benchmark-infrastructure.md#transaction-updates-across-checkpoints)
+read batch sizes, and service concurrency](docs/investigations/scan-batching.md#sequential-scans-and-batching).
+The [fixed-work update comparison](docs/investigations/checkpoint-writes.md#transaction-updates-across-checkpoints)
 measures native, durable-service and buffered-service TPS and tail latency
 during and between checkpoints.
-The [matched transport replay](docs/benchmark-infrastructure.md#isolating-transport-with-a-matched-request-replay)
+The [matched transport replay](docs/investigations/transport-replay.md#isolating-transport-with-a-matched-request-replay)
 compares iceoryx2 with an in-process test queue using the same captured
 storage requests, coordinator and durability policy.
 
