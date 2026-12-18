@@ -1,0 +1,216 @@
+# Shared-memory IPC
+
+Both the [file](file.md) and [SPDK](spdk.md) services use iceoryx2
+request/response. See [service setup](README.md#run-a-disposable-service)
+for namespace permissions and connection limits.
+
+## Client behavior and recovery
+
+The typed client opens an existing service and sends `Hello` to validate the
+cluster ID, page size, and healthy storage state. It holds a persistent client
+port, uses increasing request IDs, and permits one outstanding request at a
+time. iceoryx2 supplies transport correlation; the adapter additionally checks
+the echoed application request, identity, operation, and result shape.
+
+For each read chunk, validate the transport origin, complete frame, echoed
+request fields, OK status, page count and exact byte length before consuming
+the payload. A scoped consumer sees a borrowed slice only for that call.
+The adapter copies it once into the possibly discontiguous PostgreSQL pages;
+no PostgreSQL API, wait or reentrant exchange runs in the consumer. Response
+and pending loans drop before host timing observers, AIO completion or
+PostgreSQL error reporting. A malformed reply never reaches the consumer;
+an unwind drops the loans and leaves the client unusable. A well-formed
+remote rejection returns its error without running the consumer.
+
+Each client binds to the original iceoryx2 server/node incarnation. Requests
+also target that server ID, preventing a race with service replacement from
+executing a mutation on a new owner. Service loss, transport errors, timeouts,
+interruptions, and mismatched completions permanently disable the typed client.
+Recovery requires explicitly constructing a new client; there is no automatic
+reconnect or mutation replay. A final queued reply is drained before treating
+request disconnection as failure.
+
+The caller supplies a nonzero completion deadline. Notifications and repeated
+peer checks do not reset it. Setup/cleanup and kernel filesystem operations are
+not cancellable PostgreSQL waits; the wait probe does not make these operations
+interruptible. The smgr adapter instead retains the caller's interrupt holdoffs
+and drains its exchanges. A timed-out mutation may have completed. A fenced engine rejects
+even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
+Create clients only after fork; never inherit a live node/port from postmaster.
+
+## Client owner checks
+
+Clients construct a monitor for the original owner's node token using the pinned
+iceoryx2 CAL monitoring API. Each request probes that live token before sending
+instead of enumerating nodes and deserializing their configuration files.
+The exact server-incarnation check remains separate and mandatory; another
+server in the same process is not the original owner. No liveness result is
+cached across requests. Recheck the node-monitor naming/configuration when
+upgrading the pinned iceoryx2 version.
+
+**Experimental retained token (64-bit Linux).** To try this with either
+storage service, build the PostgreSQL **client extension** in a separate,
+stopped installation:
+
+```sh
+cargo pgrx install --release --package pg_spd --features retained-token \
+  --pg-config "$PGRX_HOME/pg19/bin/pg_config" --cargo=--locked
+```
+
+No service flag or wire change is required. The default still uses the
+CAL monitor directly: the cheaper
+probe did not consistently improve [end-to-end performance](../investigations/spdk-ipc-polling.md#retaining-client-owner-token-descriptors).
+
+After CAL verifies a remote node, the client retains three descriptors
+for its `FileLockMonitoring` state, cleaner lock and context. Each probe
+revalidates all three paths against the original files, rereads the
+16-byte process identity, and queries both POSIX locks with `F_GETLK`.
+The cleaner must be unlocked and the original owner must hold the state
+write lock. A missing or changed token fails the exchange; the client
+does not rebind. The independent server-ID check still runs. Same-process
+owners and PIDs that cannot be matched across namespaces use CAL directly.
+Closing a local lock descriptor can release that process's locks, so the
+client never opens its own state guard and serializes cleaner descriptor
+release with local stale-node removal. Recheck these layout and locking
+assumptions on any iceoryx2 upgrade.
+
+On an empty response poll, verify the registered server ID and pending connection.
+Only the **first** such poll may omit a second token probe: the request must still
+be connected, less than one 100 ms liveness interval must have elapsed since the
+pre-send probe began, and the request deadline must extend beyond that interval.
+The first wait is bounded by the remainder of that same interval, not another
+100 ms. After any wake with no response, including a spurious wake, probe the
+token and ID again before waiting. A ready reply is still checked for the bound
+origin, and disconnection still allows a final response drain. This changes
+when death immediately after submission can be noticed, not which owner may
+execute a request or how long the client may wait between probes.
+
+## Shared payloads
+
+Only shared-memory-compatible fixed metadata and `[u8]` payloads are placed in
+shared memory, never `Vec`, `String`, process-local pointers, or SPDK handles.
+The service still uses owned buffers and copies replies into IPC loans. The
+PostgreSQL adapter reads directly from validated response loans; writes still
+gather into contiguous staging. IPC is not direct DMA or end-to-end zero-copy. File
+syscalls remain synchronous inside bounded blocking jobs. The separate SPDK service
+uses its own owner-thread reactor and DMA buffers rather than sending
+thread-affine channels through the Tokio blocking pool.
+
+## Message format: vercode version 2
+
+The protocol retains pinned [vercode 0.7.0](https://docs.rs/vercode/0.7.0/vercode/)
+headers. One shared-memory slice is exactly:
+
+```text
+vercode WireHeader { magic: [u8; 4] = "SPDI", version: u16 = 2, header: Header }
+raw payload[payload_len]
+```
+
+All integers are little-endian. The outer struct's four-byte length prefix
+includes itself and covers only the encoded header. Decoding validates its
+4-256-byte bound before parsing the header, then validates payload limits and
+the exact complete message length before copying its body. A truncated,
+oversized, or concatenated message is not a partial stream to be resumed.
+Current global headers encode to 83 bytes, relation-targeted headers to 105.
+
+`Header` fields retain this declaration order:
+
+| Field | Type / meaning |
+| --- | --- |
+| `kind` | Request or response enum |
+| `operation` | Operation enum |
+| `client_id` | Client incarnation, u64 |
+| `request_id` | Request ID, u64 |
+| `identity` | Struct containing cluster ID (u64), page size (u32) |
+| `relation` | Optional relation struct: tablespace/database/relfilenumber (u32 each), fork enum |
+| `mode` | Normal or redo enum |
+| `status` | Result enum; requests must use OK |
+| `block` | Starting block / truncate target length, u32 |
+| `count` | Page count or response value, u32 |
+| `payload_len` | Raw body length, u32 |
+
+Ordinary derived enums use a four-byte length and two-byte declaration-order
+tag, not the Rust `repr` discriminant. Kind tags are request=0/response=1; fork
+tags are main=0/FSM=1/VM=2; mode tags are normal=0/redo=1. The defaulting integer
+enum derives are deliberately not used: unknown variants must fail.
+All current fields are required schema-version-0 fields. Bounded trailing
+extensions may be skipped. Keep variant order and existing field types/order
+stable; semantic changes require an intentional version change.
+
+Global operations require no relation; other operations require nonzero locator
+components and a supported fork. Redo mode is only valid for create/drop.
+Malformed messages are logged and their active requests released without
+executing storage; well-formed failing requests receive explicit status/diagnostics.
+
+| Operation tag | Request / successful response |
+| --- | --- |
+| 0 Hello, 1 Ping | No range/body / empty result |
+| 2 Create | Relation and mode / empty result |
+| 3 Exists | Relation / response value 0 or 1 |
+| 4 Nblocks | Relation / logical page count |
+| 5 Read | Relation, block, count / same count and exact page bytes |
+| 6 Write, 7 Extend | Relation, block, count and exact page bytes / empty result |
+| 8 ZeroExtend | Relation, block, count / empty result |
+| 9 Truncate | Relation and block field as target EOF / empty result |
+| 10 Drop | Relation and mode / empty result |
+| 11 Sync | No range/body / empty result after a real barrier |
+| 12 BufferedWrite | Same shape as Write / empty result once ordered visibility is guaranteed; caller owes a successful Sync |
+
+The new wire-v2 tag is appended; tag 6 still means durable `Write`. Use
+matching binaries for the prototype. An older service cannot interpret tag
+12 as a durable or buffered success; there is no fallback or retry.
+
+Growth's 256 KiB work limit includes zero-initialized gaps, not just supplied
+pages. Larger operations must be split deliberately by the caller. Status tags
+remain OK=0, NotFound=1, AlreadyExists=2, InvalidInput=3, StorageFull=4,
+Corruption=5, IO=6, Fenced=7, Busy=8. Errors have response value zero and a bounded
+UTF-8 diagnostic, never a success-shaped empty read.
+
+
+## Transport selection and contract
+
+The request/completion contract is independent of `StorageBackendOps`: changing
+transport must not change PostgreSQL semantics, shared lifecycle logic, or the
+selected physical backend.
+
+| Transport | Role | Conditions |
+| --- | --- | --- |
+| iceoryx2 request/response | Implemented storage IPC and restricted PostgreSQL storage | Bounded static loans, non-lossy backpressure, targeted event notifications, interrupt draining, and shared failure/incarnation fencing |
+| PostgreSQL DSM + `shm_mq` | Not selected | Would require a PostgreSQL-managed worker with suitable startup/shutdown lifetime; not directly an external-daemon transport |
+
+Use iceoryx2's supported shared-memory-compatible headers and byte-slice payloads,
+not Rust `Vec`, `String`, process-local pointers, or SPDK handles placed directly
+in shared memory. Bound payload size, clients, active requests, responses, and
+total loans. Reject or backpressure full queues; never enable lossy overwrite
+behavior for storage commands or completions.
+
+Standalone clients and the default service frontends use targeted event
+notifications. The [SPDK frontend](spdk.md#ipc-scheduling) can instead poll
+on its reactor. Nodes explicitly disable iceoryx2 signal handling; child-process
+tests preserve a caller's installed handler. The PostgreSQL wait probe uses the
+notification descriptor alongside the backend latch and postmaster-death event,
+with pgrx-guarded interrupt checks. This validates ordinary SQL cancellation,
+not the safe interrupt/drain rules for every smgr callback. Never inherit live
+state from postmaster. The service must drain IPC
+without starving future SPDK completions.
+
+For iceoryx2, the initial write path is:
+
+```text
+PostgreSQL page -> loaned shared payload -> service DmaBuf -> SPDK
+```
+
+Reads reverse that data flow. Zero-copy IPC shares the loaned payload between
+processes; it does not remove the PostgreSQL-buffer and DMA-buffer boundaries or
+guarantee fewer end-to-end copies than an optimized socket path. The current
+`DmaBuf` API allocates SPDK-owned memory; do not wrap an arbitrary loan as a DMA buffer.
+Registered shared memory and explicit buffer-ownership support are separate
+future work. Keep loans and DMA buffers alive until all operations using them
+complete, including when a client disconnects. A [queued write](spdk.md#io-depth-and-queued-writes)
+uses its own DMA copy, so it can outlive the request loan.
+
+Shared memory is the only implemented storage transport. Initialization failure
+is reported, never hidden behind a socket fallback. In-process channels such as
+`crossbeam-channel` or Tokio channels are not substitutes for cross-process IPC.
+An IPC send succeeding is not a storage acknowledgement: only the common engine
+may produce completion after satisfying the operation's durability contract.

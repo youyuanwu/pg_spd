@@ -89,6 +89,8 @@ pub enum Operation {
     Truncate = 10,
     Drop = 11,
     Sync = 12,
+    /// Existing pages only. Later conflicting I/O must observe the write or
+    /// fail; Sync must cover all acknowledged writes, including queued ones.
     BufferedWrite = 13,
 }
 

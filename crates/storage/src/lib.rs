@@ -37,6 +37,39 @@ pub trait PreparedStorageBackend: StorageBackendOps {
     fn prepare_io(&mut self, id: ObjectId, offset: u64, operation: PageIo) -> io::Result<Self::Io>;
 }
 
+/// Concurrent I/O on open objects. The caller checks that each whole request
+/// fits the existing object and orders overlapping ranges involving a write.
+/// Lifecycle changes and barriers require exclusive access.
+pub trait SharedIoBackend: StorageBackendOps {
+    fn read_open_at(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        buffer: &mut [u8],
+    ) -> impl Future<Output = io::Result<()>>;
+
+    /// Alignment required to overwrite without a read-modify-write.
+    fn shared_write_unit(&self) -> usize;
+
+    /// An uncertain or cancelled overwrite must permanently fence the backend,
+    /// even if another concurrently submitted operation subsequently succeeds.
+    fn write_open_at(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        buffer: &[u8],
+    ) -> impl Future<Output = io::Result<()>>;
+
+    /// Return only after submitting the whole aligned page. The caller must
+    /// reserve its range until completion. Failure or abandonment fences the mount.
+    fn submit_page_write(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        page: &[u8],
+    ) -> io::Result<impl Future<Output = io::Result<()>>>;
+}
+
 /// One exclusively owned physical store.
 ///
 /// Operations retain their borrowed buffers until their futures complete. A

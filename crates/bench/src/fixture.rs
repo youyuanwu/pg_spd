@@ -39,6 +39,12 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
+    #[cfg(test)]
+    pub direct_data: bool,
+    #[cfg(test)]
+    pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
+    #[cfg(test)]
+    pub ipc_mode: pg_spd_io::ReactorIpc,
 }
 
 impl Fixture {
@@ -74,6 +80,12 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            #[cfg(test)]
+            direct_data: false,
+            #[cfg(test)]
+            spdk_depth: None,
+            #[cfg(test)]
+            ipc_mode: pg_spd_io::ReactorIpc::Threaded,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -159,6 +171,14 @@ impl Fixture {
         )?;
         if let Some(pages) = options.scan_combine_pages {
             writeln!(config, "io_combine_limit = {pages}")?;
+        }
+        #[cfg(test)]
+        if self.direct_data {
+            ensure!(
+                self.mode == Mode::Md,
+                "direct data control requires native md"
+            );
+            writeln!(config, "debug_io_direct = 'data'")?;
         }
         drop(config);
         self.start_pg(stop)?;
@@ -326,7 +346,7 @@ impl Fixture {
 
     pub fn signal_profile(&self, start: bool) -> Result<()> {
         ensure!(
-            self.profile_io_every > 0 && self.mode == Mode::FileService,
+            self.profile_io_every > 0 && self.mode.service(),
             "service profiling is disabled"
         );
         let pid = self
@@ -423,6 +443,29 @@ impl Fixture {
         if self.ocf_wt {
             command.arg("--ocf-wt");
         }
+        #[cfg(test)]
+        match self.ipc_mode {
+            pg_spd_io::ReactorIpc::Threaded => (),
+            pg_spd_io::ReactorIpc::Poll => {
+                command.arg("--poll-ipc");
+            }
+            pg_spd_io::ReactorIpc::PollYield => {
+                command.arg("--poll-ipc-yield");
+            }
+        }
+        #[cfg(test)]
+        let expected_depth = self.spdk_depth.map(|mode| {
+            let (flag, name, depth) = match mode {
+                pg_spd_io::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
+                pg_spd_io::ReactorDepth::Pages(n) => ("--io-depth", "io_depth", n),
+                pg_spd_io::ReactorDepth::QueuedWrites => {
+                    command.arg("--queue-writes");
+                    return "write_queue_depth=4)".to_owned();
+                }
+            };
+            command.arg(flag).arg(depth.to_string());
+            format!("{name}={depth})")
+        });
         if self.scoped_growth_sync {
             command.arg("--scoped-growth-sync");
         }
@@ -454,7 +497,7 @@ impl Fixture {
                 "service exited; see service.log"
             );
             let log = fs::read_to_string(self.output.join("service.log"))?;
-            if let Some((service, _)) = log
+            if let Some((service, _ready)) = log
                 .lines()
                 .find_map(|s| s.split_once(": shared-memory service ready "))
             {
@@ -467,6 +510,22 @@ impl Fixture {
                     service == expected,
                     "expected {expected}, but {service} reported ready"
                 );
+                #[cfg(test)]
+                if let Some(depth) = expected_depth {
+                    ensure!(
+                        _ready.ends_with(&depth),
+                        "service did not confirm {depth}: {_ready}"
+                    );
+                }
+                #[cfg(test)]
+                if self.ipc_mode != pg_spd_io::ReactorIpc::Threaded {
+                    ensure!(
+                        _ready.contains("poll_ipc=true,")
+                            && _ready.contains("yield_idle=true,")
+                                == (self.ipc_mode == pg_spd_io::ReactorIpc::PollYield),
+                        "service did not confirm IPC polling mode: {_ready}"
+                    );
+                }
                 return Ok(());
             }
             ensure!(Instant::now() < deadline, "service readiness timeout");
@@ -501,7 +560,7 @@ impl Fixture {
             serde_json::from_str(&raw)?
         };
         snapshot.insert("smgr".into(), smgr);
-        if self.mode == Mode::FileService && self.profile_io_every > 0 {
+        if self.mode.service() && self.profile_io_every > 0 {
             let raw: String = client
                 .query_one("SELECT json_agg(s)::text FROM pg_spd_io_profile() s", &[])?
                 .get(0);
@@ -645,7 +704,7 @@ impl Fixture {
             self.service = None;
             ensure!(status.success(), "service shutdown failed: {status}");
         }
-        if !preserve && self.mode == Mode::FileService && self.profile_io_every > 0 {
+        if !preserve && self.mode.service() && self.profile_io_every > 0 {
             let report: Value =
                 serde_json::from_slice(&fs::read(self.output.join("service-profile.json"))?)?;
             ensure!(
@@ -655,7 +714,7 @@ impl Fixture {
             if self.workload == Workload::SeqScan {
                 ensure!(
                     report["reads"]["requests"].as_u64().context(
-                        "missing service read admissions; use a matching pg_spd_io binary"
+                        "missing service read admissions; use a matching service binary"
                     )? > 0,
                     "no reads admitted during profiled scan"
                 );

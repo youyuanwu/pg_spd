@@ -1,4 +1,5 @@
 use super::*;
+use pg_spd_io::ReactorIpc;
 use postgres::Client;
 
 mod updates;
@@ -8,8 +9,17 @@ const ROWS: i32 = 1536;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Policy {
     Native,
+    NativeDirect,
     Durable,
     Buffered,
+    DurableOcf,
+    BufferedOcf,
+    BufferedRead4,
+    BufferedIo4(ReactorIpc),
+    BufferedOcfRead4,
+    BufferedOcfIo4(ReactorIpc),
+    Queued,
+    QueuedOcf,
     BufferedGrowthReads,
     BufferedScopedGrowth,
 }
@@ -17,17 +27,43 @@ impl Policy {
     fn name(self) -> &'static str {
         match self {
             Self::Native => "md",
+            Self::NativeDirect => "md-direct",
             Self::Durable => "durable",
             Self::Buffered => "buffered",
+            Self::DurableOcf => "durable-ocf",
+            Self::BufferedOcf => "buffered-ocf",
+            Self::BufferedRead4 => "buffered-read4",
+            Self::BufferedIo4(ReactorIpc::Threaded) => "buffered-io4",
+            Self::BufferedIo4(ReactorIpc::Poll) => "buffered-io4-poll",
+            Self::BufferedIo4(ReactorIpc::PollYield) => "buffered-io4-yield",
+            Self::BufferedOcfRead4 => "buffered-ocf-read4",
+            Self::BufferedOcfIo4(ReactorIpc::Threaded) => "buffered-ocf-io4",
+            Self::BufferedOcfIo4(ReactorIpc::Poll) => "buffered-ocf-io4-poll",
+            Self::BufferedOcfIo4(ReactorIpc::PollYield) => "buffered-ocf-io4-yield",
+            Self::Queued => "queued-yield",
+            Self::QueuedOcf => "queued-ocf-yield",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
     }
 
+    fn native(self) -> bool {
+        matches!(self, Self::Native | Self::NativeDirect)
+    }
+
     fn buffered(self) -> bool {
         matches!(
             self,
-            Self::Buffered | Self::BufferedGrowthReads | Self::BufferedScopedGrowth
+            Self::Buffered
+                | Self::BufferedOcf
+                | Self::BufferedRead4
+                | Self::BufferedIo4(_)
+                | Self::BufferedOcfRead4
+                | Self::BufferedOcfIo4(_)
+                | Self::Queued
+                | Self::QueuedOcf
+                | Self::BufferedGrowthReads
+                | Self::BufferedScopedGrowth
         )
     }
 }
@@ -45,7 +81,7 @@ struct Counters {
 }
 
 fn counters(client: &mut Client, policy: Policy) -> Result<Counters> {
-    let sql = if policy == Policy::Native {
+    let sql = if policy.native() {
         "SELECT writes, (write_bytes / current_setting('block_size')::int)::bigint, writes, num_requested, num_done, num_timed, buffers_written, NULL::bigint
          FROM pg_stat_io, pg_stat_checkpointer WHERE backend_type='checkpointer' AND object='relation' AND context='normal'"
     } else {
@@ -115,12 +151,13 @@ fn measure(
     stop: &AtomicBool,
     policy: Policy,
 ) -> Result<Value> {
-    let mode = if policy == Policy::Native {
+    let mode = if policy.native() {
         Mode::Md
     } else {
-        Mode::FileService
+        options.modes[0]
     };
     let mut fixture = Fixture::new(options, output, bin, mode)?;
+    fixture.direct_data = policy == Policy::NativeDirect;
     fixture.trace_reads = options.profile_io_every != 0;
     eprintln!("Checkpoint fixture: {}", fixture.path().display());
     let mut client = fixture.provision_cluster(options, stop, policy.buffered(), None)?;
@@ -206,16 +243,18 @@ fn measure(
         "occupied_heap_pages": pages, "checkpoint_seconds": seconds, "before": before, "after": after,
         "checkpointer_writes": calls, "all_checkpoint_buffers": all_buffers,
     });
-    if policy == Policy::Native {
+    if policy.native() {
         return Ok(row);
     }
     let barriers = after
         .service_barriers
         .zip(before.service_barriers)
         .map(|(a, b)| a - b);
-    if policy.buffered() {
-        ensure!(barriers == Some(1), "missing completed checkpoint barrier");
-    }
+    ensure!(
+        barriers == Some(i64::from(policy.buffered())),
+        "unexpected checkpoint barrier count: {barriers:?}"
+    );
+    row["service"] = json!(mode);
     row["service_checkpoint_barriers"] = json!(barriers);
     row["checkpointer_writev_calls"] = json!(calls);
     row["routed_blocks"] = json!(blocks);
@@ -286,32 +325,38 @@ fn measure(
 #[test]
 #[ignore = "requires installed patched PostgreSQL, extension, and a profiling-capable file service"]
 fn fixed_dirty_heap() -> Result<()> {
-    run(&[(Policy::Durable, 1)])
+    run(Mode::FileService, &[(Policy::Durable, 1)])
 }
 
 #[test]
 #[ignore = "requires checkpoint-hook PostgreSQL, matching extension and file service"]
 fn compare_sync_policies() -> Result<()> {
-    run(&[
-        (Policy::Native, 0),
-        (Policy::Durable, 0),
-        (Policy::Buffered, 0),
-        (Policy::Durable, 1),
-        (Policy::Buffered, 1),
-    ])
+    run(
+        Mode::FileService,
+        &[
+            (Policy::Native, 0),
+            (Policy::Durable, 0),
+            (Policy::Buffered, 0),
+            (Policy::Durable, 1),
+            (Policy::Buffered, 1),
+        ],
+    )
 }
 
-fn probe_options() -> Result<(Options, PathBuf)> {
-    let mut options = Cli::try_parse_from([
-        "pg_spd_bench",
-        "--modes",
-        "file-service",
-        "--profile-io-every",
-        "1",
-    ])?
-    .resolve()?;
+#[test]
+#[ignore = "requires checkpoint-hook PostgreSQL, matching extension and SPDK service"]
+fn compare_spdk_sync_policies() -> Result<()> {
+    run(
+        Mode::SpdkService,
+        &[(Policy::Durable, 0), (Policy::Buffered, 0)],
+    )
+}
+
+fn probe_options(service: Mode) -> Result<(Options, PathBuf)> {
+    let mut options =
+        Cli::try_parse_from(["pg_spd_bench", "--modes", service.name()])?.resolve()?;
     options.service = PathBuf::from(
-        env::var_os("PG_SPD_BENCH_TEST_SERVICE").context("select the release pg_spd_io binary")?,
+        env::var_os("PG_SPD_BENCH_TEST_SERVICE").context("select the release service binary")?,
     )
     .canonicalize()?;
     if let Some(pg_config) = env::var_os("PG_SPD_BENCH_TEST_PG_CONFIG") {
@@ -337,8 +382,8 @@ fn probe_options() -> Result<(Options, PathBuf)> {
     Ok((options, bin))
 }
 
-fn run(policies: &[(Policy, u32)]) -> Result<()> {
-    let (mut options, bin) = probe_options()?;
+fn run(service: Mode, policies: &[(Policy, u32)]) -> Result<()> {
+    let (mut options, bin) = probe_options(service)?;
     let stop = AtomicBool::new(false);
     for repetition in 1..=3 {
         let mut geometry = None;

@@ -7,7 +7,7 @@ documentation unchanged.
 ## Callback registration and ownership
 
 The PostgreSQL development branch exposes `f_smgr` in
-[storage/smgr.h](../postgres/src/include/storage/smgr.h) and adds
+[storage/smgr.h](../../postgres/src/include/storage/smgr.h) and adds
 `smgrregister()` and `smgrget()`. It follows Neon's extensible-smgr pattern, but
 is a separate, PG19-specific experimental interface, not a compatible Neon or
 upstream ABI. The current `PG_SPD_SMGR_API_VERSION` is 3; rebuild with `just init`.
@@ -103,7 +103,7 @@ unlink-error handling followed by WAL cleanup.
 ## Synchronous completion without a file descriptor
 
 The development branch additionally exposes `pgaio_io_complete_readv_sync()` in
-[storage/aio.h](../postgres/src/include/storage/aio.h) for completing an
+[storage/aio.h](../../postgres/src/include/storage/aio.h) for completing an
 already-read result with `io_method=sync`, without storing an FD or using an I/O
 executor.
 
@@ -130,10 +130,10 @@ It waits on the iceoryx2 notification descriptor, backend latch, and
 postmaster-death event, and runs guarded PostgreSQL interrupt checks outside
 iceoryx2 calls. Pending response loans and the process-local client are dropped
 on query cancellation; detecting postmaster death releases them before exiting
-the orphan backend. See the [service wait probe](storage-service.md#postgresql-wait-probe)
+the orphan backend. See the [service wait probe](../service/README.md#postgresql-wait-probe)
 for setup and tests.
 
-The opt-in [restricted service mode](storage-service.md#restricted-postgresql-storage-mode)
+The opt-in [restricted service mode](../service/README.md#restricted-postgresql-storage-mode)
 uses this wait machinery under smgr's existing interrupt protection. It drains
 accepted work before allowing cancellation at the caller's safe boundary, and
 fences external I/O across processes on failure or service-incarnation change.
@@ -142,5 +142,66 @@ cancel a query. Its wait set is explicitly freed and not attached to the
 releasing transaction resource owner, allowing post-transaction cleanup.
 IPC setup/teardown still performs synchronous library/filesystem operations.
 
-See the [page-I/O design](spdk-page-io-design.md) for scope and architecture, and
-the [development workflow](../README.md) for setup, configuration, and tests.
+See the [page-I/O design](overview.md) for scope and architecture, and
+the [development workflow](../../README.md) for setup, configuration, and tests.
+
+## PostgreSQL integration work
+
+The patch covers more than read/write callbacks. The following boundaries
+determine which operations the [service mode](../service/README.md#restricted-postgresql-storage-mode)
+can support.
+
+1. **Storage-manager installation and selection.** The preload-only callback
+   registration and physical-locator ownership interface is implemented, with md
+   as the default and no changes to `SMgrRelationData`'s layout. Registration
+   copies tables into postmaster-lifetime memory; the most recently registered
+   claimant wins and the selected ID is cached for each SMgrRelation's lifetime.
+   The wrapper copies md callbacks, omits duplicate md initialization/shutdown,
+   and delegates directly. Custom per-relation state remains future work.
+   Ownership cannot change per session or depend on catalogs.
+2. **Complete lifecycle coverage.** The restricted service implements open/close, create/exists/unlink,
+   read/write, extend/zero-extend, block count, truncate, prefetch, writeback,
+   synchronization, and bounded vector/combine operations. Unlink failures warn
+   and fence rather than raise an unsafe post-commit ERROR. Core API 3 removes
+   existence probes from the buffer-drop optimization. A read/write-only
+   callback pair is insufficient.
+3. **AIO compatibility.** This baseline routes buffer reads through
+   `smgrstartreadv()` even with `io_method=sync`. Its normal implementation uses
+   file-descriptor-based AIO and completion callbacks. Therefore setting that
+   GUC alone does not make an SPDK adapter work. The explicit synchronous bridge
+   is now implemented and exercised by the md-backed spike: a distinct
+   `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
+   Synchronous reading precedes AIO staging; the resource owner still owns buffer
+   I/O until the completion helper transfers pins and calls ordinary callbacks.
+   `io_method=sync` is mandatory. Service failures raise ERROR before staging;
+   successful block counts go directly to buffer callbacks, without md's
+   byte/error callback. smgr interrupt holdoffs/critical sections drain requests
+   before query cancellation. Transaction/startup clients prepare notification
+   wait resources outside critical sections, including before VACUUM truncation.
+   Critical failures report PANIC from ErrorContext; redo never regrows a fork
+   for an older truncation target. Never invent a file descriptor for a blob.
+4. **Sync and checkpoint integration.** Do not enqueue Blobstore objects into
+   `md.c`'s filesystem-specific fsync machinery. The initial design makes every
+   acknowledged data mutation durable and implements sync requests as real
+   ordering/durability barriers. Later evaluate a service-wide durability barrier
+   after checkpoint buffer writes and before checkpoint completion. It could
+   avoid per-relation dirty tracking in PostgreSQL, but still needs core
+   integration, ordered service-side tracking, immediate-sync semantics, and
+   error handling.
+5. **Filesystem assumptions outside smgr.** Audit relation-number collision
+   detection, database/tablespace operations, size reporting, backup, and direct
+   file-copy paths. For example, `GetNewRelFileNumber()` currently checks a
+   filesystem pathname. For the disposable experiment, retain occupied
+   identities/tombstones and fail non-redo creation on collisions rather than
+   overwrite storage. This can defer allocator integration and reclamation, at
+   the cost of bounded store growth and possible DDL failure. General reuse must
+   account for external identities. Do not assume exposing smgr fixes those paths.
+
+Useful starting points in this checkout:
+
+- [Storage-manager dispatch](../../postgres/src/backend/storage/smgr/smgr.c)
+  and [relation state/API](../../postgres/src/include/storage/smgr.h).
+- [Buffer-manager read path](../../postgres/src/backend/storage/buffer/bufmgr.c),
+  [AIO interfaces](../../postgres/src/include/storage/aio.h), and
+  [existing md callbacks](../../postgres/src/backend/storage/smgr/md.c).
+- [Relation-number allocation](../../postgres/src/backend/catalog/catalog.c).

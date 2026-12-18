@@ -16,6 +16,7 @@ use pg_spd_storage::file::WriteTimings;
 use serde_json::{Value, json};
 
 pub mod capture;
+pub mod reactor;
 pub mod trace;
 
 pub struct Profile {

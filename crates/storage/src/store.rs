@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use crate::{ObjectId, PageIo, PreparedStorageBackend, StorageBackendOps};
+use crate::{ObjectId, PageIo, PreparedStorageBackend, SharedIoBackend, StorageBackendOps};
 use pg_spd_protocol::StoreIdentity;
 pub use pg_spd_protocol::{Fork, OperationMode, RelationId};
 pub mod file_growth;
@@ -401,13 +401,23 @@ impl<B: StorageBackendOps> PageStore<B> {
         block: u32,
         buffer: &[u8],
     ) -> io::Result<()> {
+        self.write_pages_buffered(relation, block, buffer).await?;
+        self.sync().await
+    }
+
+    /// Overwrite existing pages without a durability barrier. The caller owes a successful sync.
+    pub async fn write_pages_buffered(
+        &mut self,
+        relation: RelationId,
+        block: u32,
+        buffer: &[u8],
+    ) -> io::Result<()> {
         self.require_idle()?;
         let object = self.existing_range(relation, block, buffer.len())?;
         self.failed = true;
         self.backend
             .write_at(object, self.byte_offset(block), buffer)
             .await?;
-        self.backend.barrier().await?;
         self.failed = false;
         Ok(())
     }
@@ -516,6 +526,58 @@ impl<B: StorageBackendOps> PageStore<B> {
         self.backend.barrier().await?;
         self.failed = false;
         Ok(())
+    }
+}
+
+impl<B: SharedIoBackend> PageStore<B> {
+    pub fn supports_shared_writes(&self) -> bool {
+        (self.config.page_size as usize).is_multiple_of(self.backend.shared_write_unit())
+    }
+
+    /// The scheduler must exclude overlapping writes for the whole request.
+    pub async fn read_pages_shared(
+        &self,
+        relation: RelationId,
+        block: u32,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        self.require_idle()?;
+        let object = self.existing_range(relation, block, buffer.len())?;
+        self.backend
+            .read_open_at(object, self.byte_offset(block), buffer)
+            .await
+    }
+
+    /// The scheduler must exclude overlapping reads and writes for the whole
+    /// request. Completion promises visibility, not durability.
+    pub async fn write_pages_buffered_shared(
+        &self,
+        relation: RelationId,
+        block: u32,
+        buffer: &[u8],
+    ) -> io::Result<()> {
+        self.require_idle()?;
+        let object = self.existing_range(relation, block, buffer.len())?;
+        self.backend
+            .write_open_at(object, self.byte_offset(block), buffer)
+            .await
+    }
+
+    /// Submission is not completion. Exclude conflicting access until the
+    /// returned future finishes, and drain all submissions before a barrier.
+    pub fn submit_buffered_page(
+        &self,
+        relation: RelationId,
+        block: u32,
+        page: &[u8],
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        self.require_idle()?;
+        if page.len() != self.config.page_size as usize {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "expected one page"));
+        }
+        let object = self.existing_range(relation, block, page.len())?;
+        self.backend
+            .submit_page_write(object, self.byte_offset(block), page)
     }
 }
 

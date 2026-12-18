@@ -179,10 +179,6 @@ impl Cli {
             "select file-service and spdk-service in separate runs with their respective binaries"
         );
         ensure!(
-            !spdk || self.profile_io_every == 0,
-            "the serial SPDK service does not support file-worker profiling"
-        );
-        ensure!(
             self.workload == Workload::SeqScan
                 || (self.scan_scale.is_none()
                     && self.scan_buffers_mib.is_none()
@@ -338,8 +334,8 @@ fn run(mut options: Options) -> Result<()> {
             "service_clients": pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
             "file_workers": if options.modes.contains(&Mode::SpdkService) {0} else {2}, "case_log_bytes": process::LOG_LIMIT },
         "unavailable_metrics": {
-            "cpu_rss": if options.modes.contains(&Mode::SpdkService) { "use the equal_cpu_budget comparison for SPDK CPU accounting" } else if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled /proc accounting; summed RSS double-counts shared mappings" },
-            "ipc_queue_barrier_latencies": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled page exchanges and file jobs; lifecycle barrier execution is not separately profiled" },
+            "cpu_rss": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled /proc accounting; summed RSS double-counts shared mappings" },
+            "ipc_queue_barrier_latencies": if options.profile_io_every == 0 { "disabled; enable --profile-io-every" } else { "sampled page exchanges and file jobs or SPDK reads; lifecycle barrier execution is not separately profiled" },
             "flamegraph": "not collected; no privileged profiling or shared host policy changes"
         }
     });
@@ -564,7 +560,7 @@ fn execute_case(
         write_json(&directory.join("stats-before.json"), &before)?;
         let mut resources = if options.profile_io_every > 0 {
             let (postgres, service) = fixture.process_ids()?;
-            if case.mode == Mode::FileService {
+            if case.mode.service() {
                 fixture.signal_profile(true)?;
             }
             Some(profile::Resources::new(postgres, service)?)
@@ -598,7 +594,7 @@ fn execute_case(
             )
         };
         case.transaction_wall_seconds = Some(started.elapsed().as_secs_f64());
-        let stopped = if options.profile_io_every > 0 && case.mode == Mode::FileService {
+        let stopped = if options.profile_io_every > 0 && case.mode.service() {
             fixture.signal_profile(false)
         } else {
             Ok(())
@@ -622,7 +618,7 @@ fn execute_case(
         let resources = run.and(stopped).and(sampled)?;
         let after = fixture.snapshot()?;
         write_json(&directory.join("stats-after.json"), &after)?;
-        if options.profile_io_every > 0 && case.mode == Mode::FileService {
+        if options.profile_io_every > 0 && case.mode.service() {
             write_json(
                 &directory.join("client-profile.json"),
                 &profile::client_window(&before, &after)?,
@@ -772,7 +768,7 @@ mod tests {
         let opts = parse(&["--modes", "md,spdk-service"])?;
         assert!(opts.service.ends_with("pg_spd_spdk_io"));
         assert!(parse(&["--modes", "file-service,spdk-service"]).is_err());
-        assert!(parse(&["--modes", "spdk-service", "--profile-io-every", "1"]).is_err());
+        parse(&["--modes", "spdk-service", "--profile-io-every", "1"])?;
         Ok(())
     }
 

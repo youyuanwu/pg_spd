@@ -3,41 +3,16 @@
 Experimental PostgreSQL page I/O with Rust, pgrx, and SPDK. This is not a
 production storage backend.
 
-The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
-toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
-storage-manager adapter, opt-in tablespace routing, and shared diagnostic
-counters. An opt-in synchronous mode exercises a completion bridge that passes
-no file descriptor to AIO. md remains the default; a separate, restricted
-`pg_spd.service=on` mode routes new permanent relations in the selected
-tablespace to the file-backed storage service.
-A standalone shared page-store engine, byte-object contract, and POSIX-file
-backend live in `crates/storage`. The `pg_spd_io` service exposes that engine
-through bounded iceoryx2 shared-memory request/response with a synchronous client in
-`crates/protocol`. IPC headers use vercode; page payloads remain raw, and the
-storage journal has its own unchanged format. A superuser-only
-`pg_spd_service_ping()` diagnostic exercises PostgreSQL-aware IPC waits.
-The SPDK backend remains future work; the previous storage
-socket transport has been removed.
-The service uses a single-threaded Tokio coordinator and at most two blocking
-file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
-operations and durability publication remain ordered.
+The extension uses a patched PostgreSQL 19 storage-manager interface.
+PostgreSQL's native `md` storage remains the default. In restricted service
+mode, new permanent relations in a selected tablespace use a shared page
+store over iceoryx2 IPC. Choose the POSIX file service or the optional
+file-backed SPDK Blobstore service. WAL stays on ordinary local storage.
 
-The [benchmark infrastructure design](docs/benchmark-infrastructure.md) defines
-the comparison modes, workloads, safety limits, and result format. Its first
-milestone is runnable: after `just install`, use `just bench-smoke` for short
-md/preload/adapter/file-service select-only comparisons with JSON/CSV results.
-These debug-build smoke runs are not performance claims.
-`just bench-attribution` adds repeated md/service comparisons and setup/IPC/read
-probes; `just bench-attribution 32` groups 32 point reads per transaction to
-diagnose transaction-scoped setup costs.
-Use `--workload seq-scan --profile-io-every 64` for [scan throughput,
-read batch sizes, and service concurrency](docs/benchmark-infrastructure.md#sequential-scans-and-batching).
-The [fixed-work update comparison](docs/benchmark-infrastructure.md#transaction-updates-across-checkpoints)
-measures native, durable-service and buffered-service TPS and tail latency
-during and between checkpoints.
-The [matched transport replay](docs/benchmark-infrastructure.md#isolating-transport-with-a-matched-request-replay)
-compares iceoryx2 with an in-process test queue using the same captured
-storage requests, coordinator and durability policy.
+Start with [setup](#setup) and [try the adapter](#try-the-adapter) in a
+disposable cluster. See the [documentation index](docs/README.md) for
+[architecture](docs/architecture/overview.md), [service setup and restrictions](docs/service/README.md),
+[running benchmarks](docs/benchmarks/README.md) and [performance results](docs/benchmarks/results.md).
 
 ## Setup
 
@@ -58,8 +33,8 @@ cargo install just --locked --jobs 2
 ```
 
 The [rust-spdk-io](./rust-spdk-io) submodule pins the Rust bindings for the
-[experimental SPDK physical backend](docs/spdk-page-io-design.md#file-backed-blobstore-probe)
-and [opt-in file-backed SPDK service](docs/storage-service.md#spdk-file-backed-service).
+[experimental SPDK physical backend](docs/service/spdk.md#file-backed-blobstore-probe)
+and [opt-in file-backed SPDK service](docs/service/spdk.md#spdk-file-backed-service).
 Run `git submodule update --init rust-spdk-io` before resolving workspace
 dependencies. Default builds, including the file service, do not compile
 the bindings or require the native SPDK SDK.
@@ -68,6 +43,9 @@ All project crates share the [root workspace](Cargo.toml) and [lockfile](Cargo.l
 Declare dependency versions and paths in `[workspace.dependencies]` and inherit
 them with `workspace = true` in each crate. Use `-p pg_spd_spdk` to select the
 SPDK crate, or `--workspace` to include it alongside the default members.
+
+Both storage executables have an optional [OpenTelemetry exporter](docs/service/telemetry.md#opentelemetry).
+It is compiled out by default and does not run in PostgreSQL.
 
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,
@@ -112,9 +90,9 @@ just check
   service restart, concurrent clients, killed-client/loan cleanup, deadlines,
   caller signal-handler preservation, deterministic worker overlap/order,
   object-budget rejection/reopen, cleanup contention, failure draining, and transport failures. It needs no
-  PostgreSQL or SPDK build. See the [storage contract](docs/storage-backend.md),
-  [page-store engine](docs/page-store.md), and
-  [service/transport](docs/storage-service.md) for boundaries and limitations.
+  PostgreSQL or SPDK build. See the [storage contract](docs/architecture/storage-backend.md),
+  [page-store engine](docs/architecture/page-store.md), and
+  [service/transport](docs/service/README.md) for boundaries and limitations.
 - `just test` uses pgrx's `#[pg_test]` framework inside PostgreSQL, with the
   extension preloaded. It checks that changing routing or completion mode within
   a session is rejected, and that redo truncation of an already-shorter fork
@@ -175,11 +153,11 @@ a separate Cargo profile and is not required for the development checks.
 ## Try the adapter
 
 For the independent file-backed service, see the
-[disposable service workflow](docs/storage-service.md). The PostgreSQL adapter
+[disposable service workflow](docs/service/README.md). The PostgreSQL adapter
 below still uses md; starting the service does not change that routing.
 The service documentation also describes the
-[PostgreSQL wait probe](docs/storage-service.md#postgresql-wait-probe) and the
-[restricted external-storage mode](docs/storage-service.md#restricted-postgresql-storage-mode).
+[PostgreSQL wait probe](docs/service/README.md#postgresql-wait-probe) and the
+[restricted external-storage mode](docs/service/README.md#restricted-postgresql-storage-mode).
 
 Install with `just install`. In a disposable cluster using this project's
 patched PG19 build, configure:
@@ -248,8 +226,9 @@ durable I/O.
 Snapshots are not transactionally consistent. The atomic counters add overhead;
 this is an integration diagnostic, not a performance benchmark.
 
-## Design
+## Benchmarks
 
-See [the page-I/O design](docs/spdk-page-io-design.md) for the architecture,
-backend abstraction, IPC candidates, and correctness milestones, and the
-[physical storage contract](docs/storage-backend.md) for the file implementation.
+After `just install`, run `just bench-smoke` for short read-only comparisons
+with JSON/CSV output. These debug runs check the harness, not performance.
+For release measurements, see the [benchmark guide](docs/benchmarks/README.md)
+and [investigations](docs/benchmarks/README.md#investigations).

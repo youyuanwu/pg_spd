@@ -361,7 +361,8 @@ impl<W: shm::Wait> Client<W> {
         self.send_pages(Operation::Extend, relation, block, pages)
     }
 
-    /// Success means written, not durable. The caller must order a successful Sync.
+    /// Success guarantees ordered visibility, not durability. A queued server
+    /// may still be writing the page; the caller must order a successful Sync.
     pub fn write_pages_buffered(
         &mut self,
         relation: RelationId,

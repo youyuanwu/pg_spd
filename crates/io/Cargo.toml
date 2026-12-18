@@ -8,12 +8,27 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+retained-token = ["pg_spd_protocol/retained-token"]
+telemetry = [
+    "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-otlp",
+    "dep:rand", "dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber",
+]
+
 [dependencies]
+futures-util.workspace = true
+opentelemetry = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
 pg_spd_protocol = { workspace = true, default-features = true }
 pg_spd_storage.workspace = true
+rand = { workspace = true, optional = true }
 signal-hook.workspace = true
 serde.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tracing = { workspace = true, optional = true }
+tracing-opentelemetry = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 serde_json.workspace = true
 
 [dev-dependencies]

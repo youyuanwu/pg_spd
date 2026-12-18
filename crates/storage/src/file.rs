@@ -466,29 +466,43 @@ pub struct WriteTimings {
     pub sync_all: Option<Duration>,
 }
 
+impl WriteTimings {
+    /// Benchmark-only wrapper for the two physical calls of a prepared write.
+    pub fn measure(&mut self, job: FileIo) -> io::Result<Vec<u8>> {
+        job.execute_with(
+            |file, pages, offset| {
+                timed(Some(&mut self.write_all_at), || {
+                    file.write_all_at(pages, offset)
+                })
+            },
+            |file| {
+                timed(Some(self.sync_all.get_or_insert(Duration::ZERO)), || {
+                    file.sync_all()
+                })
+            },
+        )
+    }
+}
+
 impl FileIo {
     /// Execute on a blocking worker, retaining the object and store lock.
     pub fn execute(self) -> io::Result<Vec<u8>> {
-        self.execute_with_write_timings(None)
+        self.execute_with(FileExt::write_all_at, File::sync_all)
     }
 
-    pub fn execute_with_write_timings(
+    fn execute_with(
         mut self,
-        mut timings: Option<&mut WriteTimings>,
+        write: impl FnOnce(&File, &[u8], u64) -> io::Result<()>,
+        sync: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Vec<u8>> {
         let result = (|| {
             if self.failed.load(Ordering::Acquire) {
                 return Err(io::Error::other("file store is fenced"));
             }
             if self.write {
-                timed(timings.as_deref_mut().map(|t| &mut t.write_all_at), || {
-                    self.file.write_all_at(&self.pages, self.offset)
-                })?;
+                write(&self.file, &self.pages, self.offset)?;
                 if self.sync_on_write {
-                    timed(
-                        timings.map(|t| t.sync_all.get_or_insert(Duration::ZERO)),
-                        || self.file.sync_all(),
-                    )?;
+                    sync(&self.file)?;
                     self.dirty.store(false, Ordering::Release);
                 }
                 Ok(Vec::new())
@@ -741,9 +755,7 @@ mod tests {
             backend.barrier().await?;
             let write = |v| PageIo::BufferedWrite { pages: vec![v] };
             let mut timing = WriteTimings::default();
-            backend
-                .prepare_io(id, 0, write(23))?
-                .execute_with_write_timings(Some(&mut timing))?;
+            timing.measure(backend.prepare_io(id, 0, write(23))?)?;
             assert!(timing.sync_all.is_none());
             assert_eq!(
                 backend
@@ -823,7 +835,7 @@ mod tests {
                 Some(Arc::new(OpenOptions::new().write(true).open("/dev/null")?));
             let job = backend.prepare_io(id, 0, PageIo::Write { pages: vec![37] })?;
             let mut timings = WriteTimings::default();
-            assert!(job.execute_with_write_timings(Some(&mut timings)).is_err());
+            assert!(timings.measure(job).is_err());
             assert!(
                 timings.sync_all.is_some_and(|t| t > Duration::ZERO),
                 "the write reached the sync"

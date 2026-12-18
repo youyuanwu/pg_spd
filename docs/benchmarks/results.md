@@ -1,0 +1,77 @@
+# PostgreSQL and SPDK performance
+
+On this four-client VM workload, queued SPDK with OCF write-through reached
+about **96% of buffered PostgreSQL's insert and update throughput**, but
+only **35% of its point reads and 42% of its scans**. It also used more CPU.
+
+**These are matched configurations from two separate runs**, not a single
+four-way experiment. The PostgreSQL columns come from the
+[native direct-I/O comparison](../investigations/spdk-direct-io.md);
+the SPDK columns come from the [queued-write comparison](../investigations/spdk-queued-writes.md).
+Use the within-run controls in those reports to assess an individual change.
+
+## Fixed work with an equal CPU budget
+
+Four clients, scale 1, 8 MiB shared buffers, ext4, PostgreSQL and the active
+service sharing CPUs `0,2`, pgbench on CPU `3`. Each cell is a median of
+four rotations. The read windows ran 32,768 point reads and 128 whole-heap
+scans. Each write window ran 3,072 transactions. Throughput excludes the
+final checkpoint; elapsed time includes it.
+
+| Measure | PG buffered | PG direct | SPDK AIO queued | SPDK OCF WT queued |
+| --- | ---: | ---: | ---: | ---: |
+| Point reads/s | 50,402 | 5,557 | 5,519 | 17,749 |
+| Whole-heap scans/s | 346.78 | 15.31 | 15.13 | 145.70 |
+| Inserts/s | 1,425 | 1,423 | 1,348 | 1,363 |
+| Updates/s | 1,089 | 794 | 866 | 1,050 |
+| Final update checkpoint (ms) | 426 | 1,091 | 397 | 413 |
+| Updates including checkpoint (s) | 3.260 | 4.989 | 3.978 | 3.362 |
+
+The queued OCF update run finished close to buffered PostgreSQL in elapsed
+time, but used **4.34 vs 0.92 CPU-seconds** for the same work. This is the
+median of each run's sampled PostgreSQL plus service CPU, including the
+polling reactor and final checkpoint, excluding pgbench.
+
+Within the SPDK run, queueing cut median final update checkpoint time from
+1.183 to 0.397 s on AIO and from 1.179 to 0.413 s on OCF. Read throughput
+changed by less than 2%. The queue overlaps writes; it is not a read cache.
+
+## Updates during checkpoints
+
+This separate, unpinned workload used 4 MiB shared buffers, four clients,
+3,072 seeded `pgbench -N` updates and three explicit checkpoints during
+each run. Values are medians of three rotations. The p99 column summarizes
+per-run transaction percentiles, not pooled transactions.
+
+| Configuration | Updates/s | p99 (ms) | Elapsed including final checkpoint (s) |
+| --- | ---: | ---: | ---: |
+| PG buffered | 891 | 44.50 | 3.791 |
+| PG direct | 596 | 15.49 | 5.510 |
+| SPDK AIO queued | 647 | 20.32 | 4.908 |
+| SPDK OCF WT queued | 842 | 21.56 | 3.850 |
+
+The queue did not improve every latency measure. In the
+[within-run OCF comparison](../investigations/spdk-queued-writes.md#updates-across-checkpoints),
+transaction p99 rose from 20.15 to 21.56 ms. The
+[native direct runs](../investigations/spdk-direct-io.md#updates-across-checkpoints)
+also showed substantial run-to-run variation. Do not compare absolute
+throughput across the two workloads.
+
+## Configuration and limits
+
+- **PG** is unmodified PG19 `5fb0166`, not the patched runner's `md` mode.
+  Direct sets `debug_io_direct='data'` for native data files, including
+  catalogs. Both modes keep WAL buffered.
+- **SPDK** uses patched PG19 `4542357`, the [retained-token client](../service/ipc.md#client-owner-checks),
+  [checkpoint writes](../service/README.md#checkpoint-writes) and
+  [`--queue-writes --poll-ipc-yield`](../service/spdk.md#io-depth-and-queued-writes).
+  Only the selected tablespace uses the direct AIO image. OCF WT adds
+  `--ocf-wt`, a fresh 64 MiB write-through RAM cache. These are opt-in settings.
+- All arms kept synchronous commit, checksums, fsync, full-page writes,
+  local WAL and `io_method=sync`. Both comparisons checked account balances
+  after restart. Warm, file-backed measurements do not establish cold-cache
+  performance, native NVMe speed or power-loss safety.
+
+For reproduction, use the [equal-CPU setup](methodology.md#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux)
+and the test selectors in the two source reports. See the
+[investigation index](README.md#investigations) for earlier comparisons.

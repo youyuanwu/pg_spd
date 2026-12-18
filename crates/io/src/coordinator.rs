@@ -29,9 +29,11 @@ mod replay;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_os = "linux"))]
-use replay::transport::{Request, Transport};
+use replay::transport::{Request as Loan, Transport};
 #[cfg(not(all(test, target_os = "linux")))]
-use shm::{Request, Server as Transport};
+use shm::{Request as Loan, Server as Transport};
+
+type Request = crate::Admitted<Loan>;
 
 struct Queued {
     request: Request,
@@ -228,7 +230,7 @@ impl Coordinator {
                         identity,
                     );
                     if let Some(error) = error {
-                        self.respond(&request, &error);
+                        self.respond(&Request::new(request, frame.header), &error);
                     } else {
                         self.enqueue_validated(request, frame)?;
                     }
@@ -324,7 +326,8 @@ impl Coordinator {
             .count()
     }
 
-    fn enqueue_validated(&mut self, request: Request, frame: Frame) -> io::Result<()> {
+    fn enqueue_validated(&mut self, loan: Loan, frame: Frame) -> io::Result<()> {
+        let request = Request::new(loan, frame.header);
         let profile = if let Some(profile) = &self.profile {
             let started = profile.started.load(Ordering::Relaxed);
             let stopped = profile.stopped.load(Ordering::Relaxed);
@@ -603,9 +606,15 @@ impl Coordinator {
     ) -> io::Result<()> {
         let submitted = admitted.map(|_| Instant::now());
         let sampled = admitted.is_some();
+        #[cfg(feature = "telemetry")]
+        let parent = request.span();
         #[cfg(test)]
         let hook = self.io_hook.clone();
         let task = self.jobs.spawn_blocking(move || {
+            #[cfg(feature = "telemetry")]
+            let _request = parent.entered();
+            #[cfg(feature = "telemetry")]
+            let _worker = tracing::info_span!(target: "pg_spd", "file.execute").entered();
             let started = sampled.then(Instant::now);
             #[cfg(test)]
             if let Some(hook) = hook {
@@ -614,7 +623,10 @@ impl Coordinator {
             let mut write =
                 (sampled && header.operation != Operation::Read).then(WriteTimings::default);
             let result = match io {
-                PageJob::Normal(io) => io.execute_with_write_timings(write.as_mut()),
+                PageJob::Normal(io) => match &mut write {
+                    Some(timings) => timings.measure(io),
+                    None => io.execute(),
+                },
                 PageJob::GrowthRead(read) => read.execute(),
             };
             JobResult {
@@ -771,7 +783,9 @@ impl Coordinator {
     ) -> bool {
         let result = self
             .transport
-            .respond_with_timings(request, response, timings);
+            .respond_with_timings(&request.loan, response, timings);
+        #[cfg(feature = "telemetry")]
+        request.finish(response.header.status, result.is_ok());
         if let Some(capture) = self.profile.as_ref().and_then(|p| p.capture.as_ref()) {
             capture.reply(response.header, result.is_ok());
         }

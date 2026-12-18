@@ -13,10 +13,45 @@ use pg_spd_storage::{
 
 mod coordinator;
 pub mod profile;
-mod serial;
-pub use serial::{SerialOwner, with_serial_service};
+mod reactor;
+#[cfg(test)]
+#[path = "../../protocol/tests/support/mod.rs"]
+mod support;
+#[cfg(feature = "telemetry")]
+pub mod telemetry;
+pub use reactor::{ReactorDepth, ReactorIpc, ReactorOwner, with_reactor_service};
 
 const FILE_WORKERS: usize = 2;
+
+struct Admitted<T> {
+    loan: T,
+    #[cfg(feature = "telemetry")]
+    observation: Option<telemetry::Request>,
+}
+
+impl<T> Admitted<T> {
+    fn new(loan: T, _header: Header) -> Self {
+        Self {
+            loan,
+            #[cfg(feature = "telemetry")]
+            observation: telemetry::Request::start(_header.operation),
+        }
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn span(&self) -> tracing::Span {
+        self.observation
+            .as_ref()
+            .map_or_else(tracing::Span::none, telemetry::Request::span)
+    }
+
+    #[cfg(feature = "telemetry")]
+    fn finish(&self, status: Status, delivered: bool) {
+        if let Some(request) = &self.observation {
+            request.finish(status, delivered);
+        }
+    }
+}
 
 pub fn file_runtime() -> io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
@@ -240,10 +275,15 @@ async fn execute(
                 .await?;
             return Ok((request.count, pages));
         }
-        Operation::Write | Operation::BufferedWrite => {
-            // The serial backend provides durable completion for both operations.
+        Operation::Write => {
             store
                 .write_pages(relation, request.block, &frame.payload)
+                .await?;
+            0
+        }
+        Operation::BufferedWrite => {
+            store
+                .write_pages_buffered(relation, request.block, &frame.payload)
                 .await?;
             0
         }

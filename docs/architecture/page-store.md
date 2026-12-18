@@ -3,7 +3,7 @@
 `pg_spd_storage::store::PageStore` implements relation identities, logical EOF,
 page initialization, and durable lifecycle metadata over `StorageBackendOps`.
 It does not depend on PostgreSQL or SPDK; relation types are shared with the
-transport-neutral protocol. The [standalone shared-memory service](storage-service.md)
+transport-neutral protocol. The [standalone shared-memory service](../service/README.md)
 now exposes this engine, but PostgreSQL still uses md and has no service client.
 
 ## Identity and operation model
@@ -27,7 +27,7 @@ locator is permanent.
 | Redo create | Leave a live identity unchanged; create a fresh empty incarnation for an absent or tombstoned identity |
 | Read | Return exact whole pages inside logical EOF; never expose physical allocation slack |
 | Write | Overwrite existing whole pages and establish durability before returning; prepared file jobs synchronize their exclusively held object |
-| BufferedWrite (explicit opt-in) | Overwrite existing whole pages under the same per-fork ticket; visible on success but requires a subsequent durability barrier |
+| BufferedWrite (explicit opt-in) | Overwrite existing whole pages; subsequent conflicting access waits for any queued transfer. Success guarantees ordered visibility but requires a subsequent durability barrier |
 | Extend | Start at or beyond EOF, explicitly zero any gap, write supplied pages, persist data/capacity, then persist the new logical EOF |
 | Zero-extend | Explicitly zero every newly exposed page, including gaps and retained truncate tails; persist data before EOF |
 | Truncate | Persist a smaller logical EOF without shrinking physical capacity |
@@ -40,7 +40,14 @@ returns `NotFound`. Invalid ranges, non-page-sized/empty I/O, attempts to write
 past EOF, and truncate-to-grow requests return `InvalidInput`.
 
 The engine serializes lifecycle/metadata changes through its mutable owner.
-Prepared existing-page I/O can overlap across distinct relation forks, while
+For backends implementing `SharedIoBackend`, `read_pages_shared` and
+`write_pages_buffered_shared` check the same logical EOF and health conditions
+as ordinary page I/O. These shared borrows require no outstanding tickets and
+exclude lifecycle operations and sync until completion. The scheduler must
+order overlapping ranges involving a write for the full request, not just
+one physical chunk. The backend must fence uncertain or cancelled writes.
+
+Prepared file I/O can overlap across distinct relation forks, while
 one ticket per fork serializes all its reads and writes. The ordinary borrowed
 read/write API and lifecycle/sync operations return `WouldBlock` until prepared
 I/O has been accounted for. The service queues conflicting requests rather than
@@ -172,4 +179,58 @@ bounded shared-memory transport now have separate process-level tests. Next conn
 complete smgr lifecycle with admission fences, PostgreSQL-compatible waits,
 and the existing non-FD completion bridge. See the
 [physical backend contract](storage-backend.md) and
-[architecture](spdk-page-io-design.md).
+[architecture](overview.md).
+
+## Storage representation and operations
+
+This is the design contract. The [operation model](#identity-and-operation-model)
+and [journal](#authoritative-journal) describe how the engine implements it.
+The `Write` row describes durable requests; [checkpoint writes](durability.md)
+use a distinct `BufferedWrite` operation.
+
+Use one physical object per relation fork: an ordinary file in the file backend
+or a Blobstore blob in the SPDK backend.
+
+```text
+(cluster system identifier, tablespace OID, database OID,
+ relfilenumber, fork number) -> service object ID -> file or blob
+
+byte offset = PostgreSQL block number * BLCKSZ
+```
+
+The shared engine owns a versioned, recoverable mapping and records cluster
+identity, page size, logical relation length, and lifecycle state durably.
+Allocation size is not the logical EOF: Blobstore allocates clusters larger than
+PostgreSQL pages. Exercise excess-capacity cases in the file backend too.
+
+Choose one authoritative metadata representation; rebuild memory indexes from
+its durable records. Define ordering with physical object creation, resizing,
+and deletion for each backend. Permit only one active PostgreSQL cluster owner
+of a store.
+
+| Operation | Required behavior |
+| --- | --- |
+| Read | Return exactly the requested existing pages; report unexpected missing/short data, never substitute zero pages |
+| Write | Perform backend I/O, establish the required durability, then acknowledge; SPDK additionally needs DMA-safe buffers |
+| Extend/zero-extend | Allocate capacity, initialize newly exposed pages, and persist logical length with crash-safe ordering |
+| Block count | Return coherent logical length across connections, not rounded allocation size |
+| Truncate | Coordinate with in-flight I/O, persist the new length, and prevent old data reappearing after regrowth |
+| Create/drop | Preserve PostgreSQL commit/abort and recovery behavior; use recoverable lifecycle metadata |
+| Immediate-sync/register-sync | Wait for a service-wide durability barrier |
+| Writeback | Ignore the advisory range hint; it is not a durability boundary |
+| Prefetch | An advisory hint only; never use its completion as proof a page is readable or durable |
+
+Serialize conflicting lifecycle operations against reads/writes for the same
+relation. Preserve PostgreSQL's deferred-unlink and relation-identity reuse
+safety; immediate blob deletion is not automatically equivalent to `mdunlink`.
+Initially retain tombstones and physical allocations until store reset, with a
+hard space limit. Define checkpoint-aware reclamation before enabling reuse.
+Retention does not remove replay requirements: redo creation must handle both
+existing objects and objects deleted later in WAL, rather than always rejecting
+tombstones. Specify transitions for create, aborted create, redo create, repeated
+drop, and truncate/regrow. Unsupported cases must fail, not create ambiguous
+mappings.
+
+Keep PostgreSQL page contents opaque. Validate configured `BLCKSZ`, device
+alignment, and Blobstore I/O units; do not assume an 8 KiB PostgreSQL write is
+atomically durable on a device with a smaller atomic-write unit.

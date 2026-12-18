@@ -1,5 +1,9 @@
 # PostgreSQL page I/O with SPDK
 
+For setup, see the [project README](../../README.md) and
+[storage service guide](../service/README.md). For an overview of the data
+path, start with the [architecture diagram](#recommended-architecture).
+
 ## Status and objective
 
 This is an experimental project, not a production-safe backend. The Rust/pgrx
@@ -9,9 +13,11 @@ and a bounded iceoryx2 shared-memory service/client are implemented.
 A restricted opt-in PostgreSQL mode routes real relation storage to the file
 service with interrupt draining, shared failure/incarnation fences, and tested
 WAL crash replay. md remains the default. A standalone SPDK Blobstore backend
-passes physical and shared page-store tests on a file bdev. An opt-in,
-serialized [SPDK service](storage-service.md#spdk-file-backed-service) also
-routes PostgreSQL page I/O through that backend.
+passes physical and shared page-store tests on a file bdev. The opt-in
+[SPDK service](../service/spdk.md#spdk-file-backed-service) routes PostgreSQL
+page I/O through that backend with optional bounded concurrent reads and
+disjoint buffered overwrites. The optional [write queue](../service/spdk.md#io-depth-and-queued-writes)
+can acknowledge submitted single-page buffered writes before completion.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
 PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
 The development branch contains the experimental smgr interface;
@@ -72,12 +78,12 @@ calling buffer APIs alone would not replace storage underneath those buffers.
   out of those transaction-wrapped tests; restarting PostgreSQL would kill their
   backend.
 
-See the [development workflow](../README.md) for verified setup and validation
+See the [development workflow](../../README.md) for verified setup and validation
 commands and the [core interface notes](postgresql-smgr-api.md)
 for the patch contract. The standalone
 [physical storage contract and file backend](storage-backend.md) and
 [shared page-store engine](page-store.md) have direct tests and a
-[restricted PostgreSQL connection](storage-service.md#restricted-postgresql-storage-mode).
+[restricted PostgreSQL connection](../service/README.md#restricted-postgresql-storage-mode).
 Multi-process SQL tests cover real service data, clean restart, WAL replay, and
 failure fencing. Service reads complete blocks without an md callback or FD.
 Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
@@ -89,8 +95,8 @@ Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
   same service interface. File-backed SPDK bdev testing alone does not provide
   this separation.
 - Use a small preload-only callback-table API modeled on Neon, not its full fork
-  or a general storage-plugin framework. Keep the future custom backend
-  synchronous initially, using the new non-FD completion bridge. The default md
+  or a general storage-plugin framework. The service adapter completes reads
+  synchronously using the non-FD completion bridge. The default md
   wrapper still preserves md's sync and worker AIO paths.
 - Share lifecycle, logical-length, and recovery logic between backends rather
   than independently implementing two storage managers.
@@ -100,7 +106,7 @@ Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
 - Start with durable acknowledgements, then group flushes before considering
   deferred checkpoint flushing. Do not compare flush-per-write performance with
   ordinary `md.c` as if they implement the same write policy.
-  The [file-service checkpoint prototype](benchmark-infrastructure.md#comparing-the-intermediary-under-checkpoint-durability)
+  The [file-service checkpoint prototype](../investigations/checkpoint-writes.md#comparing-the-intermediary-under-checkpoint-durability)
   tests deferred existing-page writes behind an explicit opt-in; the default
   contract and metadata durability remain unchanged.
 - Restrict the disposable experiment instead of prematurely solving migration,
@@ -118,7 +124,7 @@ Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
 | Option | PostgreSQL changes | What it demonstrates | Assessment |
 | --- | --- | --- | --- |
 | SQL-callable C extension using SPDK-owned blobs | None | Page-sized I/O, SPDK setup, and IPC from PostgreSQL processes | Useful preliminary harness, but does not redirect ordinary table/index I/O |
-| Extension implementing an exposed storage-manager interface (`smgr`) | Required: registration, routing, and integration gaps below | Actual heap/index page I/O through PostgreSQL's buffer manager | Recommended target |
+| Extension implementing an exposed storage-manager interface (`smgr`) | Required: registration, routing, and [integration work](postgresql-smgr-api.md#postgresql-integration-work) | Actual heap/index page I/O through PostgreSQL's buffer manager | Recommended target |
 | Neon PostgreSQL fork plus a new storage-manager extension | Uses an existing patched fork | Similar integration with established extensibility changes | Useful reference or separate feasibility branch; its interfaces and other patches must not be assumed compatible with this baseline |
 | Custom table access method | Not necessarily for its own storage | An alternative table implementation | Not a transparent heap-storage replacement; does not automatically redirect existing index access methods |
 | POSIX interception with `LD_PRELOAD` | Potentially none | Unmodified PostgreSQL over an SPDK-backed file shim | Large compatibility surface: descriptors, fork, file growth, rename, and sync; not the preferred design |
@@ -132,7 +138,9 @@ page-I/O replacement.
 
 Use an opt-in experimental tablespace, a preloaded Rust extension built with
 pgrx, and a separate Rust storage service with interchangeable file and SPDK
-backends. Names below are proposed component names.
+backends. The diagram shows the target architecture. The file service is
+`pg_spd_io`; the SPDK service is `pg_spd_spdk_io`. Today the latter uses
+a file-backed AIO bdev, not a dedicated NVMe device.
 
 ```text
 SQL / heap / indexes / WAL generation
@@ -192,7 +200,7 @@ or page reconstruction from WAL during ordinary reads.
   Pin compatible SPDK, `rust-spdk-io`, and IPC revisions when adding them.
   Major-version alignment alone does not validate changed interfaces, and
   compatibility bypasses must not mask problems.
-- The [file-backed probe](#file-backed-blobstore-probe) exercises the pinned
+- The [file-backed probe](../service/spdk.md#file-backed-blobstore-probe) exercises the pinned
   safe `Blobstore`/`Blob` API and an explicit bdev flush through the
   same physical interface and page-store journal as the file implementation.
 
@@ -238,112 +246,15 @@ shutdown as well as startup: ordinary PostgreSQL background workers terminate
 before the shutdown checkpoint, so they cannot simply replace an essential
 storage service without lifecycle changes.
 
-### Transport selection and contract
-
-The request/completion contract is independent of `StorageBackendOps`: changing
-transport must not change PostgreSQL semantics, shared lifecycle logic, or the
-selected physical backend.
-
-| Transport | Role | Conditions |
-| --- | --- | --- |
-| iceoryx2 request/response | Implemented storage IPC and restricted PostgreSQL storage | Bounded static loans, non-lossy backpressure, targeted event notifications, interrupt draining, and shared failure/incarnation fencing |
-| PostgreSQL DSM + `shm_mq` | Not selected | Would require a PostgreSQL-managed worker with suitable startup/shutdown lifetime; not directly an external-daemon transport |
-
-Use iceoryx2's supported shared-memory-compatible headers and byte-slice payloads,
-not Rust `Vec`, `String`, process-local pointers, or SPDK handles placed directly
-in shared memory. Bound payload size, clients, active requests, responses, and
-total loans. Reject or backpressure full queues; never enable lossy overwrite
-behavior for storage commands or completions.
-
-Standalone clients and the service use targeted event notifications rather than
-busy polling. Nodes explicitly disable iceoryx2 signal handling; child-process
-tests preserve a caller's installed handler. The PostgreSQL wait probe uses the
-notification descriptor alongside the backend latch and postmaster-death event,
-with pgrx-guarded interrupt checks. This validates ordinary SQL cancellation,
-not the safe interrupt/drain rules for every smgr callback. Never inherit live
-state from postmaster. The service must drain IPC
-without starving future SPDK completions.
-
-For iceoryx2, the initial write path is:
-
-```text
-PostgreSQL page -> loaned shared payload -> service DmaBuf -> SPDK
-```
-
-Reads reverse that data flow. Zero-copy IPC shares the loaned payload between
-processes; it does not remove the PostgreSQL-buffer and DMA-buffer boundaries or
-guarantee fewer end-to-end copies than an optimized socket path. The current
-`DmaBuf` API allocates SPDK-owned memory; do not wrap an arbitrary loan as a DMA buffer.
-Registered shared memory and explicit buffer-ownership support are separate
-future work. Keep loans and DMA buffers alive until all operations using them
-complete, including when a client disconnects.
-
-Shared memory is the only implemented storage transport. Initialization failure
-is reported, never hidden behind a socket fallback. In-process channels such as
-`crossbeam-channel` or Tokio channels are not substitutes for cross-process IPC.
-An IPC send succeeding is not a storage acknowledgement: only the common engine
-may produce completion after satisfying the operation's durability contract.
-
-### Backend abstraction
-
-Keep transport and storage variation on separate boundaries:
-
-| Layer | Responsibility |
-| --- | --- |
-| PostgreSQL adapter and IPC client | Translate smgr calls, preserve PostgreSQL completion/error semantics, and route selected relations |
-| Transport | Deliver bounded requests/completions through iceoryx2 without changing operation semantics |
-| Shared service/page-store engine | Validate requests, serialize conflicting operations, manage relation identities, logical EOF, lifecycle/replay state, and durable acknowledgements |
-| `StorageBackendOps` | Store opaque byte-addressed objects and establish an explicit durability boundary |
-
-The backend contract is deliberately smaller than smgr. It has no PostgreSQL
-buffer handles, WAL callbacks, SQL concepts, or exposed file descriptors.
-Initially it needs these primitives:
-
-| Primitive | Contract |
-| --- | --- |
-| Create/open object | Resolve a service-owned object ID, distinguish absence from I/O failure, and never overwrite an existing object implicitly |
-| Read/write at offset | Complete an exact byte range or report failure, including short I/O; no implicit logical extension |
-| Ensure capacity | Make physical capacity available without changing the relation's logical EOF |
-| Durability barrier | Wait for covered writes and persist their data, object metadata, and namespace changes before success |
-| Close object | Release resources; not an implicit replacement for a durability barrier |
-
-The file backend uses ordinary files, positional I/O, capacity management, and
-appropriate file/directory synchronization. The SPDK backend uses blobs,
-alignment-aware buffers, metadata synchronization, and a verified device flush
-path. Each backend is responsible for making its object names/mapping
-recoverable; neither may equate write completion with durability.
-
-Use one completion convention in the service: the file backend may complete
-inline and SPDK may complete later, but ownership lasts until exactly one
-completion and both produce the same result/error categories. PostgreSQL clients
-remain synchronous initially. Do not turn the interface into blocking calls
-that prevent the SPDK owner thread from polling outstanding I/O.
-
-Keep the relation-mapping and lifecycle state machine, including its persistent
-record format and replay rules, in the shared engine. Store its authoritative
-records in reserved objects through the same backend interface, with a defined
-bootstrap identity and commit/barrier ordering. Backend-specific indexes are
-reconstructible physical object locators, not a second authority for logical
-relation state. Defining recovery ordering remains a durability milestone, not
-something the abstraction makes automatic.
-
-For both backends, keep allocated capacity distinct from logical EOF and
-explicitly initialize newly exposed pages. Do not let POSIX sparse-file or EOF
-behavior hide a missing zero-extension or truncate/regrow rule. The file backend
-is a reference implementation, not an infallible oracle: compare both backends
-against the specified operation model and SQL results.
-
-Choose the backend when opening a store and record its format and identity.
-Changing it means creating a fresh test store, not hot-switching an existing
-dataset. There is no per-request backend fallback and no migration framework in
-the initial experiment.
+See [IPC design](../service/ipc.md#transport-selection-and-contract) and the
+[backend abstraction](storage-backend.md#backend-abstraction) for the contracts on either side of the page store.
 
 ### Routing and scope
 
 The default md wrapper retains normal semantics, including unlogged relations.
 The opt-in `pg_spd.service` mode now implements the restricted file-backed
 path. Its conservative cluster-wide admission fences are documented in the
-[service workflow](storage-service.md#restricted-postgresql-storage-mode).
+[service workflow](../service/README.md#restricted-postgresql-storage-mode).
 
 Persist the selected tablespace identity in restart-stable configuration. Route
 by physical relation identity, not SQL name or a backend-local lookup. The same
@@ -368,142 +279,9 @@ Reject unsupported operations explicitly rather than silently putting an
 already-routed relation on local storage. Do not migrate existing relations by
 changing configuration. Start with new objects in a disposable cluster.
 
-## PostgreSQL integration work
-
-The patch is more than exporting read/write function pointers. Its exact size
-must be established by the first implementation spike.
-
-1. **Storage-manager installation and selection.** The preload-only callback
-   registration and physical-locator ownership interface is implemented, with md
-   as the default and no changes to `SMgrRelationData`'s layout. Registration
-   copies tables into postmaster-lifetime memory; the most recently registered
-   claimant wins and the selected ID is cached for each SMgrRelation's lifetime.
-   The wrapper copies md callbacks, omits duplicate md initialization/shutdown,
-   and delegates directly. Custom per-relation state remains future work.
-   Ownership cannot change per session or depend on catalogs.
-2. **Complete lifecycle coverage.** The restricted service implements open/close, create/exists/unlink,
-   read/write, extend/zero-extend, block count, truncate, prefetch, writeback,
-   synchronization, and bounded vector/combine operations. Unlink failures warn
-   and fence rather than raise an unsafe post-commit ERROR. Core API 3 removes
-   existence probes from the buffer-drop optimization. A read/write-only
-   callback pair is insufficient.
-3. **AIO compatibility.** This baseline routes buffer reads through
-   `smgrstartreadv()` even with `io_method=sync`. Its normal implementation uses
-   file-descriptor-based AIO and completion callbacks. Therefore setting that
-   GUC alone does not make an SPDK adapter work. The explicit synchronous bridge
-   is now implemented and exercised by the md-backed spike: a distinct
-   `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
-   Synchronous reading precedes AIO staging; the resource owner still owns buffer
-   I/O until the completion helper transfers pins and calls ordinary callbacks.
-   `io_method=sync` is mandatory. Service failures raise ERROR before staging;
-   successful block counts go directly to buffer callbacks, without md's
-   byte/error callback. smgr interrupt holdoffs/critical sections drain requests
-   before query cancellation. Transaction/startup clients prepare notification
-   wait resources outside critical sections, including before VACUUM truncation.
-   Critical failures report PANIC from ErrorContext; redo never regrows a fork
-   for an older truncation target. Never invent a file descriptor for a blob.
-4. **Sync and checkpoint integration.** Do not enqueue Blobstore objects into
-   `md.c`'s filesystem-specific fsync machinery. The initial design makes every
-   acknowledged data mutation durable and implements sync requests as real
-   ordering/durability barriers. Later evaluate a service-wide durability barrier
-   after checkpoint buffer writes and before checkpoint completion. It could
-   avoid per-relation dirty tracking in PostgreSQL, but still needs core
-   integration, ordered service-side tracking, immediate-sync semantics, and
-   error handling.
-5. **Filesystem assumptions outside smgr.** Audit relation-number collision
-   detection, database/tablespace operations, size reporting, backup, and direct
-   file-copy paths. For example, `GetNewRelFileNumber()` currently checks a
-   filesystem pathname. For the disposable experiment, retain occupied
-   identities/tombstones and fail non-redo creation on collisions rather than
-   overwrite storage. This can defer allocator integration and reclamation, at
-   the cost of bounded store growth and possible DDL failure. General reuse must
-   account for external identities. Do not assume exposing smgr fixes those paths.
-
-Useful starting points in this checkout:
-
-- [Storage-manager dispatch](../postgres/src/backend/storage/smgr/smgr.c)
-  and [relation state/API](../postgres/src/include/storage/smgr.h).
-- [Buffer-manager read path](../postgres/src/backend/storage/buffer/bufmgr.c),
-  [AIO interfaces](../postgres/src/include/storage/aio.h), and
-  [existing md callbacks](../postgres/src/backend/storage/smgr/md.c).
-- [Relation-number allocation](../postgres/src/backend/catalog/catalog.c).
-
-## Storage representation and operations
-
-Use one physical object per relation fork: an ordinary file in the file backend
-or a Blobstore blob in the SPDK backend.
-
-```text
-(cluster system identifier, tablespace OID, database OID,
- relfilenumber, fork number) -> service object ID -> file or blob
-
-byte offset = PostgreSQL block number * BLCKSZ
-```
-
-The shared engine owns a versioned, recoverable mapping and records cluster
-identity, page size, logical relation length, and lifecycle state durably.
-Allocation size is not the logical EOF: Blobstore allocates clusters larger than
-PostgreSQL pages. Exercise excess-capacity cases in the file backend too.
-
-Choose one authoritative metadata representation; rebuild memory indexes from
-its durable records. Define ordering with physical object creation, resizing,
-and deletion for each backend. Permit only one active PostgreSQL cluster owner
-of a store.
-
-| Operation | Required behavior |
-| --- | --- |
-| Read | Return exactly the requested existing pages; report unexpected missing/short data, never substitute zero pages |
-| Write | Perform backend I/O, establish the required durability, then acknowledge; SPDK additionally needs DMA-safe buffers |
-| Extend/zero-extend | Allocate capacity, initialize newly exposed pages, and persist logical length with crash-safe ordering |
-| Block count | Return coherent logical length across connections, not rounded allocation size |
-| Truncate | Coordinate with in-flight I/O, persist the new length, and prevent old data reappearing after regrowth |
-| Create/drop | Preserve PostgreSQL commit/abort and recovery behavior; use recoverable lifecycle metadata |
-| Immediate-sync/register-sync | Wait for a service-wide durability barrier |
-| Writeback | Ignore the advisory range hint; it is not a durability boundary |
-| Prefetch | An advisory hint only; never use its completion as proof a page is readable or durable |
-
-Serialize conflicting lifecycle operations against reads/writes for the same
-relation. Preserve PostgreSQL's deferred-unlink and relation-identity reuse
-safety; immediate blob deletion is not automatically equivalent to `mdunlink`.
-Initially retain tombstones and physical allocations until store reset, with a
-hard space limit. Define checkpoint-aware reclamation before enabling reuse.
-Retention does not remove replay requirements: redo creation must handle both
-existing objects and objects deleted later in WAL, rather than always rejecting
-tombstones. Specify transitions for create, aborted create, redo create, repeated
-drop, and truncate/regrow. Unsupported cases must fail, not create ambiguous
-mappings.
-
-Keep PostgreSQL page contents opaque. Validate configured `BLCKSZ`, device
-alignment, and Blobstore I/O units; do not assume an 8 KiB PostgreSQL write is
-atomically durable on a device with a smaller atomic-write unit.
-
-## Durability and failure contract
-
-- Preserve WAL-before-data ordering in PostgreSQL's existing write paths. Keep
-  `fsync`, full-page writes, and normal crash recovery enabled.
-- An SPDK write callback does not by itself prove power-loss durability.
-  Implement a tested, ordered device flush or equivalent supported guarantee.
-  `spdk_blob_sync_md()` synchronizes blob metadata; it is not a substitute for
-  proving data-cache flush semantics.
-- For the initial version, acknowledge mutations only after their data and
-  required metadata are durable. This is intentionally expensive. Honor the
-  callers' guarantees even when choosing stronger behavior than `skipFsync`
-  requires. Group flushing concurrent requests is a compatible optimization:
-  acknowledge only requests whose completed data and metadata are covered by
-  the successful barrier. Track the durable frontier to avoid redundant flushes.
-- Checkpoint success must imply all required page and storage-metadata changes
-  are durable. During recovery, start the service before PostgreSQL needs the
-  selected relations and reopen the same mapping before WAL replay.
-- Report service disconnects, I/O failures, corruption, and full-device errors
-  using PostgreSQL's appropriate storage-error paths. Preserve cleanup work when
-  a post-commit operation cannot be completed. Never report success or fall back
-  to another backend after an uncertain write.
-- A timed-out request may have executed. Do not automatically replay mutations
-  across reconnects without an idempotency/recovery protocol. Treat loss of
-  storage connectivity as a failed experiment requiring controlled recovery.
-
-Clean shutdown, process crashes, and actual power-loss durability are separate
-claims. A file-backed bdev smoke test cannot establish the last one.
+See [PostgreSQL integration](postgresql-smgr-api.md#postgresql-integration-work),
+[storage operations](page-store.md#storage-representation-and-operations) and
+the [durability contract](durability.md) for details.
 
 ## Staged implementation and acceptance gates
 
@@ -546,7 +324,7 @@ The [shared engine](page-store.md) now adds a bounded checksummed journal,
 cluster-bound identities, durable logical EOF, explicit page initialization,
 retained tombstones, redo creation, and deterministic crash/cancellation tests.
 Torn metadata fails closed rather than being repaired. The
-[shared-memory service/client](storage-service.md) adds bounded multi-client I/O, explicit
+[shared-memory service/client](../service/README.md) adds bounded multi-client I/O, explicit
 initialization/opening, Tokio file-job scheduling, dirty-object durability
 tracking, and process-level restart/disconnect tests. Deterministic tests check
 independent-fork overlap, same-fork ordering, lifecycle barriers, and failure
@@ -578,41 +356,8 @@ Blobstore metadata recovery, or NVMe flush guarantees.
 
 ### 3. Functional SPDK path
 
-#### File-backed Blobstore probe
-
-The [standalone contract test](../crates/spdk/tests/blob_reopen.rs) runs on
-Linux without PCI, hugepages, root, or PostgreSQL. Each fixture uses an exclusively
-locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting direct I/O; tested
-on ext4). Children run one at a time, each with a single reactor and 512 MiB
-of SPDK memory. The SPDK crate is a workspace member but is not built by default.
-
-Initialize the `rust-spdk-io` submodule and use its SPDK 26.01 SDK with
-bundled DPDK 25.11.0. For a system install, set `PKG_CONFIG_PATH` to
-`/opt/spdk/lib/pkgconfig`. For the locally built `.deb`, a private extraction
-also works:
-
-```sh
-sdk="$HOME/.local/share/pg_spd/spdk-26.01"
-dpkg-deb -x "$HOME/.local/share/pg_spd/packages/spdk_26.01_amd64.deb" "$sdk"
-export PKG_CONFIG_PATH="$sdk/opt/spdk/lib/pkgconfig"
-export PKG_CONFIG_RELOCATE_PATHS=1
-export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-```
-
-From the repository root, run:
-
-```sh
-cargo test -j 2 --locked -p pg_spd_spdk --test blob_reopen
-```
-
-This runs the same exact byte-I/O and page-store contract cases as the POSIX
-file backend. On SPDK it also fails a bdev flush after writing page six, checks
-the fence, and exits before unloading. A fresh process replays the journal and
-verifies the old five-page EOF and contents. A successful retry then exits at
-acknowledgement *without* unloading; a final reopen verifies the six pages.
-The [physical format and barriers](storage-backend.md#spdk-blobstore) are
-independent of the shared journal's relation identity and logical length.
-This tests process restart, not power loss, real NVMe, or PostgreSQL recovery.
+Run the [file-backed Blobstore probe](../service/spdk.md#file-backed-blobstore-probe)
+before testing the [PostgreSQL integration](../service/spdk.md#postgresql-recovery-test).
 
 #### Integrating the backend
 
@@ -632,22 +377,14 @@ integration.
 
 ### 4. Recovery and failure correctness
 
-Complete and test the shared metadata/replay transitions before claiming a
-recoverable backend. Run the recovery suite with each backend. Enable checksums
-and verify data after checkpoints, PostgreSQL restarts, forced
-PostgreSQL/service termination, full-device failures, and interrupted lifecycle
-operations. Test concurrent clients and background writes. Check acknowledged
-transactions, WAL replay, fork contents, logical EOF, and mapping consistency.
-Include a crash after a completed checkpoint so an incorrect checkpoint cannot
-be hidden by replaying older retained WAL.
-
-Initially exclude physical backup/restore, replication, database copying,
-tablespace migration, database/tablespace deletion, and unlogged tables. Fence
-unsupported paths explicitly, including `DROP DATABASE` and `DROP TABLESPACE`;
-database-directory removal does not automatically delete external objects.
-Expand this list only after their storage assumptions and recovery tests pass.
+Apply the [recovery gates](durability.md#recovery-and-failure-correctness)
+to both backends before hardware testing.
 
 ### 5. Hardware and performance
+
+See the [benchmark methodology](../benchmarks/methodology.md) for the
+comparison protocol and the [investigations](../benchmarks/README.md#investigations)
+for file-backed measurements.
 
 Only after correctness gates pass, use an explicitly designated disposable NVMe
 device. Never format or rebind an existing/shared device as part of automatic
