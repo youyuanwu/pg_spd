@@ -3,6 +3,7 @@
 Start with the [smoke run](#run-the-initial-smoke-milestone) to check the
 installation. Use release builds for the [investigations](#investigations).
 
+- [Results](results.md): current PostgreSQL and SPDK comparison, with links to the evidence.
 - [Methodology](methodology.md): baselines, durability, workloads and CPU placement.
 - [Runner](runner.md): current limits, outputs, fixture ownership and capacity checks.
 - [Profiling](profiling.md): attribution, timing units and observer overhead.

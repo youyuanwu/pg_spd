@@ -3,41 +3,16 @@
 Experimental PostgreSQL page I/O with Rust, pgrx, and SPDK. This is not a
 production storage backend.
 
-The workspace follows `pg_transport`'s `crates/core` layout, Rust 1.100.1
-toolchain, exact pgrx 0.20.1 pin, and `just` workflow. It provides an md-backed
-storage-manager adapter, opt-in tablespace routing, and shared diagnostic
-counters. An opt-in synchronous mode exercises a completion bridge that passes
-no file descriptor to AIO. md remains the default; a separate, restricted
-`pg_spd.service=on` mode routes new permanent relations in the selected
-tablespace to the file-backed storage service.
-A standalone shared page-store engine, byte-object contract, and POSIX-file
-backend live in `crates/storage`. The `pg_spd_io` service exposes that engine
-through bounded iceoryx2 shared-memory request/response with a synchronous client in
-`crates/protocol`. IPC headers use vercode; page payloads remain raw, and the
-storage journal has its own unchanged format. A superuser-only
-`pg_spd_service_ping()` diagnostic exercises PostgreSQL-aware IPC waits.
-The SPDK backend remains future work; the previous storage
-socket transport has been removed.
-The service uses a single-threaded Tokio coordinator and at most two blocking
-file workers, plus one bounded housekeeping job. Existing-page I/O overlaps across relation forks; lifecycle
-operations and durability publication remain ordered.
+The extension uses a patched PostgreSQL 19 storage-manager interface.
+PostgreSQL's native `md` storage remains the default. In restricted service
+mode, new permanent relations in a selected tablespace use a shared page
+store over iceoryx2 IPC. Choose the POSIX file service or the optional
+file-backed SPDK Blobstore service. WAL stays on ordinary local storage.
 
-The [benchmark infrastructure design](docs/benchmarks/README.md) defines
-the comparison modes, workloads, safety limits, and result format. Its first
-milestone is runnable: after `just install`, use `just bench-smoke` for short
-md/preload/adapter/file-service select-only comparisons with JSON/CSV results.
-These debug-build smoke runs are not performance claims.
-`just bench-attribution` adds repeated md/service comparisons and setup/IPC/read
-probes; `just bench-attribution 32` groups 32 point reads per transaction to
-diagnose transaction-scoped setup costs.
-Use `--workload seq-scan --profile-io-every 64` for [scan throughput,
-read batch sizes, and service concurrency](docs/investigations/scan-batching.md#sequential-scans-and-batching).
-The [fixed-work update comparison](docs/investigations/checkpoint-writes.md#transaction-updates-across-checkpoints)
-measures native, durable-service and buffered-service TPS and tail latency
-during and between checkpoints.
-The [matched transport replay](docs/investigations/transport-replay.md#isolating-transport-with-a-matched-request-replay)
-compares iceoryx2 with an in-process test queue using the same captured
-storage requests, coordinator and durability policy.
+Start with [setup](#setup) and [try the adapter](#try-the-adapter) in a
+disposable cluster. See the [documentation index](docs/README.md) for
+[architecture](docs/architecture/overview.md), [service setup and restrictions](docs/service/README.md),
+[running benchmarks](docs/benchmarks/README.md) and [performance results](docs/benchmarks/results.md).
 
 ## Setup
 
@@ -251,8 +226,9 @@ durable I/O.
 Snapshots are not transactionally consistent. The atomic counters add overhead;
 this is an integration diagnostic, not a performance benchmark.
 
-## Design
+## Benchmarks
 
-See [the page-I/O design](docs/architecture/overview.md) for the architecture,
-backend abstraction, IPC candidates, and correctness milestones, and the
-[physical storage contract](docs/architecture/storage-backend.md) for the file implementation.
+After `just install`, run `just bench-smoke` for short read-only comparisons
+with JSON/CSV output. These debug runs check the harness, not performance.
+For release measurements, see the [benchmark guide](docs/benchmarks/README.md)
+and [investigations](docs/benchmarks/README.md#investigations).
