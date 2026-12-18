@@ -20,6 +20,9 @@ use spdk_io::SpdkApp;
 
 #[path = "../../storage/tests/support/exact_io.rs"]
 mod exact_io;
+#[cfg(feature = "ocf")]
+#[path = "blob_reopen/ocf_flush.rs"]
+mod ocf_flush;
 #[path = "../../storage/tests/support/pages.rs"]
 mod pages;
 #[path = "support/rpc.rs"]
@@ -142,6 +145,10 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
         _ => {}
     }
     let mut store = PageStore::open(backend, config).await?;
+    #[cfg(feature = "ocf")]
+    if phase.starts_with("ocf-") {
+        return ocf_flush::exercise(phase, &mut store).await;
+    }
     if phase == "shared-write" {
         exact_io::assert_error(
             store.write_pages_buffered_shared(MAIN, 5, &[1; PAGE]).await,
@@ -309,7 +316,17 @@ fn child(phase: String) -> Result<()> {
         json!({"method":"bdev_error_create","params":{"base_name":"Disk"}}),
     ];
     // Format the plain core as the service does. Each reopen gets a new empty RAM cache.
-    let device = cache_device(&mut ops, DEVICE, cfg!(feature = "ocf") && !create)?;
+    let device = cache_device(
+        &mut ops,
+        DEVICE,
+        cfg!(feature = "ocf") && !create && phase != "ocf-reopen",
+    )?;
+    #[cfg(feature = "ocf")]
+    let device = if phase.starts_with("ocf-") && phase != "ocf-reopen" {
+        ocf_flush::configure(&phase, &mut ops)?
+    } else {
+        device
+    };
     let config = json!({"subsystems":[{"subsystem":"bdev","config":ops}]});
     SpdkApp::builder()
         .name("pg_spd_blob_probe")
@@ -352,6 +369,30 @@ fn mount_requires_an_active_spdk_thread() {
     ));
 }
 
+fn run_phase(dir: &std::path::Path, phase: &str) -> Result<()> {
+    let output = process::Command::new(env::current_exe()?)
+        .args(["--exact", "blob_reopen", "--nocapture"])
+        .current_dir(dir)
+        .env(CHILD, phase)
+        .output()
+        .with_context(|| format!("start {phase}"))?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    if phase == "fail-grow" {
+        ensure!(
+            output.status.code() == Some(72),
+            "expected a failed flush completion, got {}: {log}",
+            output.status
+        );
+    } else {
+        ensure!(
+            output.status.success(),
+            "{phase} failed ({}): {log}",
+            output.status
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn blob_reopen() -> Result<()> {
     if let Some(phase) = env::var_os(CHILD) {
@@ -377,26 +418,7 @@ fn blob_reopen() -> Result<()> {
             .prefix("pg-spd-blob-")
             .tempdir_in("/var/tmp")?;
         for &phase in phases {
-            let output = process::Command::new(env::current_exe()?)
-                .args(["--exact", "blob_reopen", "--nocapture"])
-                .current_dir(dir.path())
-                .env(CHILD, phase)
-                .output()
-                .with_context(|| format!("start {phase}"))?;
-            let log = String::from_utf8_lossy(&output.stderr);
-            if phase == "fail-grow" {
-                ensure!(
-                    output.status.code() == Some(72),
-                    "expected a failed flush completion, got {}: {log}",
-                    output.status
-                );
-            } else {
-                ensure!(
-                    output.status.success(),
-                    "{phase} failed ({}): {log}",
-                    output.status
-                );
-            }
+            run_phase(dir.path(), phase)?;
         }
     }
     Ok(())

@@ -65,6 +65,13 @@ formats the plain core and reopens through a fresh cache, including injection
 of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
 side of the checkpoint barrier were also tested with `serve --ocf-wt`.
 
+**Do not use volatile OCF write-back.** The normal bdev flush can succeed
+with dirty pages and journal records still in RAM. The
+[cache-loss probe](storage-backend.md#volatile-ocf-write-back) lost both
+acknowledged overwrites and a length change on reopen. There is no
+`--ocf-wb` service flag. A successful clean shutdown is not a test of this
+boundary.
+
 **Optional concurrent reads.** `serve --read-depth 2` or `--read-depth 4`
 allows consecutive reads from multiple clients to overlap on one SPDK
 reactor, even for the same pages of one fork. The default `--read-depth 1`
