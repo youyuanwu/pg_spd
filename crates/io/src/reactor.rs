@@ -32,13 +32,20 @@ pub enum ReactorDepth {
     Pages(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReactorIpc {
+    Threaded,
+    Poll,
+    PollYield,
+}
+
 /// Start the optional IPC thread before the storage runtime pins its calling thread.
 /// The endpoint is not published until the store owner has finished recovery.
 pub fn with_reactor_service(
     ipc: PathBuf,
     options: ServerOptions,
     mode: ReactorDepth,
-    poll_ipc: bool,
+    ipc_mode: ReactorIpc,
     profile: Option<Arc<ReactorProfile>>,
     stop: impl Fn() -> bool + Send + 'static,
     start_owner: impl FnOnce(ReactorOwner) -> io::Result<()>,
@@ -62,6 +69,7 @@ pub fn with_reactor_service(
     };
     let frontend = Frontend {
         ipc,
+        ipc_mode,
         max_clients: options.max_clients,
         name,
         submit,
@@ -69,7 +77,7 @@ pub fn with_reactor_service(
         profile,
         stop: Box::new(stop),
     };
-    if poll_ipc {
+    if ipc_mode != ReactorIpc::Threaded {
         return start_owner(ReactorOwner {
             scheduler,
             startup: Startup::Polled(frontend),
@@ -87,7 +95,7 @@ pub fn with_reactor_service(
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(frontend.run(identity, false))
+                runtime.block_on(frontend.run(identity))
             })?;
     let outcome = start_owner(ReactorOwner {
         startup: Startup::Thread(ready.clone()),
@@ -116,6 +124,7 @@ enum Startup {
 
 struct Frontend {
     ipc: PathBuf,
+    ipc_mode: ReactorIpc,
     max_clients: usize,
     name: &'static str,
     submit: queue::Sender<Message>,
@@ -125,12 +134,14 @@ struct Frontend {
 }
 
 impl Frontend {
-    async fn run(self, identity: StoreIdentity, polled: bool) -> io::Result<()> {
+    async fn run(self, identity: StoreIdentity) -> io::Result<()> {
         let server = shm::Server::create(&self.ipc, self.max_clients)?;
         println!(
-            "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={polled}, {}={})",
+            "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
             self.ipc.display(),
             self.max_clients,
+            self.ipc_mode != ReactorIpc::Threaded,
+            self.ipc_mode == ReactorIpc::PollYield,
             self.name,
             self.submit.max_capacity()
         );
@@ -140,7 +151,7 @@ impl Frontend {
             self.submit,
             self.replies,
             self.profile.as_deref(),
-            polled,
+            self.ipc_mode,
             self.stop,
         )
         .await;
@@ -181,11 +192,9 @@ impl ReactorOwner {
             }
             Startup::Polled(frontend) => {
                 // Do not cancel the other half while a mutation is in flight.
-                let (ipc, storage) = futures_util::future::join(
-                    frontend.run(identity, true),
-                    self.scheduler.run(store),
-                )
-                .await;
+                let (ipc, storage) =
+                    futures_util::future::join(frontend.run(identity), self.scheduler.run(store))
+                        .await;
                 ipc.and(storage)
             }
         }
@@ -321,11 +330,11 @@ async fn receive(
     submit: queue::Sender<Message>,
     mut replies: queue::Receiver<Message>,
     profile: Option<&ReactorProfile>,
-    polled: bool,
+    ipc_mode: ReactorIpc,
     stop: impl Fn() -> bool,
 ) -> io::Result<()> {
     // The duplicated listener descriptor is owned until reactor deregistration.
-    let events = if polled {
+    let events = if ipc_mode != ReactorIpc::Threaded {
         None
     } else {
         Some(unsafe {
@@ -409,6 +418,11 @@ async fn receive(
                 Ok(reply) => Some(reply),
                 Err(queue::error::TryRecvError::Disconnected) => None,
                 Err(queue::error::TryRecvError::Empty) => {
+                    // The executor's yield alone never gives up the Linux CPU.
+                    // A retained loan may need the very next SPDK poll to finish.
+                    if ipc_mode == ReactorIpc::PollYield && slots.iter().all(Option::is_none) {
+                        thread::yield_now();
+                    }
                     // Return control to the storage future and spdk_thread_poll.
                     tokio::task::yield_now().await;
                     continue;
@@ -612,13 +626,17 @@ mod tests {
 
     #[test]
     fn ipc_slots_bound_admission_and_route_reordered_replies_during_shutdown() -> io::Result<()> {
-        for polled in [false, true] {
-            reordered_replies(polled)?;
+        for mode in [
+            ReactorIpc::Threaded,
+            ReactorIpc::Poll,
+            ReactorIpc::PollYield,
+        ] {
+            reordered_replies(mode)?;
         }
         Ok(())
     }
 
-    fn reordered_replies(polled: bool) -> io::Result<()> {
+    fn reordered_replies(mode: ReactorIpc) -> io::Result<()> {
         let directory = support::TestDirectory::new()?;
         let server = shm::Server::create(directory.ipc(), 3)?;
         let clients = (0..3)
@@ -639,7 +657,7 @@ mod tests {
                 submit,
                 replies,
                 Some(&profile),
-                polled,
+                mode,
                 || stop.get(),
             );
             let owner = async {
@@ -736,7 +754,7 @@ mod tests {
             ipc.path().into(),
             ServerOptions::default(),
             ReactorDepth::Reads(1),
-            false,
+            ReactorIpc::Threaded,
             None,
             || false,
             |_| Ok(()),

@@ -1,4 +1,5 @@
 use super::*;
+use pg_spd_io::ReactorIpc::{Poll, PollYield, Threaded};
 use std::collections::BTreeSet;
 
 fn path_var(name: &str) -> Result<PathBuf> {
@@ -56,6 +57,39 @@ fn snapshot(f: &Fixture, db: &mut postgres::Client, service: Option<u32>) -> Res
         snapshot["service_storage_read_bytes"] = json!(bytes);
     }
     Ok(snapshot)
+}
+
+struct SchedulerStats {
+    runtime_ns: u64,
+    runnable_ns: u64,
+    timeslices: u64,
+}
+
+impl SchedulerStats {
+    fn read(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let mut fields = text.split_whitespace();
+        Ok(Self {
+            runtime_ns: fields
+                .next()
+                .context("missing scheduler runtime")?
+                .parse()?,
+            runnable_ns: fields.next().context("missing run queue delay")?.parse()?,
+            timeslices: fields.next().context("missing timeslices")?.parse()?,
+        })
+    }
+
+    fn delta(&self, before: &Self) -> Result<Value> {
+        let diff = |end: u64, start| {
+            end.checked_sub(start)
+                .context("scheduler counter decreased")
+        };
+        Ok(json!({
+            "runtime_ns": diff(self.runtime_ns, before.runtime_ns)?,
+            "runnable_ns": diff(self.runnable_ns, before.runnable_ns)?,
+            "timeslices": diff(self.timeslices, before.timeslices)?,
+        }))
+    }
 }
 
 fn measure(
@@ -122,6 +156,12 @@ fn measure(
     let mut resources = profile::Resources::new(pg, service)?;
     let reactor_pid = service.filter(|_| f.mode == Mode::SpdkService);
     let reactor_start = reactor_pid.map(profile::main_thread_cpu).transpose()?;
+    let sched_path =
+        reactor_pid.map(|pid| PathBuf::from(format!("/proc/{pid}/task/{pid}/schedstat")));
+    let sched_start = match sched_path.as_deref() {
+        Some(path) if path.try_exists()? => Some((path, SchedulerStats::read(path)?)),
+        _ => None,
+    };
     let start = Instant::now();
     let mut verified = false;
     let exe = PathBuf::from(cmd.get_program()).canonicalize()?;
@@ -166,6 +206,9 @@ fn measure(
     } else {
         0.0
     };
+    let scheduler = sched_start
+        .map(|(path, begin)| SchedulerStats::read(path)?.delta(&begin))
+        .transpose()?;
     let reactor = reactor_pid
         .map(profile::main_thread_cpu)
         .transpose()?
@@ -182,7 +225,8 @@ fn measure(
     ensure!(tx.successful == count as usize, "fixed work differs");
     Ok(
         json!({"workload":workload,"transactions":tx,"pgbench_wall_s":timed,"final_checkpoint_s":checkpoint,
-        "total_s":timed+checkpoint,"groups":resources["groups"],"reactor_cpu_s":reactor,"reactor_cpu_percent":reactor.map(|s|100.*s/(timed+checkpoint))}),
+        "total_s":timed+checkpoint,"groups":resources["groups"],"reactor_cpu_s":reactor,"reactor_cpu_percent":reactor.map(|s|100.*s/(timed+checkpoint)),
+        "reactor_schedstat":scheduler}),
     )
 }
 
@@ -262,32 +306,44 @@ fn ipc_client() -> Result<()> {
     compare_services(Comparison::Client)
 }
 
+#[test]
+#[ignore = "requires two patched PG installs differing only in the extension and an OCF service"]
+fn idle_yield() -> Result<()> {
+    compare_services(Comparison::IdleYield)
+}
+
 enum Comparison {
     Backends,
     Cache,
     ReadDepth,
     Polling,
     Client,
+    IdleYield,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
-    let clients_only = matches!(comparison, Comparison::Client);
-    let controls = if clients_only || matches!(comparison, Comparison::Backends) {
+    let clients_only = matches!(comparison, Comparison::Client | Comparison::IdleYield);
+    let control = if clients_only || matches!(comparison, Comparison::Backends) {
         let control = path_var(if clients_only {
             "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
         } else {
             "PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG"
         })?;
-        let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
         ensure!(control != patched, "control requires a separate install");
+        Some(control)
+    } else {
+        None
+    };
+    let file = if matches!(comparison, Comparison::Client | Comparison::Backends) {
+        let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
         ensure!(
             spdk_service != file,
             "select distinct SPDK and file service executables"
         );
-        Some((control, file))
+        Some(file)
     } else {
         None
     };
@@ -299,7 +355,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let stop = AtomicBool::new(false);
     let pg = |config: &Path, arg| process::text(Command::new(config).arg(arg));
     let mut arms = vec![];
-    if let Some((control, file)) = &controls {
+    if let Some(control) = &control {
         for flag in ["--cc", "--cflags", "--version"] {
             ensure!(
                 pg(control, flag)? == pg(&patched, flag)?,
@@ -307,13 +363,15 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             );
         }
         if clients_only {
-            arms.push((
-                Mode::FileService,
-                control,
-                "file-control",
-                Some(file),
-                false,
-            ));
+            if let Some(file) = &file {
+                arms.push((
+                    Mode::FileService,
+                    control,
+                    "file-control",
+                    Some(file),
+                    false,
+                ));
+            }
             arms.push((
                 Mode::SpdkService,
                 control,
@@ -324,6 +382,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         } else {
             arms.push((Mode::Md, control, "vanilla", None, false));
         }
+    }
+    if let Some(file) = &file {
         arms.push((
             Mode::FileService,
             &patched,
@@ -341,7 +401,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             false,
         ));
     }
-    if controls.is_none() || clients_only {
+    if control.is_none() || clients_only {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -351,11 +411,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         ));
     }
     let mut builds = Vec::new();
-    for config in controls
-        .iter()
-        .map(|(pg, _)| pg)
-        .chain(std::iter::once(&patched))
-    {
+    for config in control.iter().chain(std::iter::once(&patched)) {
         let bin = PathBuf::from(pg(config, "--bindir")?);
         let mut build = json!({"pg_config":config,"configure":pg(config,"--configure")?,
             "cflags":pg(config,"--cflags")?, "postgres":process::text(Command::new("sha256sum").arg(bin.join("postgres")))?});
@@ -380,20 +436,23 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     write_json(
         &out.join("builds.json"),
         &json!({"builds":builds,"service":process::text(Command::new("sha256sum").arg(&spdk_service))?,
-        "file_service":controls.as_ref().map(|(_,file)|process::text(Command::new("sha256sum").arg(file))).transpose()?,
+        "file_service":file.as_ref().map(|file|process::text(Command::new("sha256sum").arg(file))).transpose()?,
         "extension":process::text(Command::new("sha256sum").arg(PathBuf::from(pg(&patched,"--pkglibdir")?).join("pg_spd.so")))?,
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
     let mut rows = vec![];
     let client_counts: &[u32] = match comparison {
-        Comparison::ReadDepth | Comparison::Polling | Comparison::Client => &[4],
+        Comparison::ReadDepth
+        | Comparison::Polling
+        | Comparison::Client
+        | Comparison::IdleYield => &[4],
         _ => &[1, 4],
     };
     for repetition in 1..=3 {
         for &clients in client_counts {
             let mut digest = None;
             let mut order = arms.clone();
-            let shift = if clients_only {
+            let shift = if matches!(comparison, Comparison::Client) {
                 2 * (repetition - 1)
             } else {
                 repetition - 1
@@ -403,9 +462,14 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 order.reverse();
             }
             let mut settings = match comparison {
-                Comparison::ReadDepth => vec![(Some(1), false), (Some(2), false), (Some(4), false)],
-                Comparison::Polling => vec![(Some(4), false), (Some(4), true)],
-                _ => vec![(None, false)],
+                Comparison::ReadDepth => vec![
+                    (Some(1), Threaded),
+                    (Some(2), Threaded),
+                    (Some(4), Threaded),
+                ],
+                Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
+                Comparison::IdleYield => vec![(Some(4), Poll), (Some(4), PollYield)],
+                _ => vec![(None, Threaded)],
             };
             let shift = (repetition - 1) % settings.len();
             settings.rotate_left(shift);
@@ -413,8 +477,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 .into_iter()
                 .flat_map(|arm| settings.iter().map(move |&setting| (arm, setting)));
             for ((mode, config, label, service_bin, cached), setting) in cases {
-                let (depth, poll_ipc) = if clients_only && cached {
-                    (Some(4), true)
+                let (depth, ipc_mode) = if matches!(comparison, Comparison::Client) && cached {
+                    (Some(4), Poll)
                 } else {
                     setting
                 };
@@ -427,7 +491,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     opts.service.clone_from(service_bin);
                 }
                 let case = match depth {
-                    Some(n) if poll_ipc => format!("{label}-d{n}-poll"),
+                    Some(n) if ipc_mode == PollYield => format!("{label}-d{n}-yield"),
+                    Some(n) if ipc_mode == Poll => format!("{label}-d{n}-poll"),
                     Some(n) => format!("{label}-d{n}"),
                     None => label.to_owned(),
                 };
@@ -437,7 +502,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
                 f.ocf_wt = cached;
                 f.spdk_depth = depth.map(pg_spd_io::ReactorDepth::Reads);
-                f.poll_ipc = poll_ipc;
+                f.ipc_mode = ipc_mode;
                 f.provision(&opts, &stop)?;
                 let mut db = f.connect()?;
                 db.batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
@@ -458,8 +523,17 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     if let Some(depth) = depth {
                         row["read_depth"] = json!(depth);
                     }
-                    if matches!(comparison, Comparison::Polling | Comparison::Client) {
-                        row["poll_ipc"] = json!(poll_ipc);
+                    if matches!(comparison, Comparison::Polling) || clients_only {
+                        row["poll_ipc"] = json!(ipc_mode != Threaded);
+                    }
+                    if matches!(comparison, Comparison::IdleYield) {
+                        ensure!(
+                            row["reactor_schedstat"]["runtime_ns"]
+                                .as_u64()
+                                .is_some_and(|n| n > 0),
+                            "idle yield comparison requires per-thread Linux schedstat"
+                        );
+                        row["yield_idle"] = json!(ipc_mode == PollYield);
                     }
                     row["clients"] = json!(clients);
                     row["repetition"] = json!(repetition);

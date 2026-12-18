@@ -89,6 +89,16 @@ but IPC work including periodic node cleanup now competes with storage on
 one core. Client notifications, liveness checks and the wire format do not
 change. See the [measured tradeoffs](benchmark-infrastructure.md#polling-ipc-on-the-spdk-reactor).
 
+On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
+Both run IPC on the storage reactor. The yielding mode asks the OS to run
+another runnable thread when the completion queue is empty and **no request
+loans are outstanding**. It never sleeps or waits for an IPC event, and it
+keeps polling while any accepted request needs progress. Unlike yielding a
+Rust future to the SPDK executor, this can give PostgreSQL time on the same
+CPU. It is not an idle power-saving mode: without competing work the OS can
+immediately schedule the reactor again. Keep this opt-in; [read gains came
+with mixed write results](benchmark-infrastructure.md#yielding-an-idle-spdk-reactor).
+
 In either mode the IPC frontend binds only after store recovery. It holds no
 more request loans than the selected depth. Only owned frames, slot numbers
 and optional timing data reach the scheduler, not the loans themselves.

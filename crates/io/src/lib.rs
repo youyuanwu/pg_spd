@@ -19,7 +19,7 @@ mod reactor;
 mod support;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
-pub use reactor::{ReactorDepth, ReactorOwner, with_reactor_service};
+pub use reactor::{ReactorDepth, ReactorIpc, ReactorOwner, with_reactor_service};
 
 const FILE_WORKERS: usize = 2;
 

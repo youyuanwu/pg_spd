@@ -14,8 +14,8 @@ use std::{
 };
 
 use pg_spd_io::{
-    ReactorDepth, ReactorOwner, ServerOptions, profile::reactor::ReactorProfile, store_config,
-    with_reactor_service,
+    ReactorDepth, ReactorIpc, ReactorOwner, ServerOptions, profile::reactor::ReactorProfile,
+    store_config, with_reactor_service,
 };
 use pg_spd_protocol::shm;
 use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
@@ -34,7 +34,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] [--poll-ipc] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
     )
 }
 
@@ -94,7 +94,7 @@ fn run() -> io::Result<()> {
     let mut max_clients = None;
     let mut depth = None;
     let mut cached = false;
-    let mut poll_ipc = false;
+    let mut ipc_mode = ReactorIpc::Threaded;
     let mut every = None;
     let mut output = None;
     while let Some(flag) = args.next() {
@@ -122,7 +122,10 @@ fn run() -> io::Result<()> {
                 });
             }
             Some("--ocf-wt") if !cached => cached = true,
-            Some("--poll-ipc") if !poll_ipc => poll_ipc = true,
+            Some("--poll-ipc") if ipc_mode == ReactorIpc::Threaded => ipc_mode = ReactorIpc::Poll,
+            Some("--poll-ipc-yield") if ipc_mode == ReactorIpc::Threaded => {
+                ipc_mode = ReactorIpc::PollYield
+            }
             Some("--profile-every") if every.is_none() => {
                 every = Some(
                     args.next()
@@ -203,7 +206,7 @@ fn run() -> io::Result<()> {
             ipc,
             options,
             depth.unwrap_or(ReactorDepth::Reads(1)),
-            poll_ipc,
+            ipc_mode,
             profiling.as_ref().map(|(profile, _)| profile.clone()),
             move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),

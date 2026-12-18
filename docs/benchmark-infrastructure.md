@@ -1682,6 +1682,55 @@ server-ID check each. A separate Linux syscall trace showed six calls
 per steady remote probe (three path stats, one positional read and two
 lock queries) instead of 13, with no per-probe opens or closes.
 
+##### Yielding an idle SPDK reactor
+
+Use the same two patched installs as `ipc_client` above, a single OCF-capable
+release service, and a fresh output directory. No file service is needed.
+`ocf-control` uses the default client and `spdk-ocf-wt` uses `retained-token`.
+Both run `--ocf-wt --read-depth 4` with either `--poll-ipc` or
+`--poll-ipc-yield`. The middle repetition reverses both orders.
+
+```sh
+taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
+  -p pg_spd_bench --bin pg_spd_bench spdk_comparison::idle_yield \
+  -- --exact --ignored --nocapture
+```
+
+The comparison reads `/proc/PID/task/PID/schedstat` outside the hot path
+at the start and end of each window, including the final checkpoint for
+writes. `rows.json` records the main reactor thread's `reactor_schedstat`
+deltas: CPU runtime (`runtime_ns`), time runnable but waiting for a CPU
+(`runnable_ns`), and timeslices. These measure scheduling, **not** useful
+I/O time, idle polls, or calls to `sched_yield`. The new probe requires
+Linux scheduler accounting; other comparisons report `null` when the file
+is unavailable or the arm has no SPDK reactor.
+
+With the same four-client 8 MiB fixed work, server CPUs `0,2`, reactor on
+`0`, pgbench on `3`, durable writes and profiling off, all 48 windows
+succeeded (468,480 transactions) and all 12 restarts reconciled. Medians
+of three runs, continuous polling / yielding only when idle:
+
+| Client | Workload | TPS | p99 ms |
+|---|---|---:|---:|
+| Default | Point read | 16,235 / 17,593 | 0.563 / 0.519 |
+| Default | Whole-heap scan | 113.14 / 130.58 | 46.47 / 45.34 |
+| Default | Insert | 1,378 / 1,332 | 11.23 / 15.24 |
+| Default | Update | 439 / 430 | 44.90 / 43.14 |
+| Retained | Point read | 15,665 / 17,768 | 0.588 / 0.552 |
+| Retained | Whole-heap scan | 124.99 / 150.72 | 43.02 / 41.61 |
+| Retained | Insert | 1,362 / 1,347 | 12.47 / 12.42 |
+| Retained | Update | 440 / 440 | 43.13 / 44.80 |
+
+For retained-client point reads, yielding reduced median reactor runtime
+from 1.818 to 1.422 s while runnable delay rose from 0.317 to 0.437 s.
+All point windows routed 17,711 to 17,972 single-page reads for 32,768
+transactions. Runtime plus runnable delay accounted for essentially the
+whole point window. This supports CPU contention as a factor, not a claim
+that each transfer needs less work. Scans did not route identical numbers
+of pages: concurrent scans can share PostgreSQL buffers. Both read workloads
+improved in every pair; writes did not. These results are for sharing a CPU,
+not a dedicated reactor core or native NVMe.
+
 #### Isolating transport with a matched request replay
 
 The Linux replay compares the complete iceoryx2 data path with a bounded

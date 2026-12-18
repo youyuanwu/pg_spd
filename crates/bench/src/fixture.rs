@@ -42,7 +42,7 @@ pub struct Fixture {
     #[cfg(test)]
     pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
     #[cfg(test)]
-    pub poll_ipc: bool,
+    pub ipc_mode: pg_spd_io::ReactorIpc,
 }
 
 impl Fixture {
@@ -81,7 +81,7 @@ impl Fixture {
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
-            poll_ipc: false,
+            ipc_mode: pg_spd_io::ReactorIpc::Threaded,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -432,8 +432,14 @@ impl Fixture {
             command.arg("--ocf-wt");
         }
         #[cfg(test)]
-        if self.poll_ipc {
-            command.arg("--poll-ipc");
+        match self.ipc_mode {
+            pg_spd_io::ReactorIpc::Threaded => (),
+            pg_spd_io::ReactorIpc::Poll => {
+                command.arg("--poll-ipc");
+            }
+            pg_spd_io::ReactorIpc::PollYield => {
+                command.arg("--poll-ipc-yield");
+            }
         }
         #[cfg(test)]
         let expected_depth = self.spdk_depth.map(|mode| {
@@ -496,10 +502,12 @@ impl Fixture {
                     );
                 }
                 #[cfg(test)]
-                if self.poll_ipc {
+                if self.ipc_mode != pg_spd_io::ReactorIpc::Threaded {
                     ensure!(
-                        _ready.contains("poll_ipc=true,"),
-                        "service did not confirm IPC polling: {_ready}"
+                        _ready.contains("poll_ipc=true,")
+                            && _ready.contains("yield_idle=true,")
+                                == (self.ipc_mode == pg_spd_io::ReactorIpc::PollYield),
+                        "service did not confirm IPC polling mode: {_ready}"
                     );
                 }
                 return Ok(());
