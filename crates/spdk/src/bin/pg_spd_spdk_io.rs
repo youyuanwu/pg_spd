@@ -34,7 +34,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
+        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N | --queue-writes] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
     )
 }
 
@@ -122,6 +122,7 @@ fn run() -> io::Result<()> {
                 });
             }
             Some("--ocf-wt") if !cached => cached = true,
+            Some("--queue-writes") if depth.is_none() => depth = Some(ReactorDepth::QueuedWrites),
             Some("--poll-ipc") if ipc_mode == ReactorIpc::Threaded => ipc_mode = ReactorIpc::Poll,
             Some("--poll-ipc-yield") if ipc_mode == ReactorIpc::Threaded => {
                 ipc_mode = ReactorIpc::PollYield

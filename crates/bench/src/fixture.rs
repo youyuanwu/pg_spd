@@ -458,6 +458,10 @@ impl Fixture {
             let (flag, name, depth) = match mode {
                 pg_spd_io::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
                 pg_spd_io::ReactorDepth::Pages(n) => ("--io-depth", "io_depth", n),
+                pg_spd_io::ReactorDepth::QueuedWrites => {
+                    command.arg("--queue-writes");
+                    return "write_queue_depth=4)".to_owned();
+                }
             };
             command.arg(flag).arg(depth.to_string());
             format!("{name}={depth})")

@@ -87,6 +87,32 @@ page ranges. The scheduler checks the complete range against both active
 and earlier queued requests, so a read cannot pass a waiting overwrite of
 the same page. Independent requests can still pass that waiter.
 
+**Optional queued writes.** `serve --queue-writes` replaces both depth
+flags. It selects mixed I/O at depth four, and allows the service to reply
+to a **single-page** `BufferedWrite` after validation, copying into owned DMA
+memory and successful Blobstore submission. PostgreSQL must still have
+`pg_spd.checkpoint_writes=on` to issue buffered writes. For example:
+
+```sh
+pg_spd_spdk_io serve "$store" "$ipc" "$cluster_id" --queue-writes --poll-ipc-yield
+```
+
+The checkpointer can now send the next page before the preceding transfer
+completes. There are at most four active page operations, **not** four per
+client. At capacity the scheduler waits for a completion before admitting
+another operation. A reply releases an IPC slot, not the storage slot or
+its range. Overlapping reads and writes wait for completion; there is no
+cache lookup or write merging. Multi-page buffered writes still wait for
+all chunks. Durable writes, growth, journal and lifecycle operations do not
+use early replies. Plain AIO and OCF write-through are both supported.
+
+Submission rejection and inline failures are reported on the original
+request. An error after an early reply is logged and fences the mount:
+subsequent requests, including checkpoint `Sync`, cannot succeed. There
+is no second reply or automatic replay. Request telemetry measures through
+the reply attempt, not the lifetime of the deferred transfer. See the
+[queued write comparison](benchmark-infrastructure.md#queued-spdk-writes).
+
 **Optional reactor polling.** By default a separate IPC thread waits on
 notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
 instead polls iceoryx2 on the existing SPDK reactor, without another polling
@@ -99,7 +125,7 @@ change. See the [measured tradeoffs](benchmark-infrastructure.md#polling-ipc-on-
 On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
 Both run IPC on the storage reactor. The yielding mode asks the OS to run
 another runnable thread when the completion queue is empty and **no request
-loans are outstanding**. It never sleeps or waits for an IPC event, and it
+loans or queued writes are outstanding**. It never sleeps or waits for an IPC event, and it
 keeps polling while any accepted request needs progress. Unlike yielding a
 Rust future to the SPDK executor, this can give PostgreSQL time on the same
 CPU. It is not an idle power-saving mode: without competing work the OS can
@@ -115,7 +141,8 @@ the selected group, including `Write`, `Sync`, growth and lifecycle changes,
 drains preceding work and executes alone before later requests can start.
 `Write` waits for a whole-device flush. With experimental
 [checkpoint writes](#restricted-postgresql-storage-mode), `BufferedWrite`
-waits for the Blobstore overwrite, not a flush. A subsequent `Sync` flushes
+normally waits for the Blobstore overwrite, not a flush. A subsequent
+`Sync` drains all prior submissions, checks their results and flushes
 the entire bdev, including through OCF. A failed flush fences the store.
 The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
@@ -421,10 +448,11 @@ and register-sync remain real service-wide barriers.
 **Experimental checkpoint writes** (`pg_spd.checkpoint_writes=on`, restart
 required, off by default) require service routing and the fork's
 [checkpoint sync hook](postgresql-smgr-api.md). Only existing-page overwrites
-use `BufferedWrite`: OK means written and visible, **not** durable. The file
+use `BufferedWrite`: OK guarantees ordered visibility, **not** durability.
+Later reads must observe the write or fail, even with early replies. The file
 service keeps the object dirty until a successful barrier or a later durable
 write syncing that object. SPDK serializes buffered writes unless mixed
-I/O is enabled with `--io-depth`. It always flushes the bdev on `Sync`,
+I/O is enabled with `--io-depth` or `--queue-writes`. It flushes the bdev on a successful `Sync`,
 without a dirty-object list.
 Immediate-sync and register-sync still perform real barriers, including for
 bulk operations; extend, truncate, create, drop and journal ordering are
@@ -813,7 +841,7 @@ executing storage; well-formed failing requests receive explicit status/diagnost
 | 9 Truncate | Relation and block field as target EOF / empty result |
 | 10 Drop | Relation and mode / empty result |
 | 11 Sync | No range/body / empty result after a real barrier |
-| 12 BufferedWrite | Same shape as Write / empty result after writing; caller owes a successful Sync |
+| 12 BufferedWrite | Same shape as Write / empty result once ordered visibility is guaranteed; caller owes a successful Sync |
 
 The new wire-v2 tag is appended; tag 6 still means durable `Write`. Use
 matching binaries for the prototype. An older service cannot interpret tag

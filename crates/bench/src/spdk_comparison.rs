@@ -387,6 +387,12 @@ fn direct_io() -> Result<()> {
     compare_services(Comparison::DirectIo)
 }
 
+#[test]
+#[ignore = "requires patched PG19 and an OCF-enabled SPDK service with --queue-writes"]
+fn queued_writes() -> Result<()> {
+    compare_services(Comparison::QueuedWrites)
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -396,6 +402,7 @@ enum Comparison {
     IdleYield,
     MixedUpstream,
     DirectIo,
+    QueuedWrites,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -403,16 +410,19 @@ enum StorageOption {
     Standard,
     PgDirect,
     Ocf,
+    Queued,
+    QueuedOcf,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
-    use StorageOption::{Ocf, PgDirect, Standard};
+    use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, Standard};
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let clients_only = matches!(comparison, Comparison::Client | Comparison::IdleYield);
     let mixed = matches!(comparison, Comparison::MixedUpstream);
     let direct_io = matches!(comparison, Comparison::DirectIo);
+    let queue_probe = matches!(comparison, Comparison::QueuedWrites);
     let control =
         if clients_only || mixed || direct_io || matches!(comparison, Comparison::Backends) {
             let control = path_var(if clients_only {
@@ -501,6 +511,22 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             Ocf,
         ));
     }
+    if queue_probe {
+        arms.push((
+            Mode::SpdkService,
+            &patched,
+            "spdk-aio-queued",
+            Some(&spdk_service),
+            Queued,
+        ));
+        arms.push((
+            Mode::SpdkService,
+            &patched,
+            "spdk-ocf-wt-queued",
+            Some(&spdk_service),
+            QueuedOcf,
+        ));
+    }
     let mut builds = Vec::new();
     for config in control.iter().chain(std::iter::once(&patched)) {
         let bin = PathBuf::from(pg(config, "--bindir")?);
@@ -538,10 +564,15 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         | Comparison::Client
         | Comparison::IdleYield
         | Comparison::DirectIo
+        | Comparison::QueuedWrites
         | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
-    let repetitions = if direct_io { arms.len() } else { 3 };
+    let repetitions = if direct_io || queue_probe {
+        arms.len()
+    } else {
+        3
+    };
     for repetition in 1..=repetitions {
         for &clients in client_counts {
             let mut digest = None;
@@ -568,7 +599,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     ],
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
                     Comparison::Client if cached => vec![(Some(4), Poll)],
-                    Comparison::DirectIo if arm.0 == Mode::SpdkService => {
+                    Comparison::DirectIo | Comparison::QueuedWrites
+                        if arm.0 == Mode::SpdkService =>
+                    {
                         vec![(Some(4), PollYield)]
                     }
                     Comparison::IdleYield | Comparison::MixedUpstream if cached => {
@@ -587,7 +620,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 cases.rotate_left(repetition - 1);
             }
             for ((mode, config, label, service_bin, option), (depth, ipc_mode)) in cases {
-                let buffered = (mixed || direct_io) && mode == Mode::SpdkService;
+                let buffered = (mixed || direct_io || queue_probe) && mode == Mode::SpdkService;
+                let queued = matches!(option, Queued | QueuedOcf);
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -606,12 +640,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
-                f.ocf_wt = option == Ocf;
+                f.ocf_wt = matches!(option, Ocf | QueuedOcf);
                 f.direct_data = option == PgDirect;
-                f.spdk_depth = depth.map(if buffered {
-                    pg_spd_io::ReactorDepth::Pages
-                } else {
-                    pg_spd_io::ReactorDepth::Reads
+                f.spdk_depth = depth.map(|n| {
+                    if queued {
+                        pg_spd_io::ReactorDepth::QueuedWrites
+                    } else if buffered {
+                        pg_spd_io::ReactorDepth::Pages(n)
+                    } else {
+                        pg_spd_io::ReactorDepth::Reads(n)
+                    }
                 });
                 f.ipc_mode = ipc_mode;
                 f.provision_pgbench(&opts, &stop, buffered, None)?;
@@ -644,6 +682,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 ] {
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
+                    if queue_probe {
+                        row["queue_writes"] = json!(queued);
+                    }
                     if buffered {
                         row["io_depth"] = json!(depth);
                         row["checkpoint_writes"] = json!(true);

@@ -562,6 +562,23 @@ impl<B: SharedIoBackend> PageStore<B> {
             .write_open_at(object, self.byte_offset(block), buffer)
             .await
     }
+
+    /// Submission is not completion. Exclude conflicting access until the
+    /// returned future finishes, and drain all submissions before a barrier.
+    pub fn submit_buffered_page(
+        &self,
+        relation: RelationId,
+        block: u32,
+        page: &[u8],
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        self.require_idle()?;
+        if page.len() != self.config.page_size as usize {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "expected one page"));
+        }
+        let object = self.existing_range(relation, block, page.len())?;
+        self.backend
+            .submit_page_write(object, self.byte_offset(block), page)
+    }
 }
 
 impl<B: PreparedStorageBackend> PageStore<B> {

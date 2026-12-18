@@ -10,7 +10,7 @@ use std::{
 };
 
 use pg_spd_storage::{ObjectId, SharedIoBackend, StorageBackendOps};
-use spdk_io::{Bdev, BdevDesc, Blob, Blobstore, BufResult, DmaBuf, SpdkThread};
+use spdk_io::{Bdev, BdevDesc, Blob, BlobIo, Blobstore, BufResult, DmaBuf, DmaSlice, SpdkThread};
 
 const BOUNCE: usize = 128 * 1024;
 const COUNT: &std::ffi::CStr = c"pg_spd.slots";
@@ -286,13 +286,13 @@ impl<'a> SpdkBackend<'a> {
         }
     }
 
-    async fn transfer_chunk(
+    fn submit_chunk(
         &self,
         native: u64,
         chunk: &Chunk,
         bounce: DmaBuf,
         write: bool,
-    ) -> io::Result<DmaBuf> {
+    ) -> io::Result<BlobIo<DmaSlice>> {
         self.healthy()?;
         // Opening even a cached blob drains the channel. Borrow only for submission.
         let submitted = {
@@ -307,10 +307,14 @@ impl<'a> SpdkBackend<'a> {
                 blob.try_submit_read(range, chunk.aligned)
             }
         };
-        let BufResult(result, range) = match submitted {
-            Ok(io) => io.await,
-            Err((error, range)) => BufResult(Err(error), range),
-        };
+        submitted.map_err(|(error, range)| {
+            self.buffers.borrow_mut().push(range.into_inner());
+            error.into()
+        })
+    }
+
+    async fn complete_chunk(&self, io: BlobIo<DmaSlice>) -> io::Result<DmaBuf> {
+        let BufResult(result, range) = io.await;
         let bounce = range.into_inner();
         if let Err(e) = result
             .map_err(io::Error::from)
@@ -320,6 +324,17 @@ impl<'a> SpdkBackend<'a> {
             return Err(e);
         }
         Ok(bounce)
+    }
+
+    async fn transfer_chunk(
+        &self,
+        native: u64,
+        chunk: &Chunk,
+        bounce: DmaBuf,
+        write: bool,
+    ) -> io::Result<DmaBuf> {
+        self.complete_chunk(self.submit_chunk(native, chunk, bounce, write)?)
+            .await
     }
 
     async fn write_chunks(&self, native: u64, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -376,6 +391,34 @@ impl SharedIoBackend for SpdkBackend<'_> {
 
     fn shared_write_unit(&self) -> usize {
         self.unit
+    }
+
+    fn submit_page_write(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        page: &[u8],
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
+        let native = self.lookup(id)?;
+        let chunk = self.chunk(offset, page.len());
+        if chunk.start != 0 || chunk.transfer_len != page.len() || page.is_empty() {
+            return Err(invalid("expected one aligned write transfer"));
+        }
+        let mut bounce = self.buffer()?;
+        bounce.as_mut_slice()[..page.len()].copy_from_slice(page);
+        let io = self.submit_chunk(native, &chunk, bounce, true)?;
+        // Arm before returning: dropping even an unpolled completion is uncertain.
+        let mut guard = WriteGuard {
+            fence: &self.fenced,
+            armed: true,
+        };
+        Ok(async move {
+            let bounce = self.complete_chunk(io).await?;
+            self.buffers.borrow_mut().push(bounce);
+            guard.armed = false;
+            drop(guard);
+            Ok(())
+        })
     }
 
     async fn write_open_at(&self, id: ObjectId, offset: u64, data: &[u8]) -> io::Result<()> {

@@ -166,6 +166,14 @@ Shutdown is not an acknowledgement. These tests do not establish sector
 atomicity or power-loss durability. The separate [SPDK service test](storage-service.md#spdk-file-backed-service)
 exercises PostgreSQL checkpoints and WAL replay on the file bdev.
 
+With `--queue-writes`, `PageStore::submit_buffered_page` checks health,
+identity, logical EOF and single-page length before the backend takes an
+owned DMA copy. The returned completion borrows the store, not an IPC
+loan. The scheduler reserves the range until that completion, independently
+of reply delivery. Dropping even an unpolled completion fences the mount;
+draining native callbacks alone is not sufficient to check their results.
+The queue does not change Blobstore metadata ordering or device caching.
+
 ### Volatile OCF write-back
 
 Keep the service's optional RAM cache in **write-through** mode. With

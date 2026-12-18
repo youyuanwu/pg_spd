@@ -18,6 +18,8 @@ enum Policy {
     BufferedIo4(ReactorIpc),
     BufferedOcfRead4,
     BufferedOcfIo4(ReactorIpc),
+    Queued,
+    QueuedOcf,
     BufferedGrowthReads,
     BufferedScopedGrowth,
 }
@@ -38,6 +40,8 @@ impl Policy {
             Self::BufferedOcfIo4(ReactorIpc::Threaded) => "buffered-ocf-io4",
             Self::BufferedOcfIo4(ReactorIpc::Poll) => "buffered-ocf-io4-poll",
             Self::BufferedOcfIo4(ReactorIpc::PollYield) => "buffered-ocf-io4-yield",
+            Self::Queued => "queued-yield",
+            Self::QueuedOcf => "queued-ocf-yield",
             Self::BufferedGrowthReads => "buffered-growth-reads",
             Self::BufferedScopedGrowth => "buffered-scoped-growth",
         }
@@ -56,6 +60,8 @@ impl Policy {
                 | Self::BufferedIo4(_)
                 | Self::BufferedOcfRead4
                 | Self::BufferedOcfIo4(_)
+                | Self::Queued
+                | Self::QueuedOcf
                 | Self::BufferedGrowthReads
                 | Self::BufferedScopedGrowth
         )

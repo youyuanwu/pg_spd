@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     io,
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -6,7 +7,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::{
+    FutureExt,
+    stream::{FuturesUnordered, StreamExt},
+};
 use pg_spd_protocol::{Frame, Header, Operation, Status, StoreIdentity, decode_message, shm};
 use pg_spd_storage::{SharedIoBackend, store::PageStore};
 use tokio::{io::unix::AsyncFd, sync::mpsc as queue};
@@ -30,6 +34,7 @@ struct Message {
 pub enum ReactorDepth {
     Reads(usize),
     Pages(usize),
+    QueuedWrites,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,7 @@ pub fn with_reactor_service(
     let (name, depth) = match mode {
         ReactorDepth::Reads(depth) => ("read_depth", depth),
         ReactorDepth::Pages(depth) => ("io_depth", depth),
+        ReactorDepth::QueuedWrites => ("write_queue_depth", 4),
     };
     if !matches!(depth, 1 | 2 | 4) {
         return Err(io::Error::new(
@@ -65,7 +71,11 @@ pub fn with_reactor_service(
     let scheduler = Scheduler {
         requests,
         complete,
-        buffered: matches!(mode, ReactorDepth::Pages(2 | 4)),
+        buffered: matches!(
+            mode,
+            ReactorDepth::Pages(2 | 4) | ReactorDepth::QueuedWrites
+        ),
+        queue_writes: matches!(mode, ReactorDepth::QueuedWrites),
     };
     let frontend = Frontend {
         ipc,
@@ -95,7 +105,7 @@ pub fn with_reactor_service(
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(frontend.run(identity))
+                runtime.block_on(frontend.run(identity, &Cell::new(false)))
             })?;
     let outcome = start_owner(ReactorOwner {
         startup: Startup::Thread(ready.clone()),
@@ -134,7 +144,7 @@ struct Frontend {
 }
 
 impl Frontend {
-    async fn run(self, identity: StoreIdentity) -> io::Result<()> {
+    async fn run(self, identity: StoreIdentity, busy: &Cell<bool>) -> io::Result<()> {
         let server = shm::Server::create(&self.ipc, self.max_clients)?;
         println!(
             "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
@@ -151,7 +161,8 @@ impl Frontend {
             self.submit,
             self.replies,
             self.profile.as_deref(),
-            self.ipc_mode,
+            (self.ipc_mode != ReactorIpc::Threaded)
+                .then_some(|| self.ipc_mode == ReactorIpc::PollYield && !busy.get()),
             self.stop,
         )
         .await;
@@ -167,6 +178,7 @@ struct Scheduler {
     requests: queue::Receiver<Message>,
     complete: queue::Sender<Message>,
     buffered: bool,
+    queue_writes: bool,
 }
 
 fn conflicts(a: Header, b: Header) -> bool {
@@ -185,16 +197,19 @@ impl ReactorOwner {
             ));
         }
         let identity = store.identity();
+        let busy = Cell::new(false);
         match self.startup {
             Startup::Thread(ready) => {
                 ready.try_send(Some(identity)).map_err(io::Error::other)?;
-                self.scheduler.run(store).await
+                self.scheduler.run(store, &busy).await
             }
             Startup::Polled(frontend) => {
                 // Do not cancel the other half while a mutation is in flight.
-                let (ipc, storage) =
-                    futures_util::future::join(frontend.run(identity), self.scheduler.run(store))
-                        .await;
+                let (ipc, storage) = futures_util::future::join(
+                    frontend.run(identity, &busy),
+                    self.scheduler.run(store, &busy),
+                )
+                .await;
                 ipc.and(storage)
             }
         }
@@ -208,15 +223,29 @@ impl Scheduler {
 
     /// Execute accepted mutations even when their client has disconnected,
     /// and drain every group before a boundary.
-    async fn run(mut self, store: &mut PageStore<impl SharedIoBackend>) -> io::Result<()> {
+    async fn run(
+        mut self,
+        store: &mut PageStore<impl SharedIoBackend>,
+        busy: &Cell<bool>,
+    ) -> io::Result<()> {
+        let early_reply = self.queue_writes.then(|| self.complete.clone());
         while let Some(mut message) = self.requests.recv().await {
             if self.concurrent(message.frame.header.operation) {
                 if self.requests.max_capacity() == 1 {
                     let reply = page_io(store, message).await;
-                    self.reply(reply).inspect_err(|_| store.fence())?;
+                    Self::reply(&self.complete, reply).inspect_err(|_| store.fence())?;
                     continue;
                 }
-                match self.io_group(message, |job| page_io(store, job)).await {
+                // A submitted write can outlive its IPC loan. Keep polling the
+                // storage group even when the frontend has no outstanding loans.
+                busy.set(self.queue_writes);
+                let result = self
+                    .io_group(message, |job| {
+                        scheduled_io(store, job, early_reply.as_ref())
+                    })
+                    .await;
+                busy.set(false);
+                match result {
                     Ok(Some(boundary)) => message = boundary,
                     Ok(None) => continue,
                     Err(error) => {
@@ -226,18 +255,18 @@ impl Scheduler {
                 }
             }
             message.frame = dispatch(store, message.frame).await;
-            self.reply(message).inspect_err(|_| store.fence())?;
+            Self::reply(&self.complete, message).inspect_err(|_| store.fence())?;
         }
         store.sync().await
     }
 
-    fn reply(&self, reply: Message) -> io::Result<()> {
-        self.complete
+    fn reply(complete: &queue::Sender<Message>, reply: Message) -> io::Result<()> {
+        complete
             .try_send(reply)
             .map_err(|e| io::Error::other(format!("delivering reactor completion: {e}")))
     }
 
-    async fn io_group<F: Future<Output = Message>>(
+    async fn io_group<F: Future<Output = io::Result<Option<Message>>>>(
         &mut self,
         first: Message,
         execute: impl Fn(Message) -> F,
@@ -246,14 +275,26 @@ impl Scheduler {
         let mut active = [None; 4];
         let mut waiting: Vec<Message> = Vec::new();
         let mut boundary = None;
-        active[first.slot] = Some(first.frame.header);
-        jobs.push(execute(first));
+        // A client can reuse a released loan slot before its old write finishes.
+        // Reserve a separate storage slot until the actual completion.
+        let start = |active: &mut [Option<Header>], job: Message| {
+            let index = active
+                .iter()
+                .position(Option::is_none)
+                .expect("bounded I/O group");
+            active[index] = Some(job.frame.header);
+            let future = execute(job);
+            async move { (index, future.await) }
+        };
+        jobs.push(start(&mut active, first));
         while !jobs.is_empty() {
             tokio::select! {
                 biased;
-                Some(reply) = jobs.next() => {
-                    active[reply.slot] = None;
-                    self.reply(reply)?;
+                Some((index, result)) = jobs.next() => {
+                    active[index] = None;
+                    if let Some(reply) = result? {
+                        Self::reply(&self.complete, reply)?;
+                    }
                 }
                 Some(next) = self.requests.recv(), if boundary.is_none() && jobs.len() + waiting.len() < self.requests.max_capacity() => {
                     if !self.concurrent(next.frame.header.operation) {
@@ -261,8 +302,7 @@ impl Scheduler {
                         continue;
                     }
                     if waiting.is_empty() && (!self.buffered || !active.iter().flatten().any(|&h| conflicts(h, next.frame.header))) {
-                        active[next.slot] = Some(next.frame.header);
-                        jobs.push(execute(next));
+                        jobs.push(start(&mut active, next));
                         continue;
                     }
                     waiting.push(next);
@@ -281,12 +321,65 @@ impl Scheduler {
                     i += 1;
                     continue;
                 }
-                active[waiting[i].slot] = Some(header);
-                jobs.push(execute(waiting.remove(i)));
+                jobs.push(start(&mut active, waiting.remove(i)));
             }
         }
         Ok(boundary)
     }
+}
+
+async fn scheduled_io(
+    store: &PageStore<impl SharedIoBackend>,
+    mut job: Message,
+    early_reply: Option<&queue::Sender<Message>>,
+) -> io::Result<Option<Message>> {
+    let request = job.frame.header;
+    let Some(complete) =
+        early_reply.filter(|_| request.operation == Operation::BufferedWrite && request.count == 1)
+    else {
+        return Ok(Some(page_io(store, job).await));
+    };
+    let page = std::mem::take(&mut job.frame.payload);
+    let relation = request.relation.expect("validated page operation");
+    let submitted = store.submit_buffered_page(relation, request.block, &page);
+    queued_reply(complete, job, submitted, || store.is_fenced()).await
+}
+
+async fn queued_reply(
+    complete: &queue::Sender<Message>,
+    mut job: Message,
+    submitted: io::Result<impl Future<Output = io::Result<()>>>,
+    fenced: impl Fn() -> bool,
+) -> io::Result<Option<Message>> {
+    let request = job.frame.header;
+    let result = match submitted {
+        Err(error) => Err(error),
+        Ok(write) => {
+            // Submission succeeded, but the callback may already have failed inline.
+            let mut write = std::pin::pin!(write);
+            if let Some(done) = write.as_mut().now_or_never() {
+                done
+            } else {
+                job.frame.header = request.response(Status::Ok, 0, 0);
+                let sent = Scheduler::reply(complete, job);
+                if let Err(error) = write.await {
+                    if !fenced() {
+                        return Err(error);
+                    }
+                    eprintln!("pg_spd_spdk_io: queued write failed; storage fenced: {error}");
+                }
+                return sent.map(|()| None);
+            }
+        }
+    };
+    job.frame = match result {
+        Ok(()) => Frame {
+            header: request.response(Status::Ok, 0, 0),
+            payload: vec![],
+        },
+        Err(error) => failure(request, &error, fenced()),
+    };
+    Ok(Some(job))
 }
 
 async fn page_io(store: &PageStore<impl SharedIoBackend>, mut job: Message) -> Message {
@@ -330,11 +423,11 @@ async fn receive(
     submit: queue::Sender<Message>,
     mut replies: queue::Receiver<Message>,
     profile: Option<&ReactorProfile>,
-    ipc_mode: ReactorIpc,
+    poll_yield: Option<impl Fn() -> bool>,
     stop: impl Fn() -> bool,
 ) -> io::Result<()> {
     // The duplicated listener descriptor is owned until reactor deregistration.
-    let events = if ipc_mode != ReactorIpc::Threaded {
+    let events = if poll_yield.is_some() {
         None
     } else {
         Some(unsafe {
@@ -420,7 +513,9 @@ async fn receive(
                 Err(queue::error::TryRecvError::Empty) => {
                     // The executor's yield alone never gives up the Linux CPU.
                     // A retained loan may need the very next SPDK poll to finish.
-                    if ipc_mode == ReactorIpc::PollYield && slots.iter().all(Option::is_none) {
+                    if poll_yield.as_ref().is_some_and(|ready| ready())
+                        && slots.iter().all(Option::is_none)
+                    {
                         thread::yield_now();
                     }
                     // Return control to the storage future and spdk_thread_poll.
@@ -531,6 +626,7 @@ mod tests {
                 requests,
                 complete,
                 buffered: false,
+                queue_writes: false,
             };
             tx.try_send(job(1, request(Operation::Read, 1))).unwrap();
             tx.try_send(job(2, request(Operation::Sync, 0))).unwrap();
@@ -546,7 +642,7 @@ mod tests {
                         if h.block == 0 {
                             gate.notified().await;
                         }
-                        message
+                        Ok(Some(message))
                     }
                 },
             ));
@@ -574,6 +670,7 @@ mod tests {
                 requests,
                 complete,
                 buffered: true,
+                queue_writes: false,
             };
             let write = |block, count| {
                 let mut f = request(Operation::BufferedWrite, block);
@@ -599,7 +696,7 @@ mod tests {
                         32 | 33 => (),
                         _ => panic!("page passed a durable write"),
                     }
-                    message
+                    Ok(Some(message))
                 }
             }));
             assert!(group.as_mut().now_or_never().is_none());
@@ -620,6 +717,101 @@ mod tests {
             assert_eq!(rx.try_recv().unwrap().slot, 1);
             assert_eq!(rx.try_recv().unwrap().slot, 2);
             assert_eq!(owner.requests.try_recv().unwrap().slot, 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn queued_writes_reuse_one_loan_without_releasing_ranges_or_crossing_sync() -> io::Result<()> {
+        futures_executor::block_on(async {
+            let (tx, requests) = queue::channel(4);
+            let (complete, mut rx) = queue::channel(4);
+            let mut owner = Scheduler {
+                requests,
+                complete: complete.clone(),
+                buffered: true,
+                queue_writes: true,
+            };
+            let gates = [const { tokio::sync::Notify::const_new() }; 5];
+            let write = |block| job(0, request(Operation::BufferedWrite, block));
+            let mut group = Box::pin(owner.io_group(write(0), |mut job| {
+                let complete = &complete;
+                let gates = &gates;
+                async move {
+                    let h = job.frame.header;
+                    if h.operation == Operation::Read {
+                        return Ok(Some(job));
+                    }
+                    job.frame.payload.clear();
+                    let write = async {
+                        gates[h.block as usize].notified().await;
+                        Ok(())
+                    };
+                    queued_reply(complete, job, Ok(write), || false).await
+                }
+            }));
+            for block in 0..4 {
+                if block != 0 {
+                    tx.try_send(write(block)).unwrap();
+                }
+                assert!(group.as_mut().now_or_never().is_none());
+                let ack = rx.try_recv().unwrap();
+                assert_eq!(
+                    (ack.slot, ack.frame.header.block, ack.frame.header.status),
+                    (0, block, Status::Ok)
+                );
+            }
+            tx.try_send(write(4)).unwrap();
+            assert!(group.as_mut().now_or_never().is_none());
+            assert!(rx.is_empty(), "fifth write must wait for capacity");
+            gates[2].notify_one();
+            assert!(group.as_mut().now_or_never().is_none());
+            assert_eq!(rx.try_recv().unwrap().frame.header.block, 4);
+            tx.try_send(job(0, request(Operation::Read, 0))).unwrap();
+            tx.try_send(job(1, request(Operation::Sync, 0))).unwrap();
+            gates[4].notify_one();
+            gates[1].notify_one();
+            assert!(group.as_mut().now_or_never().is_none());
+            assert!(rx.is_empty(), "read passed the first queued write");
+            gates[0].notify_one();
+            assert!(group.as_mut().now_or_never().is_none());
+            assert_eq!(
+                rx.try_recv().unwrap().frame.header.operation,
+                Operation::Read
+            );
+            gates[3].notify_one();
+            assert_eq!(
+                group.await?.unwrap().frame.header.operation,
+                Operation::Sync
+            );
+            assert!(rx.is_empty(), "a retired write sent a second reply");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn queued_write_inline_and_deferred_errors_reply_only_once() -> io::Result<()> {
+        futures_executor::block_on(async {
+            let (tx, mut rx) = queue::channel(1);
+            let write = || job(0, request(Operation::BufferedWrite, 0));
+            let inline = std::future::ready(Err(io::Error::other("inline")));
+            let reply = queued_reply(&tx, write(), Ok(inline), || true)
+                .await?
+                .unwrap();
+            assert_eq!(reply.frame.header.status, Status::Fenced);
+            assert!(rx.is_empty());
+
+            let gate = tokio::sync::Notify::new();
+            let deferred = async {
+                gate.notified().await;
+                Err(io::Error::other("deferred"))
+            };
+            let mut retire = Box::pin(queued_reply(&tx, write(), Ok(deferred), || true));
+            assert!(retire.as_mut().now_or_never().is_none());
+            assert_eq!(rx.try_recv().unwrap().frame.header.status, Status::Ok);
+            gate.notify_one();
+            assert!(retire.await?.is_none());
+            assert!(rx.is_empty());
             Ok(())
         })
     }
@@ -657,7 +849,7 @@ mod tests {
                 submit,
                 replies,
                 Some(&profile),
-                mode,
+                (mode != ReactorIpc::Threaded).then_some(|| mode == ReactorIpc::PollYield),
                 || stop.get(),
             );
             let owner = async {

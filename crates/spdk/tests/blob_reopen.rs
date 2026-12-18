@@ -149,6 +149,41 @@ async fn contract(phase: &str, mut backend: SpdkBackend<'_>) -> io::Result<()> {
     if phase.starts_with("ocf-") {
         return ocf_flush::exercise(phase, &mut store).await;
     }
+    if phase == "queued" {
+        assert!(store.submit_buffered_page(MAIN, 5, &[1; PAGE]).is_err());
+        assert!(store.submit_buffered_page(MAIN, 0, &[1; 2 * PAGE]).is_err());
+        assert!(!store.is_fenced());
+        let pages = [[11; PAGE], [12; PAGE], [13; PAGE], [14; PAGE]];
+        let mut submitted = Vec::new();
+        for (block, page) in pages.iter().enumerate() {
+            submitted.push(store.submit_buffered_page(MAIN, block as u32, page)?);
+        }
+        for write in submitted.into_iter().rev() {
+            write.await?;
+        }
+        store.sync().await?;
+        process::exit(0);
+    }
+    if phase == "queued-reopen" {
+        let mut page = [0; PAGE];
+        for block in 0..4 {
+            store.read_pages(MAIN, block, &mut page).await?;
+            assert!(page == [11 + block as u8; PAGE]);
+        }
+        let peer = store.submit_buffered_page(MAIN, 1, &[78; PAGE])?;
+        drop(store.submit_buffered_page(MAIN, 2, &[77; PAGE])?);
+        assert!(store.is_fenced(), "unpolled write was already submitted");
+        assert!(peer.await.is_err());
+        assert!(store.sync().await.is_err());
+        return Ok(());
+    }
+    if phase == "queued-failure" {
+        fail_next(phase, "write").await?;
+        let write = store.submit_buffered_page(MAIN, 1, &[19; PAGE])?;
+        assert!(write.await.is_err());
+        assert!(store.is_fenced() && store.sync().await.is_err());
+        return Ok(());
+    }
     if phase == "shared-write" {
         exact_io::assert_error(
             store.write_pages_buffered_shared(MAIN, 5, &[1; PAGE]).await,
@@ -411,6 +446,8 @@ fn blob_reopen() -> Result<()> {
         ][..],
         &["create", "fail-sync"],
         &["create", "fail-write"],
+        &["create", "queued", "queued-reopen"],
+        &["create", "queued-failure"],
         &["create", "shared-write", "verify-shared"],
         &["create", "fail-grow", "verify-five", "grow", "verify-six"],
     ] {

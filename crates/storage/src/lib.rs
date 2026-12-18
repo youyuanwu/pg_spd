@@ -59,6 +59,15 @@ pub trait SharedIoBackend: StorageBackendOps {
         offset: u64,
         buffer: &[u8],
     ) -> impl Future<Output = io::Result<()>>;
+
+    /// Return only after submitting the whole aligned page. The caller must
+    /// reserve its range until completion. Failure or abandonment fences the mount.
+    fn submit_page_write(
+        &self,
+        id: ObjectId,
+        offset: u64,
+        page: &[u8],
+    ) -> io::Result<impl Future<Output = io::Result<()>>>;
 }
 
 /// One exclusively owned physical store.
