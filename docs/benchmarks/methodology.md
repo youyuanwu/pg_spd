@@ -18,7 +18,8 @@ Run one mode at a time on the same host and storage placement:
 
 The primary `md` baseline isolates the storage changes but is not an unpatched
 upstream build. A separate optional upstream baseline must use the recorded
-PostgreSQL base revision, matching configure/compiler options and settings.
+PostgreSQL base revision, matching configure/compiler options and settings
+except for the fork-only `--enable-pg-spd` switch.
 Label it explicitly; do not call the patched baseline an upstream measurement.
 
 Keep the SQL, dataset seed, client count, connection protocol, storage device,

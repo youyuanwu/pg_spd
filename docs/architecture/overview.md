@@ -19,9 +19,9 @@ page I/O through that backend with optional bounded concurrent reads and
 disjoint buffered overwrites. The optional [write queue](../service/spdk.md#io-depth-and-queued-writes)
 can acknowledge submitted single-page buffered writes before completion.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
-PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
-The development branch contains the experimental smgr interface;
-`REL_19_STABLE` remains unchanged. Recheck interfaces when changing the pin.
+PostgreSQL 19 stable commit `453e5b385f798cf544ea63780f6696212bedef43`.
+The development branch carries the experimental smgr interface as one patch;
+`REL_19_STABLE` tracks unmodified upstream. Recheck interfaces when changing the pin.
 
 The superproject's gitlink pins the exact commit; the branch setting in
 `.gitmodules` only selects the branch for explicit remote updates. Normal
@@ -194,7 +194,9 @@ or page reconstruction from WAL during ordinary reads.
   pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
   checks have been validated against this source. Rust uses the generated
   callback-table layout and signatures. Rust assertions and the build script
-  require `PG_SPD_SMGR_API_VERSION == 4`; there is no extension-side C shim.
+  require `PG_SPD_SMGR_API_VERSION == 4` and the build script checks that
+  [pg_spd support](postgresql-smgr-api.md#build-switch) is enabled in the
+  installed headers; there is no extension-side C shim.
   Wait sets use RAII, unlink uses `PgTryBuilder`, and injection-point calls are
   gated on the installed PostgreSQL build configuration.
   PostgreSQL errors crossing into Rust use pgrx's FFI error guard.
