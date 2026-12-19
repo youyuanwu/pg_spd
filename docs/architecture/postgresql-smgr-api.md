@@ -10,7 +10,8 @@ The PostgreSQL development branch exposes `f_smgr` in
 [storage/smgr.h](../../postgres/src/include/storage/smgr.h) and adds
 `smgrregister()` and `smgrget()`. It follows Neon's extensible-smgr pattern, but
 is a separate, PG19-specific experimental interface, not a compatible Neon or
-upstream ABI. The current `PG_SPD_SMGR_API_VERSION` is 3; rebuild with `just init`.
+upstream ABI. The current `PG_SPD_SMGR_API_VERSION` is 4. Rebuild the server
+with `just init` and reinstall the extension; do not mix callback-table layouts.
 
 An extension loaded through `shared_preload_libraries` can copy the table
 returned by `smgrget(SMGR_MD)`, replace callbacks, and register it with a unique
@@ -27,8 +28,9 @@ include recovery and auxiliary processes. Relation persistence is not an
 argument to this experimental API; it must not be inferred solely from the
 temporary-backend identifier.
 
-All callbacks except init and shutdown are required. The API preserves the
-existing md-oriented AIO and sync interfaces.
+All callbacks except init, shutdown and `smgr_worker_readv` are required.
+Version 4 adds that optional executor for [worker reads](#asynchronous-service-reads).
+The API preserves the existing md-oriented AIO and sync interfaces.
 
 Version 3 changes `DropRelationsAllBuffers()` to choose its optimized path from
 cached sizes only. When any fork size is unknown it scans the buffer pool
@@ -43,7 +45,7 @@ it does not change `f_smgr` or the buffer-writing loop. At shared preload,
 interrupts held, after buffer writes/queued fsyncs and before publishing the
 checkpoint or recovery restartpoint. This includes shutdown checkpoints.
 Registration cannot replace an earlier barrier. An error prevents completion.
-Builds without this callback API retain API-3
+Builds without this callback API retain
 durable service writes but reject `pg_spd.checkpoint_writes=on`. Use matching
 headers, server, and extension binaries.
 
@@ -131,31 +133,32 @@ second backend waits on one of its buffers, producing an undetected deadlock.
 See [PG19's progress requirement](../../postgres/src/backend/storage/aio/README.md#deadlock-and-starvation-dangers-due-to-aio)
 and `WaitIO()` in [bufmgr.c](../../postgres/src/backend/storage/buffer/bufmgr.c).
 
-The next integration candidate is a **worker-owned non-FD read**, not just
-removing the `io_method=sync` guard:
+With [worker reads](../service/README.md#worker-reads) enabled:
 
-1. Stage shared reads through PostgreSQL's AIO machinery before returning.
-   Keep the buffer IDs, target and generation in the handle, not a Rust
-   pointer or IPC loan. Staging transfers pins so aborting the issuer
-   cannot release pages still used by the operation.
-2. Give a PostgreSQL worker its own post-fork service client. The current
-   [worker](../../postgres/src/backend/storage/aio/method_worker.c) calls
-   [smgr_aio_reopen](../../postgres/src/backend/storage/smgr/smgr.c) for
-   an FD, and the [executor](../../postgres/src/backend/storage/aio/aio_io.c)
-   uses `pg_preadv`. Neither can execute `PGAIO_OP_READV_SYNC`. A new
-   execution path must also handle forced synchronous execution and worker
-   queue saturation without falling back to md.
-3. Validate and scatter completed reads, release IPC loans, then publish
-   success or failure exactly once via [AIO completion](../../postgres/src/backend/storage/aio/aio.c).
-   Preserve page verification, waiter wakeup and owner-local cleanup.
-   Prepare IPC resources outside critical sections. A transport failure
-   must fence storage and resolve every affected handle, not strand pins.
+1. The issuer prepares its client for possible synchronous fallback.
+   `pgaio_io_start_smgr_readv()` stages `PGAIO_OP_SMGR_READV` using the
+   normal target, shared buffer iovecs, pin transfer and handle generation.
+   The shared handle identifies the preload-registered manager by ID; it
+   never owns a Rust client, loan or process-local function pointer.
+2. The [worker](../../postgres/src/backend/storage/aio/method_worker.c)
+   wakes an idle peer for pending work before an external round trip,
+   even if the ordinary fast-I/O heuristic would suppress that wakeup.
+   The [executor](../../postgres/src/backend/storage/aio/aio_io.c) skips FD
+   reopening and calls `smgr_worker_readv`. Each worker connects after fork,
+   outside completion's critical section, with the same incarnation fence,
+   deadlines and wait adapter as an ordinary backend. Forced synchronous
+   execution and queue overflow use the issuer's prepared client, never md.
+3. A validated reply is scattered before loan release. The executor returns
+   a block count on success or `-EIO` on failure. The smgr result callback
+   converts failure into a zero-block AIO error before buffer verification;
+   the issuer can report it without treating a blob as an md file. The worker
+   retains its submitted handle for native ERROR recovery until
+   [completion](../../postgres/src/backend/storage/aio/aio.c). Normal buffer
+   callbacks release pins, wake waiters and handle checksums. IPC failures
+   fence storage; cancellation does not invalidate outstanding destinations.
 
-Before enabling this path, demonstrate progress with a blocked issuer and
-another backend waiting on its buffer, then test cancellation, service loss,
-checksum errors and worker failure. Measure the extra worker handoff against
-the existing synchronous path. No PostgreSQL AIO mode has been enabled by
-the pipeline experiment.
+This is concurrent execution across worker ports, not pipelining on one port.
+See [SQL results and progress tests](../investigations/pg-worker-reads.md).
 
 ## Service-wait integration probe
 
@@ -208,7 +211,7 @@ can support.
    `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
    Synchronous reading precedes AIO staging; the resource owner still owns buffer
    I/O until the completion helper transfers pins and calls ordinary callbacks.
-   `io_method=sync` is mandatory. Service failures raise ERROR before staging;
+   This bridge requires `io_method=sync`. Service failures raise ERROR before staging;
    successful block counts go directly to buffer callbacks, without md's
    byte/error callback. smgr interrupt holdoffs/critical sections drain requests
    before query cancellation. Transaction/startup clients prepare notification

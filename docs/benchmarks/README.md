@@ -130,5 +130,6 @@ not necessarily the current defaults.
 | How do CPU sharing and IPC wakeups interact? | [SPDK polling and yielding](../investigations/spdk-ipc-polling.md) |
 | Can a polling server skip read notifications? Should the client spin? | [IPC round trips](../investigations/ipc-round-trip.md) |
 | Can one client overlap independent reads? | [Single-port read pipeline](../investigations/read-pipeline.md) |
+| Do PostgreSQL I/O workers improve routed SQL reads? | [Worker-owned service reads](../investigations/pg-worker-reads.md) |
 | What changes when PostgreSQL also uses direct I/O? | [Native direct I/O vs SPDK](../investigations/spdk-direct-io.md) |
 | Can one checkpointer overlap writes? | [Queued SPDK writes](../investigations/spdk-queued-writes.md) |

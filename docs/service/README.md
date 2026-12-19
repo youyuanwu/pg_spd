@@ -191,7 +191,8 @@ ALTER SYSTEM SET max_wal_senders = 0;
 ```
 
 The four `pg_spd` settings are restart-only. Startup requires a non-built-in,
-positive tablespace OID, absolute IPC directory, `io_method=sync`, `fsync=on`,
+positive tablespace OID, absolute IPC directory, `io_method=sync` (unless
+[worker reads](#worker-reads) are enabled), `fsync=on`,
 `full_page_writes=on`, `wal_level>=replica`, and `max_wal_senders=0`. Do not
 change the durability settings while running; callbacks also reject unsafe
 settings if observed. `pg_spd.sync_reads` controls only the old md spike;
@@ -207,7 +208,7 @@ relation path strings can still describe a locator, but are not data files.
 All lifecycle callbacks are implemented. Open checks for forbidden md data;
 close has no relation-local handles to release. Reads/writes gather/scatter separate page
 pointers in at most 256 KiB chunks. Gap filling and large zero-extension are
-split into bounded requests. `maxcombine` advertises that limit. Reads finish
+split into bounded requests. `maxcombine` advertises that limit. By default reads finish
 before AIO staging and supply successful blocks directly to buffer validation,
 pin-release, and waiter callbacks, with no md result callback or FD. Prefetch
 accepts advisory hints as a no-op, matching md without prefetch support.
@@ -216,6 +217,28 @@ be prefetched. Hint acceptance is not evidence of a data read or durability.
 Service-backed writeback hints are advisory and send no IPC. By default
 each `Write` is already durable before the service replies. Immediate-sync
 and register-sync remain real service-wide barriers.
+
+### Worker reads
+
+Experimental, off by default. Rebuild the API-4 fork and extension together.
+In a service-mode cluster, set both values and restart PostgreSQL:
+
+```sql
+ALTER SYSTEM SET io_method = 'worker';
+ALTER SYSTEM SET pg_spd.worker_reads = on;
+```
+
+Leave `pg_spd.sync_reads` off. To revert, set `pg_spd.worker_reads=off` and
+`io_method=sync` together and restart. Mismatched settings fail startup.
+Reserve additional service client slots for up to `io_max_workers` workers,
+including idle ones. The issuer still needs a port for operations such as
+dependent point reads and synchronous fallback. Writes and barriers are unchanged.
+
+Use `pg_aios` (operation `smgr_readv`) for live handles. In `pg_spd_smgr_stats()`,
+`startreadv` counts issued reads; `worker_readv` and `sync_readv` count worker
+and local executions respectively. Do not add executions to issuances.
+See the [worker contract](../architecture/postgresql-smgr-api.md#asynchronous-service-reads)
+and [SQL comparison](../investigations/pg-worker-reads.md) before enabling it.
 
 ### Checkpoint writes
 
@@ -308,7 +331,7 @@ If an unexpected PostgreSQL ERROR escapes unlink, guarded Rust unwinds first;
 `PgTryBuilder` clears the handled error state before the Rust callback restores
 its saved context/interrupt holdoffs and reports WARNING. Wait sets use Rust
 RAII cleanup, including on query-cancellation unwinding.
-Critical-section failures are caught after Rust resources unwind, then reported
+Outside the submitted AIO path, critical-section failures are caught after Rust resources unwind, then reported
 as PANIC using PostgreSQL's allocation-permitted `ErrorContext`. The normal
 critical path does not create wait sets or register wait events there.
 During redo, a truncate target beyond the supplied current size is a no-op,

@@ -198,15 +198,7 @@ impl Service {
     fn pause(&self) -> Result<()> {
         let pid = self.child.as_ref().expect("service child").id();
         signal(pid, libc::SIGSTOP)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-            if status.lines().any(|line| line.starts_with("State:\tT")) {
-                return Ok(());
-            }
-            ensure!(Instant::now() < deadline, "service did not stop");
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait_stopped(pid)
     }
 
     fn resume(&self) -> Result<()> {
@@ -301,6 +293,18 @@ fn signal(pid: u32, signal: libc::c_int) -> Result<()> {
         return Err(io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+fn wait_stopped(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        if status.lines().any(|line| line.starts_with("State:\tT")) {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "process {pid} did not stop");
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn wait_for_ipc(control: &mut Client, pid: i32) -> Result<()> {
@@ -850,6 +854,226 @@ impl Drop for InjectionPause {
             eprintln!("could not release {}: {error:#}", self.point);
         }
     }
+}
+
+const WORKER_POINT: &str = "pg-spd-worker-second-block";
+const VERIFY_SCAN: &str = "SELECT count(*) = 2048 AND sum(id) = 2098176 AND bool_and(payload = repeat(md5(id::text), 8)) FROM worker_data";
+
+fn worker_cluster() -> Result<(Service, Cluster, u64)> {
+    let (cluster, service, id) = service_cluster_with_capacity(16)?;
+    let mut db = cluster.connect()?;
+    db.batch_execute(
+        "CREATE TABLE worker_data(id int, payload text) TABLESPACE spd_target;
+        INSERT INTO worker_data SELECT g, repeat(md5(g::text), 8) FROM generate_series(1, 2048) g;
+        CHECKPOINT",
+    )?;
+    db.batch_execute("ALTER SYSTEM SET pg_spd.worker_reads = on")?;
+    drop(db);
+    cluster.restart("worker", true)?;
+    Ok((service, cluster, id))
+}
+
+fn wait_for_sql(control: &mut Client, sql: &str, pid: i32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !control.query_one(sql, &[&pid])?.get::<_, bool>(0) {
+        if Instant::now() >= deadline {
+            let state: String = control.query_one(
+                "SELECT json_build_object('aio',(SELECT json_agg(a) FROM pg_aios a WHERE operation='smgr_readv'),
+                 'event',(SELECT wait_event FROM pg_stat_activity WHERE pid=$1))::text", &[&pid])?.get(0);
+            anyhow::bail!("backend {pid} did not reach: {sql}; {state}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires worker-capable PG19 and injection points"]
+fn worker_reads_progress_with_stopped_issuer() -> Result<()> {
+    let (mut service, cluster, _) = worker_cluster()?;
+    let mut issuer = cluster.connect()?;
+    issuer.batch_execute("SET io_combine_limit = 1")?;
+    let pid: i32 = issuer.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    let mut waiter = cluster.connect()?;
+    let other: i32 = waiter.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    thread::scope(|scope| -> Result<()> {
+        let mut pause = InjectionPause::new(&cluster, WORKER_POINT)?;
+        let scan = scope.spawn(|| super::assert_sql(&mut issuer, VERIFY_SCAN));
+        wait_for_sql(&mut pause.control,
+            "SELECT EXISTS (SELECT FROM pg_aios WHERE pid=$1 AND operation='smgr_readv' AND off=8192 AND state='SUBMITTED')
+             AND EXISTS (SELECT FROM pg_aios WHERE pid=$1 AND operation='smgr_readv' AND off>8192 AND state='COMPLETED_SHARED')", pid)?;
+        let second = scope.spawn(|| {
+            super::assert_sql(
+                &mut waiter,
+                "SELECT payload = repeat(md5(id::text), 8) FROM worker_data WHERE ctid='(1,1)'",
+            )
+        });
+        wait_for_sql(
+            &mut pause.control,
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid=$1 AND wait_event='AioIoCompletion')",
+            other,
+        )?;
+        let pid = u32::try_from(pid)?;
+        signal(pid, libc::SIGSTOP)?;
+        struct Resume(u32);
+        impl Drop for Resume {
+            fn drop(&mut self) {
+                signal(self.0, libc::SIGCONT).expect("resume issuer");
+            }
+        }
+        let resume = Resume(pid);
+        wait_stopped(pid)?;
+        pause.release()?;
+        second.join().expect("waiter thread")?;
+        ensure!(!scan.is_finished(), "issuer resumed prematurely");
+        drop(resume);
+        scan.join().expect("issuer thread")
+    })?;
+    super::assert_sql(
+        &mut issuer,
+        "SELECT sum(calls) FILTER (WHERE operation='worker_readv') > 1 AND sum(calls) FILTER (WHERE operation='fd') = 0 FROM pg_spd_smgr_stats()",
+    )?;
+    drop((issuer, waiter));
+    cluster.restart("worker", true)?;
+    let mut db = cluster.connect()?;
+    db.batch_execute("SET effective_io_concurrency=0")?;
+    super::assert_sql(&mut db, VERIFY_SCAN)?;
+    super::assert_sql(
+        &mut db,
+        "SELECT calls>0 FROM pg_spd_smgr_stats() WHERE operation='sync_readv'",
+    )?;
+    drop(db);
+    cluster.finish()?;
+    service.finish()
+}
+
+#[test]
+#[ignore = "requires worker-capable PG19 and injection points"]
+fn worker_reads_drain_on_cancel_and_fence_on_owner_loss() -> Result<()> {
+    enum Failure {
+        Cancel,
+        Timeout,
+        OwnerLoss,
+    }
+    let (mut service, cluster, _) = worker_cluster()?;
+    for failure in [Failure::Cancel, Failure::Timeout, Failure::OwnerLoss] {
+        let cancel = matches!(failure, Failure::Cancel);
+        let mut issuer = cluster.connect()?;
+        issuer.batch_execute("SET io_combine_limit=1")?;
+        let pid: i32 = issuer.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+        thread::scope(|scope| -> Result<()> {
+            let mut pause = InjectionPause::new(&cluster, WORKER_POINT)?;
+            let scan = scope.spawn(|| issuer.query_one(VERIFY_SCAN, &[]));
+            wait_for_sql(&mut pause.control,
+                "SELECT EXISTS (SELECT FROM pg_aios WHERE pid=$1 AND operation='smgr_readv' AND off=8192 AND state='SUBMITTED')
+                 AND EXISTS (SELECT FROM pg_stat_activity WHERE wait_event='pg-spd-worker-second-block')", pid)?;
+            let worker: i32 = pause
+                .control
+                .query_one(
+                    "SELECT pid FROM pg_stat_activity WHERE wait_event=$1",
+                    &[&WORKER_POINT],
+                )?
+                .get(0);
+            service.pause()?;
+            pause.release()?;
+            wait_for_ipc(&mut pause.control, worker)?;
+            if cancel {
+                pause
+                    .control
+                    .query_one("SELECT pg_cancel_backend($1)", &[&pid])?;
+                service.resume()?;
+            } else if matches!(failure, Failure::OwnerLoss) {
+                service.kill()?;
+            }
+            let err = scan
+                .join()
+                .expect("scan thread")
+                .expect_err("read unexpectedly succeeded");
+            let expected = if cancel {
+                SqlState::QUERY_CANCELED
+            } else {
+                SqlState::IO_ERROR
+            };
+            ensure!(err.code() == Some(&expected), "{err:?}");
+            Ok(())
+        })?;
+        if cancel {
+            super::assert_sql(&mut issuer, VERIFY_SCAN)?;
+            drop(issuer);
+            cluster.restart("worker", true)?;
+        } else {
+            if matches!(failure, Failure::Timeout) {
+                service.resume()?;
+            }
+            let error = cluster
+                .connect()?
+                .query_one(VERIFY_SCAN, &[])
+                .expect_err("missing shared fence");
+            ensure!(
+                error
+                    .as_db_error()
+                    .context("SQL error")?
+                    .message()
+                    .contains("fenced"),
+                "{error:?}"
+            );
+            drop(issuer);
+            cluster.stop("immediate")?;
+            service.restart()?;
+            cluster.start("worker", true)?;
+        }
+    }
+    super::assert_sql(&mut cluster.connect()?, VERIFY_SCAN)?;
+    cluster.finish()?;
+    service.finish()
+}
+
+#[test]
+#[ignore = "requires worker-capable PG19 and injection points"]
+fn worker_read_errors_release_pins_and_preserve_checksums() -> Result<()> {
+    let (mut service, cluster, id) = worker_cluster()?;
+    let mut db = cluster.connect()?;
+    let relation = relation_id(&mut db, "worker_data")?;
+    db.batch_execute("SET io_combine_limit=1")?;
+    db.query_one(
+        "SELECT injection_points_attach($1,'error')",
+        &[&WORKER_POINT],
+    )?;
+    let error = db
+        .query_one(VERIFY_SCAN, &[])
+        .expect_err("worker error ignored");
+    ensure!(error.code() == Some(&SqlState::IO_ERROR), "{error:?}");
+    db.query_one("SELECT injection_points_detach($1)", &[&WORKER_POINT])?;
+    super::assert_sql(&mut db, VERIFY_SCAN)?;
+    drop(db);
+
+    cluster.stop("fast")?;
+    let mut storage = storage_client(&service, id)?;
+    let mut page = vec![0; 8192];
+    storage.read_pages(relation, 0, &mut page)?;
+    page[200] ^= 1;
+    storage.write_pages(relation, 0, &page)?;
+    cluster.start("worker", true)?;
+    let mut db = cluster.connect()?;
+    let error = db
+        .query_one(VERIFY_SCAN, &[])
+        .expect_err("checksum error ignored");
+    ensure!(error.code() == Some(&SqlState::DATA_CORRUPTED), "{error:?}");
+    page[200] ^= 1;
+    storage.write_pages(relation, 0, &page)?;
+    drop(storage);
+    super::assert_sql(&mut db, VERIFY_SCAN)?;
+    db.batch_execute("CHECKPOINT; INSERT INTO worker_data VALUES (3000, 'redo')")?;
+    drop(db);
+    cluster.stop("immediate")?;
+    service.restart()?;
+    cluster.start("worker", true)?;
+    super::assert_sql(
+        &mut cluster.connect()?,
+        "SELECT count(*)=2049 AND count(*) FILTER (WHERE payload='redo')=1 FROM worker_data",
+    )?;
+    cluster.finish()?;
+    service.finish()
 }
 
 #[test]

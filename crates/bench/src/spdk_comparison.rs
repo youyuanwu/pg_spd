@@ -399,6 +399,12 @@ fn ipc_round_trip() -> Result<()> {
     compare_services(Comparison::RoundTrip)
 }
 
+#[test]
+#[ignore = "requires worker-capable PG19 and a release OCF-enabled SPDK service"]
+fn worker_reads() -> Result<()> {
+    compare_services(Comparison::WorkerReads)
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -410,6 +416,7 @@ enum Comparison {
     DirectIo,
     QueuedWrites,
     RoundTrip,
+    WorkerReads,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -419,10 +426,12 @@ enum StorageOption {
     Ocf,
     Queued,
     QueuedOcf,
+    Worker,
+    WorkerOcf,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
-    use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, Standard};
+    use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, Standard, Worker, WorkerOcf};
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
@@ -435,6 +444,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let mixed = matches!(comparison, Comparison::MixedUpstream);
     let direct_io = matches!(comparison, Comparison::DirectIo);
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
+    let worker_probe = matches!(comparison, Comparison::WorkerReads);
     let control =
         if clients_only || mixed || direct_io || matches!(comparison, Comparison::Backends) {
             let control = path_var(if clients_only {
@@ -505,7 +515,23 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             Standard,
         ));
     }
-    if !clients_only && !mixed {
+    if worker_probe {
+        for (label, option) in [
+            ("aio-sync", Queued),
+            ("aio-worker", Worker),
+            ("ocf-sync", QueuedOcf),
+            ("ocf-worker", WorkerOcf),
+        ] {
+            arms.push((
+                Mode::SpdkService,
+                &patched,
+                label,
+                Some(&spdk_service),
+                option,
+            ));
+        }
+    }
+    if !clients_only && !mixed && !worker_probe {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -514,7 +540,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             Standard,
         ));
     }
-    if !matches!(comparison, Comparison::Backends) {
+    if !matches!(comparison, Comparison::Backends) && !worker_probe {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -583,10 +609,11 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         | Comparison::DirectIo
         | Comparison::QueuedWrites
         | Comparison::RoundTrip
+        | Comparison::WorkerReads
         | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
-    let repetitions = if direct_io || queue_probe {
+    let repetitions = if direct_io || queue_probe || worker_probe {
         arms.len()
     } else {
         3
@@ -617,7 +644,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     ],
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
                     Comparison::Client if cached => vec![(Some(4), Poll)],
-                    Comparison::DirectIo | Comparison::QueuedWrites | Comparison::RoundTrip
+                    Comparison::DirectIo
+                    | Comparison::QueuedWrites
+                    | Comparison::RoundTrip
+                    | Comparison::WorkerReads
                         if arm.0 == Mode::SpdkService =>
                     {
                         vec![(Some(4), PollYield)]
@@ -638,9 +668,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 cases.rotate_left(repetition - 1);
             }
             for ((mode, config, label, service_bin, option), (depth, ipc_mode)) in cases {
-                let buffered =
-                    (mixed || direct_io || queue_probe || round_trip) && mode == Mode::SpdkService;
-                let queued = matches!(option, Queued | QueuedOcf);
+                let buffered = (mixed || direct_io || queue_probe || round_trip || worker_probe)
+                    && mode == Mode::SpdkService;
+                let worker = matches!(option, Worker | WorkerOcf);
+                let queued = matches!(option, Queued | QueuedOcf) || worker;
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
@@ -659,7 +690,11 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
-                f.ocf_wt = matches!(option, Ocf | QueuedOcf);
+                f.ocf_wt = matches!(option, Ocf | QueuedOcf | WorkerOcf);
+                if worker_probe {
+                    f.service_clients = 16;
+                    f.worker_reads = worker;
+                }
                 f.direct_data = option == PgDirect;
                 f.spdk_depth = depth.map(|n| {
                     if queued {
@@ -678,6 +713,14 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 drop(db);
                 f.restart_pg(&stop)?;
                 let mut db = f.connect()?;
+                if worker_probe {
+                    let settings = db.query_one("SELECT current_setting('io_method'), current_setting('pg_spd.worker_reads')::bool", &[])?;
+                    ensure!(
+                        settings.get::<_, String>(0) == if worker { "worker" } else { "sync" }
+                            && settings.get::<_, bool>(1) == worker,
+                        "read mode mismatch for {case}"
+                    );
+                }
                 if buffered {
                     ensure!(
                         db.query_one(
@@ -699,9 +742,25 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     ("insert", 3072, 0),
                     ("update", 3072, 0),
                 ] {
+                    let worker_calls = |db: &mut postgres::Client| -> Result<i64> {
+                        Ok(db.query_one("SELECT calls FROM pg_spd_smgr_stats() WHERE operation='worker_readv'", &[])?.get(0))
+                    };
+                    let before_scan = (worker_probe && wl == "scan")
+                        .then(|| worker_calls(&mut db))
+                        .transpose()?;
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
-                    if queue_probe || round_trip {
+                    if worker_probe {
+                        row["worker_reads"] = json!(worker);
+                        row["service_clients"] = json!(f.service_clients);
+                        if let Some(before) = before_scan {
+                            ensure!(
+                                (worker_calls(&mut db)? > before) == worker,
+                                "unexpected worker reads for {case}"
+                            );
+                        }
+                    }
+                    if queue_probe || round_trip || worker_probe {
                         row["queue_writes"] = json!(queued);
                     }
                     if buffered {

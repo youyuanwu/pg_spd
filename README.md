@@ -50,7 +50,8 @@ It is compiled out by default and does not run in PostgreSQL.
 The PostgreSQL source is a submodule pinned to the `pg-spd-smgr-pg19`
 development branch's commit, based on `REL_19_STABLE`. It includes a small,
 Neon-inspired callback-registration patch and a synchronous AIO completion
-helper. API version 3 also avoids storage existence probes during post-commit
+helper. API version 4 adds [worker-owned external reads](docs/service/README.md#worker-reads)
+and retains the version 3 change avoiding storage existence probes during post-commit
 buffer invalidation, so service loss can be reported safely by unlink.
 The stable branch is unchanged.
 Rebuild after changing the submodule or its headers:
@@ -220,7 +221,7 @@ which needs reevaluation before using non-filesystem storage.
 
 Counters aggregate attempted callbacks across processes and reset on server
 restart. `blocks` counts requested blocks for extend, zeroextend, readv,
-startreadv, sync_readv, writev, and writeback, not successfully completed or
+startreadv, sync_readv, worker_readv, writev, and writeback, not successfully completed or
 durable I/O.
 `checkpointer_calls` and `startup_calls` identify those processes' contributions.
 Snapshots are not transactionally consistent. The atomic counters add overhead;

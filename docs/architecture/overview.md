@@ -95,8 +95,9 @@ Neither POSIX-file nor file-backed SPDK tests establish NVMe durability.
   same service interface. File-backed SPDK bdev testing alone does not provide
   this separation.
 - Use a small preload-only callback-table API modeled on Neon, not its full fork
-  or a general storage-plugin framework. The service adapter completes reads
-  synchronously using the non-FD completion bridge. The default md
+  or a general storage-plugin framework. The service adapter defaults to
+  synchronous non-FD completion and can instead dispatch reads through
+  [PostgreSQL workers](postgresql-smgr-api.md#asynchronous-service-reads). The default md
   wrapper still preserves md's sync and worker AIO paths.
 - Share lifecycle, logical-length, and recovery logic between backends rather
   than independently implementing two storage managers.
@@ -193,7 +194,7 @@ or page reconstruction from WAL during ordinary reads.
   pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
   checks have been validated against this source. Rust uses the generated
   callback-table layout and signatures. Rust assertions and the build script
-  require `PG_SPD_SMGR_API_VERSION == 3`; there is no extension-side C shim.
+  require `PG_SPD_SMGR_API_VERSION == 4`; there is no extension-side C shim.
   Wait sets use RAII, unlink uses `PgTryBuilder`, and injection-point calls are
   gated on the installed PostgreSQL build configuration.
   PostgreSQL errors crossing into Rust use pgrx's FFI error guard.

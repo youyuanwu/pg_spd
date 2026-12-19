@@ -24,8 +24,8 @@ Label it explicitly; do not call the patched baseline an upstream measurement.
 Keep the SQL, dataset seed, client count, connection protocol, storage device,
 filesystem/mount options, WAL placement, and cache preparation identical.
 Record all intentional differences. Use `io_method=sync` in the primary
-comparison because the service requires it; an md worker-AIO comparison is a
-separate experiment, not a replacement baseline.
+comparison to match the default service path. Compare [worker AIO](../investigations/pg-worker-reads.md)
+separately, not as a replacement baseline.
 
 ### Durability is part of the result
 
