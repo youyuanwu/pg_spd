@@ -44,9 +44,13 @@ fn service_child() -> Result<()> {
         } else {
             PageStore::initialize(backend, store_config(identity)).await?
         };
-        Server::bind(store, root.join("ipc"), ServerOptions { max_clients })?
-            .run_async(Arc::new(AtomicBool::new(false)))
-            .await
+        let ipc = root.join("ipc");
+        let server = Server::bind(store, &ipc, ServerOptions { max_clients })?;
+        println!(
+            "pg_spd_service_file: shared-memory service ready {}",
+            ipc.display()
+        );
+        server.run_async(Arc::new(AtomicBool::new(false))).await
     })?;
     Ok(())
 }
@@ -66,18 +70,17 @@ impl Service {
     fn with_capacity(cluster_id: u64, max_clients: usize) -> Result<Self> {
         let directory = support::TestDirectory::new()?;
         support::private_dir(directory.path(), "store")?;
-        let log = File::create(directory.path().join("service.log"))?;
         let mut service = Self {
             child: None,
             directory,
             cluster_id,
             max_clients,
         };
-        service.start(log, false)?;
+        service.start(false)?;
         Ok(service)
     }
 
-    fn start(&mut self, log: File, reopen: bool) -> Result<()> {
+    fn start(&mut self, reopen: bool) -> Result<()> {
         ensure!(self.child.is_none(), "service already running");
         let mut command = if let Some(binary) = std::env::var_os(SPDK_SERVICE) {
             let dir = self.directory.path().join("store");
@@ -114,56 +117,44 @@ impl Service {
             }
             command
         };
+        let log_path = self.directory.path().join("service.log");
+        let log = File::create(&log_path)?;
         command
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         self.child = Some(command.spawn()?);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            ensure!(
-                self.child
-                    .as_mut()
-                    .expect("service child")
-                    .try_wait()?
-                    .is_none(),
-                "storage service exited: {}",
-                fs::read_to_string(self.directory.path().join("service.log"))?
-            );
-            match StorageClient::connect(
-                self.directory.ipc(),
-                StoreIdentity {
-                    cluster_id: self.cluster_id,
-                    page_size: 8192,
-                },
-                u64::MAX,
-                Duration::from_secs(1),
-            ) {
-                Ok(mut client) => {
-                    client.ping()?;
-                    return Ok(());
-                }
-
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) => {}
-                Err(error) => return Err(error.into()),
+            let status = self.child.as_mut().expect("service child").try_wait()?;
+            let log = fs::read_to_string(&log_path)?;
+            ensure!(status.is_none(), "storage service exited: {log}");
+            // Opening a client also cleans dead IPC nodes. Don't race the new
+            // owner while it reclaims the previous service's ports after a crash.
+            if log.contains(": shared-memory service ready ") {
+                break;
             }
             ensure!(
                 Instant::now() < deadline,
-                "storage service readiness timeout"
+                "storage service readiness timeout: {log}"
             );
             thread::sleep(Duration::from_millis(10));
         }
+        StorageClient::connect(
+            self.directory.ipc(),
+            StoreIdentity {
+                cluster_id: self.cluster_id,
+                page_size: 8192,
+            },
+            u64::MAX,
+            Duration::from_secs(1),
+        )?
+        .ping()?;
+        Ok(())
     }
 
     fn restart(&mut self) -> Result<()> {
         self.kill()?;
-        self.start(
-            File::create(self.directory.path().join("service.log"))?,
-            true,
-        )
+        self.start(true)
     }
 
     fn finish(&mut self) -> Result<()> {

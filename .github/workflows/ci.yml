@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres:
+    name: Build PostgreSQL 19
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Build the pinned PostgreSQL fork and injection points
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex zlib1g-dev
+          CC="sccache gcc" just pg-build
+          # Preserve executable permissions and shared-library symlinks.
+          tar -C .pgrx -cf pg19.tar pg19
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pg19
+          path: pg19.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  # Keep the SDK and test runners on Noble: the package depends on libfuse3-3.
+  spdk-deb:
+    name: Package SPDK with OCF
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Build the pinned SPDK SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake meson ninja-build pkg-config python3-pyelftools
+          cmake -S rust-spdk-io -B build -DSPDK_WITH_OCF=ON
+          sudo cmake --build build --target spdk_pkgdep
+          cmake --build build --target configure_spdk
+          cmake --build build --target spdk_deb --parallel "$(nproc)"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spdk-deb
+          path: build/spdk_*_amd64.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    name: PostgreSQL 19, file service and SPDK
+    needs: [postgres, spdk-deb]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PKG_CONFIG_PATH: /opt/spdk/lib/pkgconfig
+      LD_LIBRARY_PATH: ${{ github.workspace }}/.pgrx/pg19/lib
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          components: rustfmt, clippy
+          cache: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: spdk-deb
+          path: spdk-deb
+
+      - name: Install the SPDK package and build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./spdk-deb/spdk_*_amd64.deb \
+            libclang-dev libssl-dev pkg-config zlib1g-dev \
+            libaio-dev libfuse3-dev libkeyutils-dev liblz4-dev libnuma-dev uuid-dev
+          pkg-config --exists --print-errors spdk_bdev_ocf
+
+      - name: Check formatting across all crates
+        run: cargo fmt --all -- --check
+
+      - name: Read the workspace pgrx pin
+        id: pgrx
+        shell: python
+        run: |
+          import os, re, tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              pin = tomllib.load(manifest)["workspace"]["dependencies"]["pgrx"]["version"]
+          if not re.fullmatch(r"=\d+\.\d+\.\d+(?:-[\w.-]+)?", pin):
+              raise SystemExit(f"Expected an exact pgrx version pin, got {pin!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={pin[1:]}", file=output)
+
+      - name: Install build tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: just, cargo-pgrx@${{ steps.pgrx.outputs.version }}
+          fallback: cargo-install
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pg19
+
+      - name: Register the prebuilt PostgreSQL fork with pgrx
+        run: |
+          mkdir -p .pgrx
+          tar -xf pg19.tar -C .pgrx
+          test "$(cat .pgrx/pg19/source-revision)" = "$(git -C postgres rev-parse HEAD)"
+          just pgrx-init
+
+      - name: Lint and test the default workspace
+        run: just check
+
+      - name: Run file-service E2E cases not covered by just check
+        run: |
+          cargo test --locked -p pg_spd_e2e --test smgr ipc_wait:: -- --ignored --test-threads=1
+
+      - name: Lint the SPDK service
+        run: cargo clippy --locked -p pg_spd_service_spdk --all-targets --all-features -- -D warnings
+
+      - name: Test the file-backed SPDK service and Blobstore recovery
+        run: cargo test --locked -p pg_spd_service_spdk --features ocf -- --test-threads=1
+
+      - name: Run the full service E2E suite against SPDK
+        env:
+          TMPDIR: /var/tmp
+          PG_SPD_TEST_SPDK_SERVICE: ${{ github.workspace }}/target/debug/pg_spd_service_spdk
+        run: |
+          cargo build --locked -p pg_spd_service_spdk --features ocf
+          cargo test --locked -p pg_spd_e2e --test smgr ipc_wait:: \
+            -- --include-ignored --skip ipc_wait::service_child --test-threads=1

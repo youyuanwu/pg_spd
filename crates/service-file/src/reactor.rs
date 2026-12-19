@@ -914,7 +914,7 @@ mod tests {
 
     #[test]
     fn only_buffered_overwrites_defer_the_barrier() -> io::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = support::private_tempdir()?;
         let backend = FileBackend::open(root.path(), crate::file_options())?;
         futures_executor::block_on(async {
             let mut store = PageStore::initialize(backend, crate::store_config(12345)).await?;

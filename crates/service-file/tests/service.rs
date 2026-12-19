@@ -80,7 +80,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[test]
 fn cli_capacity_rejects_reconfiguration_before_serving() -> io::Result<()> {
-    let store = tempfile::tempdir()?;
+    let store = support::private_tempdir()?;
     let binary = env!("CARGO_BIN_EXE_pg_spd_service_file");
     for invalid in ["0", "513"] {
         let output = Command::new(binary)
