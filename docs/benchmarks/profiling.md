@@ -68,6 +68,10 @@ The runner records:
   measurement snapshots. Stages cover transport total, wait preparation, encoding,
   owner checks, request loan/send, notification, polling/decoding, and actual
   PostgreSQL host waiting (including its interrupt/descriptor checks).
+  For [adaptive reads](../service/ipc.md#request-and-reply-notifications)
+  on polling servers, `notification` records zero elapsed time and
+  `response_poll` includes the bounded spin. Server-to-client reply
+  notifications are still sent.
   In schema 4, typed response validation and read copy-out take place inside
   `response_poll` and `exchange_total`. Connection creation and later PostgreSQL
   page validation/SQL work remain outside. Concurrent background

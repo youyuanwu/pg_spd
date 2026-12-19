@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 default = ["pg19"]
 pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 retained-token = ["pg_spd_protocol/retained-token"]
+adaptive-poll = ["pg_spd_protocol/adaptive-poll"]
 pg_test = []
 
 [dependencies]

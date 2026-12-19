@@ -19,7 +19,7 @@ use pgrx::{
 };
 
 use crate::{
-    CHECKPOINT_WRITES, IPC_DIRECTORY, SERVICE_TIMEOUT_MS,
+    CHECKPOINT_WRITES, IPC_DIRECTORY, SERVICE_TIMEOUT_MS, WORKER_READS,
     ipc::{PgWait, exit_if_postmaster_died},
     smgr,
 };
@@ -58,19 +58,28 @@ impl Drop for FenceOnFailure {
     }
 }
 
-pub(super) fn check_config(level: PgLogLevel) -> bool {
-    let valid = unsafe {
-        pg_sys::io_method == pg_sys::IoMethod::IOMETHOD_SYNC as c_int
+fn valid_config() -> bool {
+    let method = if WORKER_READS.get() {
+        pg_sys::IoMethod::IOMETHOD_WORKER
+    } else {
+        pg_sys::IoMethod::IOMETHOD_SYNC
+    };
+    unsafe {
+        pg_sys::io_method == method as c_int
             && pg_sys::enableFsync
             && pg_sys::fullPageWrites
             && pg_sys::wal_level >= pg_sys::WalLevel::WAL_LEVEL_REPLICA as i32
             && pg_sys::max_wal_senders == 0
-    };
+    }
+}
+
+pub(super) fn check_config(level: PgLogLevel) -> bool {
+    let valid = valid_config();
     if !valid {
         smgr::fence_if_initialized();
         ErrorReport::new(
             PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-            "pg_spd service mode requires io_method=sync, fsync=on, full_page_writes=on, wal_level>=replica, and max_wal_senders=0",
+            "pg_spd service mode requires io_method=sync (worker with pg_spd.worker_reads=on), fsync=on, full_page_writes=on, wal_level>=replica, and max_wal_senders=0",
             "pg_spd",
         ).report(level);
     }
@@ -463,6 +472,44 @@ unsafe extern "C-unwind" fn maxcombine(
 }
 
 unsafe fn read_pages(
+    client: &mut Client<PgWait>,
+    relation: RelationId,
+    block: BlockNumber,
+    buffers: *mut *mut c_void,
+    count: BlockNumber,
+) -> io::Result<()> {
+    validate_range(block, count)?;
+    let buffers = unsafe { std::slice::from_raw_parts(buffers, count as usize) };
+    for (index, pages) in buffers.chunks(MAX_PAGES as usize).enumerate() {
+        let len = pages.len() * pg_sys::BLCKSZ as usize;
+        let sampled = len == READ_COPY_BYTES
+            && client.next_request_is_sampled(crate::PROFILE_IO_EVERY.get() as u64);
+        let mut timings = sampled.then(ReadCopyTimings::default);
+        let started = sampled.then(Instant::now);
+        client.read_pages_scoped(
+            relation,
+            block + index as u32 * MAX_PAGES,
+            len,
+            timings.as_mut(),
+            |bytes| {
+                // The loan is validated for exactly this many pages. Only copy;
+                // PostgreSQL callbacks and error reporting run after release.
+                for (&page, src) in pages
+                    .iter()
+                    .zip(bytes.as_chunks::<{ pg_sys::BLCKSZ as usize }>().0)
+                {
+                    unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), page.cast(), src.len()) };
+                }
+            },
+        )?;
+        if let Some((t, started)) = timings.zip(started) {
+            smgr::record_read_copy([started.elapsed(), t.typed_exchange, t.copy_out]);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn read_sync(
     reln: SMgrRelation,
     forknum: ForkNumber::Type,
     block: BlockNumber,
@@ -474,39 +521,7 @@ unsafe fn read_pages(
         unsafe { locator(reln) },
         forknum,
         PgLogLevel::ERROR,
-        |client, relation| {
-            validate_range(block, count)?;
-            let buffers = unsafe { std::slice::from_raw_parts(buffers, count as usize) };
-            for (index, pages) in buffers.chunks(MAX_PAGES as usize).enumerate() {
-                let len = pages.len() * pg_sys::BLCKSZ as usize;
-                let sampled = len == READ_COPY_BYTES
-                    && client.next_request_is_sampled(crate::PROFILE_IO_EVERY.get() as u64);
-                let mut timings = sampled.then(ReadCopyTimings::default);
-                let started = sampled.then(Instant::now);
-                client.read_pages_scoped(
-                    relation,
-                    block + index as u32 * MAX_PAGES,
-                    len,
-                    timings.as_mut(),
-                    |bytes| {
-                        // The loan is validated for exactly this many pages. Only copy;
-                        // PostgreSQL callbacks and error reporting run after release.
-                        for (&page, src) in pages
-                            .iter()
-                            .zip(bytes.as_chunks::<{ pg_sys::BLCKSZ as usize }>().0)
-                        {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(src.as_ptr(), page.cast(), src.len())
-                            };
-                        }
-                    },
-                )?;
-                if let Some((t, started)) = timings.zip(started) {
-                    smgr::record_read_copy([started.elapsed(), t.typed_exchange, t.copy_out]);
-                }
-            }
-            Ok(())
-        },
+        |client, relation| unsafe { read_pages(client, relation, block, buffers, count) },
     )
     .expect("ERROR-level read returned");
 }
@@ -519,7 +534,42 @@ unsafe extern "C-unwind" fn readv(
     buffers: *mut *mut c_void,
     count: BlockNumber,
 ) {
-    unsafe { read_pages(reln, forknum, block, buffers, count) }
+    unsafe { read_sync(reln, forknum, block, buffers, count) };
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn worker_readv(
+    locator: RelFileLocator,
+    forknum: ForkNumber::Type,
+    block: BlockNumber,
+    buffers: *mut *mut c_void,
+    count: BlockNumber,
+) -> bool {
+    let worker = unsafe { pg_sys::MyBackendType == pg_sys::BackendType::B_IO_WORKER };
+    smgr::executing_read(count, worker);
+    let read = |client: &mut Client<PgWait>, relation| unsafe {
+        read_pages(client, relation, block, buffers, count)
+    };
+    if worker {
+        // Let the first page start readahead, then hold one page while later reads finish.
+        if block == 1 {
+            smgr::injection_point(c"pg-spd-worker-second-block");
+        }
+        return call("read", locator, forknum, PgLogLevel::WARNING, read).is_some();
+    }
+
+    // Already submitted in the issuer's critical section. Let the AIO result
+    // callback report failure without allocating PostgreSQL diagnostics here.
+    let mut guard = FenceOnFailure(true);
+    if smgr::is_fenced() || !valid_config() {
+        return false;
+    }
+    if let Err(error) = execute(|client| read(client, relation_id(locator, forknum)?)) {
+        exit_if_postmaster_died(&error);
+        return false;
+    }
+    guard.0 = smgr::is_fenced();
+    !guard.0
 }
 
 #[pg_guard]
@@ -531,10 +581,21 @@ unsafe extern "C-unwind" fn startreadv(
     buffers: *mut *mut c_void,
     count: BlockNumber,
 ) {
-    unsafe { pg_sys::pgaio_io_set_target_smgr(ioh, reln, forknum, block, count as c_int, false) };
     smgr::injection_point(c"pg-spd-service-read-before");
+    if WORKER_READS.get() {
+        // A saturated queue can execute this read in the submitting backend
+        // inside a critical section. Prepare its client before staging pins.
+        if CLIENT.with(|slot| slot.borrow().is_none()) || smgr::is_fenced() || !valid_config() {
+            call_client("prepare read", None, PgLogLevel::ERROR, |_| Ok(()))
+                .expect("ERROR-level preparation returned");
+        }
+        unsafe { pg_sys::pgaio_io_start_smgr_readv(ioh, reln, forknum, block, buffers, count) };
+        return;
+    }
+    smgr::executing_read(count, false);
     unsafe {
-        read_pages(reln, forknum, block, buffers, count);
+        pg_sys::pgaio_io_set_target_smgr(ioh, reln, forknum, block, count as c_int, false);
+        read_sync(reln, forknum, block, buffers, count);
         // Buffer callbacks consume successful blocks directly, without md's callback.
         pg_sys::pgaio_io_complete_readv_sync(ioh, count as c_int);
     }
@@ -687,6 +748,7 @@ pub(super) fn manager() -> pg_sys::f_smgr {
         smgr_maxcombine: Some(maxcombine),
         smgr_readv: Some(readv),
         smgr_startreadv: Some(startreadv),
+        smgr_worker_readv: Some(worker_readv),
         smgr_writev: Some(writev),
         smgr_writeback: Some(writeback),
         smgr_nblocks: Some(nblocks),

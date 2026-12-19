@@ -339,20 +339,28 @@ pub fn encode_message<'a>(
     payload: &[u8],
     buffer: &'a mut [u8],
 ) -> io::Result<&'a [u8]> {
-    encode_message_with_copy(header, payload, buffer, <[u8]>::copy_from_slice)
+    let mut encoded = [0; MAX_HEADER_BYTES];
+    let encoded = encode_header(header, payload, &mut encoded)?;
+    write_message(encoded, payload, buffer, <[u8]>::copy_from_slice)
 }
 
-fn encode_message_with_copy<'a>(
+fn encode_header<'a>(
     header: Header,
     payload: &[u8],
-    buffer: &'a mut [u8],
-    copy_payload: impl FnOnce(&mut [u8], &[u8]),
+    buffer: &'a mut [u8; MAX_HEADER_BYTES],
 ) -> io::Result<&'a [u8]> {
     if payload.len() > MAX_PAYLOAD_BYTES || payload.len() != header.payload_len as usize {
         return Err(invalid("invalid outgoing payload length"));
     }
-    let mut encoded = [0; MAX_HEADER_BYTES];
-    let encoded = header.encode(&mut encoded)?;
+    header.encode(buffer)
+}
+
+fn write_message<'a>(
+    encoded: &[u8],
+    payload: &[u8],
+    buffer: &'a mut [u8],
+    copy_payload: impl FnOnce(&mut [u8], &[u8]),
+) -> io::Result<&'a [u8]> {
     let length = encoded.len() + payload.len();
     let output = buffer
         .get_mut(..length)

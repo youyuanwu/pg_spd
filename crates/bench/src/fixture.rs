@@ -39,6 +39,9 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
+    pub service_clients: usize,
+    #[cfg(test)]
+    pub worker_reads: bool,
     #[cfg(test)]
     pub direct_data: bool,
     #[cfg(test)]
@@ -80,6 +83,9 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            service_clients: pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
+            #[cfg(test)]
+            worker_reads: false,
             #[cfg(test)]
             direct_data: false,
             #[cfg(test)]
@@ -226,6 +232,11 @@ impl Fixture {
                     )?
                     .get(0);
                 client.batch_execute("ALTER SYSTEM SET pg_spd.service = on")?;
+                #[cfg(test)]
+                if self.worker_reads {
+                    client.batch_execute("ALTER SYSTEM SET io_method='worker'")?;
+                    client.batch_execute("ALTER SYSTEM SET pg_spd.worker_reads=on")?;
+                }
                 if checkpoint_writes {
                     client.batch_execute("ALTER SYSTEM SET pg_spd.checkpoint_writes = on")?;
                 }
@@ -433,7 +444,7 @@ impl Fixture {
             .arg(identity)
             .args(capacity.iter().flatten())
             .arg("--max-clients")
-            .arg(pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS.to_string())
+            .arg(self.service_clients.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));

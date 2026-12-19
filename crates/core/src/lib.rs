@@ -13,6 +13,7 @@ pgrx::pg_module_magic!(name, version);
 static TABLESPACE_OID: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SYNC_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 static SERVICE: GucSetting<bool> = GucSetting::<bool>::new(false);
+static WORKER_READS: GucSetting<bool> = GucSetting::<bool>::new(false);
 static CHECKPOINT_WRITES: GucSetting<bool> = GucSetting::<bool>::new(false);
 static IPC_DIRECTORY: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static SERVICE_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
@@ -45,11 +46,22 @@ pub extern "C-unwind" fn _PG_init() {
     GucRegistry::define_bool_guc(
         c"pg_spd.service",
         c"Use the external file-storage service for the selected tablespace.",
-        c"Restricted disposable-cluster mode; requires io_method=sync and max_wal_senders=0.",
+        c"Requires max_wal_senders=0 and io_method=sync unless worker reads are enabled.",
         &SERVICE,
         GucContext::Postmaster,
         GucFlags::default(),
     );
+    GucRegistry::define_bool_guc(
+        c"pg_spd.worker_reads",
+        c"Execute routed reads through PostgreSQL I/O workers.",
+        c"Experimental; requires service mode and io_method=worker.",
+        &WORKER_READS,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    if WORKER_READS.get() && !SERVICE.get() {
+        error!("pg_spd.worker_reads requires service mode");
+    }
     GucRegistry::define_string_guc(
         c"pg_spd.ipc_directory",
         c"Private absolute directory of the external storage service.",

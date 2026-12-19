@@ -6,7 +6,7 @@ for namespace permissions and connection limits.
 
 ## Client behavior and recovery
 
-The typed client opens an existing service and sends `Hello` to validate the
+The synchronous `Client` opens an existing service and sends `Hello` to validate the
 cluster ID, page size, and healthy storage state. It holds a persistent client
 port, uses increasing request IDs, and permits one outstanding request at a
 time. iceoryx2 supplies transport correlation; the adapter additionally checks
@@ -37,6 +37,73 @@ interruptible. The smgr adapter instead retains the caller's interrupt holdoffs
 and drains its exchanges. A timed-out mutation may have completed. A fenced engine rejects
 even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
 Create clients only after fork; never inherit a live node/port from postmaster.
+
+## Standalone read pipeline
+
+[`ReadPipeline`](../../crates/protocol/src/client/pipeline.rs) is a separate
+read-only client for independent requests. It occupies **one** port, not
+one port per read. `connect` runs `Hello` and requests depth 1, 2 or 4.
+Opening against a service with insufficient capacity fails rather than
+silently reducing the depth. The [SPDK service](spdk.md#io-depth-and-queued-writes)
+supports depths above one; the file service and ordinary PostgreSQL client
+still use one outstanding request per port.
+
+- `submit(relation, block, count)` sends a read and returns its request ID
+  without waiting for data. At capacity it returns `WouldBlock` before
+  sending anything. Reap one completion before refilling the window.
+- `try_next` checks for a ready response without sleeping; `wait_next`
+  waits for **any** response. Both supply the original request header and
+  either validated borrowed bytes or a service rejection to a scoped
+  callback. Match by request ID, not submission order. Copy before returning;
+  the client holds no destination pointers. No executor thread is required.
+- Every submission checks the original live token and server ID. The
+  pipeline drains the shared listener before scanning all pending channels,
+  then checks ownership again before sleeping. The earliest outstanding
+  deadline bounds the wait; younger completions cannot reset it. The
+  synchronous client's adaptive spin loop is not used to wait on a single
+  channel in this path.
+- A well-formed rejection retires that read. A malformed response, lost
+  owner, transport error, expired deadline or callback unwind releases all
+  pending loans and disables the pipeline. Discard all outstanding IDs in
+  that case. Dropping a pipeline abandons replies, not already accepted
+  server work. There is no retry, cancellation of individual reads, or
+  write API on this port.
+
+See the [single-port measurements](../investigations/read-pipeline.md) and
+the [PostgreSQL completion constraints](../architecture/postgresql-smgr-api.md#asynchronous-service-reads).
+
+## Request and reply notifications
+
+By default clients send a targeted event after each request. To test
+adaptive polling, build the **client extension** for a stopped installation:
+
+```sh
+cargo pgrx install --release --package pg_spd --features adaptive-poll \
+  --pg-config "$PGRX_HOME/pg19/bin/pg_config" --cargo=--locked
+```
+
+The `adaptive-poll` feature is independent of `retained-token`. A server that
+polls the request queue for its entire lifetime advertises `pg-spd-poll-reads-v1`
+as its iceoryx2 **server port name**. The client reads this capability with
+the original server ID when binding, before `Hello`. Only a client built
+with the feature and bound to that exact name skips the event for `Read`.
+Writes, control operations and raw
+requests still notify. The ID and live owner token are still checked
+on every send; a replacement server cannot inherit the binding.
+
+After the first empty response poll on such a read, the client polls the
+pending response for up to 10 us before the ordinary wait. This interval
+cannot extend the exchange deadline or next liveness check. A spin hit
+resets the miss count. After four consecutive spin misses the client skips
+spinning for the next 16 eligible empty polls, then retries. This state
+belongs to one client; it stores no liveness result. See the
+[round-trip measurements](../investigations/ipc-round-trip.md).
+
+This does not change wire v2 or response delivery. Older clients can still
+notify a polling server, which retains its listener and drains those events.
+New clients still notify unnamed servers, including older builds. The server
+always notifies the requesting client after sending a reply, so PostgreSQL
+can continue to block on its normal wait set.
 
 ## Client owner checks
 

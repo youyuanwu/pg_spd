@@ -41,7 +41,7 @@ fn main() {
         defines(
             &std::fs::read_to_string(smgr).expect("could not read smgr.h"),
             "PG_SPD_SMGR_API_VERSION",
-            "3"
+            "4"
         ),
         "pg_spd requires its patched PG19 smgr API; rebuild PostgreSQL with just init",
     );

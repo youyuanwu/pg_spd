@@ -59,10 +59,21 @@ boundary.
 ### I/O depth and queued writes
 
 **Optional concurrent reads.** `serve --read-depth 2` or `--read-depth 4`
-allows consecutive reads from multiple clients to overlap on one SPDK
+allows consecutive reads to overlap on one SPDK
 reactor, even for the same pages of one fork. The default `--read-depth 1`
 is serial. The setting works with both plain AIO and `--ocf-wt`. It does
-not change PostgreSQL requests or the per-client limit of one exchange.
+not change PostgreSQL requests or the synchronous client's single exchange.
+
+The selected reactor depth `D` is both the shared execution limit and the
+maximum window for one [standalone read pipeline](ipc.md#standalone-read-pipeline).
+This also applies to `--io-depth` and `--queue-writes` (depth four).
+With `N` configured clients the service reserves `N * D + 1` response
+chunks of up to 262,400 bytes, not counting iceoryx2 metadata. At eight
+clients and depth four this is about 8.3 MiB for replies. Each pipeline
+with window `d` reserves `2 * d + 1` header-only request chunks (256 bytes
+each); ordinary clients still use three full-size request chunks. Stop
+existing users before changing depth; use a fresh private IPC namespace
+if the old service configuration is still registered.
 
 **Optional concurrent buffered writes.** Use `serve --io-depth 2` or
 `--io-depth 4` **instead of** `--read-depth` to also overlap existing-page
@@ -107,8 +118,11 @@ instead polls iceoryx2 on the existing SPDK reactor, without another polling
 thread. The frontend yields to storage and native completion processing
 when no reply is ready. This avoids waking a separate thread per completion,
 but IPC work including periodic node cleanup now competes with storage on
-one core. Client notifications, liveness checks and the wire format do not
-change. See the [measured tradeoffs](../investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
+one core. Both polling modes advertise support for the optional
+[adaptive read client](ipc.md#request-and-reply-notifications); the default
+client continues to send request notifications.
+Reply notifications, liveness checks and the wire format do not change.
+See the [measured tradeoffs](../investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
 
 On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
 Both run IPC on the storage reactor. The yielding mode asks the OS to run

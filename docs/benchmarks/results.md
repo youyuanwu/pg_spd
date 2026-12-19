@@ -36,6 +36,16 @@ Within the SPDK run, queueing cut median final update checkpoint time from
 1.183 to 0.397 s on AIO and from 1.179 to 0.413 s on OCF. Read throughput
 changed by less than 2%. The queue overlaps writes; it is not a read cache.
 
+The later [adaptive IPC comparison](../investigations/ipc-round-trip.md#complete-change-vs-main)
+compares two SPDK builds, not PostgreSQL. Its opt-in client improved point
+throughput in all three pairs, but scan throughput varied and insert p99
+rose. The tables here do not include that feature.
+
+The [worker-read experiment](../investigations/pg-worker-reads.md) measured
+SPDK with adaptive polling in both arms. Workers handled most scan requests
+but no point reads. OCF scan throughput rose 2.3%, uncached scans fell 2.2%,
+and neither comparison included a new vanilla run.
+
 ## Updates during checkpoints
 
 This separate, unpinned workload used 4 MiB shared buffers, four clients,

@@ -16,7 +16,7 @@ use crate::{SERVICE, SYNC_READS, TABLESPACE_OID, admission, service};
 
 use pg_sys::{BlockNumber, ForkNumber, PgAioHandle, RelFileLocatorBackend, SMgrRelation};
 
-pub(super) const OPERATION_NAMES: [&str; 20] = [
+pub(super) const OPERATION_NAMES: [&str; 21] = [
     "open",
     "close",
     "create",
@@ -37,6 +37,7 @@ pub(super) const OPERATION_NAMES: [&str; 20] = [
     "fd",
     "sync_readv",
     "checkpoint_sync",
+    "worker_readv",
 ];
 
 #[derive(Clone, Copy)]
@@ -61,10 +62,11 @@ enum Operation {
     Fd,
     SyncReadv,
     CheckpointSync,
+    WorkerReadv,
 }
 
-const _: () = assert!(OPERATION_NAMES.len() == Operation::CheckpointSync as usize + 1);
-const _: () = assert!(pg_sys::PG_SPD_SMGR_API_VERSION == 3);
+const _: () = assert!(OPERATION_NAMES.len() == Operation::WorkerReadv as usize + 1);
+const _: () = assert!(pg_sys::PG_SPD_SMGR_API_VERSION == 4);
 
 #[derive(Default)]
 struct Counter {
@@ -229,6 +231,17 @@ pub(super) fn snapshot(operation: usize) -> CounterSnapshot {
 #[cfg(pg_spd_checkpoint_sync)]
 pub(super) fn checkpoint_synced() {
     count(Operation::CheckpointSync, 0);
+}
+
+pub(super) fn executing_read(blocks: BlockNumber, worker: bool) {
+    count(
+        if worker {
+            Operation::WorkerReadv
+        } else {
+            Operation::SyncReadv
+        },
+        blocks,
+    );
 }
 
 pub(super) fn is_fenced() -> bool {
@@ -549,9 +562,6 @@ unsafe extern "C-unwind" fn smgr_startreadv(
 ) {
     count(Operation::Startreadv, nblocks);
     if SERVICE.get() || !SYNC_READS.get() {
-        if SERVICE.get() {
-            count(Operation::SyncReadv, nblocks);
-        }
         let callback = delegate()
             .smgr_startreadv
             .expect("required smgr read callback");
@@ -639,6 +649,7 @@ pub(super) fn install() {
         smgr_immedsync: Some(smgr_immedsync),
         smgr_registersync: Some(smgr_registersync),
         smgr_fd: Some(smgr_fd),
+        smgr_worker_readv: manager.smgr_worker_readv,
     };
     unsafe {
         pg_sys::smgrregister(&manager);
