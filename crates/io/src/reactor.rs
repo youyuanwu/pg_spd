@@ -44,6 +44,15 @@ pub enum ReactorIpc {
     PollYield,
 }
 
+impl ReactorIpc {
+    fn bind(self, ipc: &std::path::Path, max_clients: usize) -> io::Result<shm::Server> {
+        match self {
+            Self::Threaded => shm::Server::create(ipc, max_clients),
+            Self::Poll | Self::PollYield => shm::Server::create_polled(ipc, max_clients),
+        }
+    }
+}
+
 /// Start the optional IPC thread before the storage runtime pins its calling thread.
 /// The endpoint is not published until the store owner has finished recovery.
 pub fn with_reactor_service(
@@ -145,7 +154,7 @@ struct Frontend {
 
 impl Frontend {
     async fn run(self, identity: StoreIdentity, busy: &Cell<bool>) -> io::Result<()> {
-        let server = shm::Server::create(&self.ipc, self.max_clients)?;
+        let server = self.ipc_mode.bind(&self.ipc, self.max_clients)?;
         println!(
             "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
             self.ipc.display(),
@@ -830,7 +839,7 @@ mod tests {
 
     fn reordered_replies(mode: ReactorIpc) -> io::Result<()> {
         let directory = support::TestDirectory::new()?;
-        let server = shm::Server::create(directory.ipc(), 3)?;
+        let server = mode.bind(directory.ipc(), 3)?;
         let clients = (0..3)
             .map(|_| shm::Client::open(directory.ipc()))
             .collect::<io::Result<Vec<_>>>()?;

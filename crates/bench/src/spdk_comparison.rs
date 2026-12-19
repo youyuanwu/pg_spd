@@ -393,6 +393,12 @@ fn queued_writes() -> Result<()> {
     compare_services(Comparison::QueuedWrites)
 }
 
+#[test]
+#[ignore = "requires control and candidate PG19 installs and OCF-enabled SPDK services"]
+fn ipc_round_trip() -> Result<()> {
+    compare_services(Comparison::RoundTrip)
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -403,6 +409,7 @@ enum Comparison {
     MixedUpstream,
     DirectIo,
     QueuedWrites,
+    RoundTrip,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -419,7 +426,12 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
-    let clients_only = matches!(comparison, Comparison::Client | Comparison::IdleYield);
+    let round_trip = matches!(comparison, Comparison::RoundTrip);
+    let clients_only =
+        matches!(comparison, Comparison::Client | Comparison::IdleYield) || round_trip;
+    let control_service = round_trip
+        .then(|| path_var("PG_SPD_BENCH_TEST_CONTROL_SERVICE"))
+        .transpose()?;
     let mixed = matches!(comparison, Comparison::MixedUpstream);
     let direct_io = matches!(comparison, Comparison::DirectIo);
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
@@ -474,8 +486,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 Mode::SpdkService,
                 control,
                 "ocf-control",
-                Some(&spdk_service),
-                Ocf,
+                Some(control_service.as_ref().unwrap_or(&spdk_service)),
+                if round_trip { QueuedOcf } else { Ocf },
             ));
         } else {
             arms.push((Mode::Md, control, "vanilla", None, Standard));
@@ -508,7 +520,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             &patched,
             "spdk-ocf-wt",
             Some(&spdk_service),
-            Ocf,
+            if round_trip { QueuedOcf } else { Ocf },
         ));
     }
     if queue_probe {
@@ -550,6 +562,11 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             "identical client extensions"
         );
     }
+    if let Some(control_service) = &control_service {
+        builds[0]["service"] = json!(process::text(
+            Command::new("sha256sum").arg(control_service)
+        )?);
+    }
     write_json(
         &out.join("builds.json"),
         &json!({"builds":builds,"service":process::text(Command::new("sha256sum").arg(&spdk_service))?,
@@ -565,6 +582,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         | Comparison::IdleYield
         | Comparison::DirectIo
         | Comparison::QueuedWrites
+        | Comparison::RoundTrip
         | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
@@ -599,7 +617,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     ],
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
                     Comparison::Client if cached => vec![(Some(4), Poll)],
-                    Comparison::DirectIo | Comparison::QueuedWrites
+                    Comparison::DirectIo | Comparison::QueuedWrites | Comparison::RoundTrip
                         if arm.0 == Mode::SpdkService =>
                     {
                         vec![(Some(4), PollYield)]
@@ -620,7 +638,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 cases.rotate_left(repetition - 1);
             }
             for ((mode, config, label, service_bin, option), (depth, ipc_mode)) in cases {
-                let buffered = (mixed || direct_io || queue_probe) && mode == Mode::SpdkService;
+                let buffered =
+                    (mixed || direct_io || queue_probe || round_trip) && mode == Mode::SpdkService;
                 let queued = matches!(option, Queued | QueuedOcf);
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
@@ -682,7 +701,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 ] {
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
                     row["backend"] = json!(label);
-                    if queue_probe {
+                    if queue_probe || round_trip {
                         row["queue_writes"] = json!(queued);
                     }
                     if buffered {

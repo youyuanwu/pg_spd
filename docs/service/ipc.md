@@ -38,6 +38,39 @@ and drains its exchanges. A timed-out mutation may have completed. A fenced engi
 even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
 Create clients only after fork; never inherit a live node/port from postmaster.
 
+## Request and reply notifications
+
+By default clients send a targeted event after each request. To test
+adaptive polling, build the **client extension** for a stopped installation:
+
+```sh
+cargo pgrx install --release --package pg_spd --features adaptive-poll \
+  --pg-config "$PGRX_HOME/pg19/bin/pg_config" --cargo=--locked
+```
+
+The `adaptive-poll` feature is independent of `retained-token`. A server that
+polls the request queue for its entire lifetime advertises `pg-spd-poll-reads-v1`
+as its iceoryx2 **server port name**. The client reads this capability with
+the original server ID when binding, before `Hello`. Only a client built
+with the feature and bound to that exact name skips the event for `Read`.
+Writes, control operations and raw
+requests still notify. The ID and live owner token are still checked
+on every send; a replacement server cannot inherit the binding.
+
+After the first empty response poll on such a read, the client polls the
+pending response for up to 10 us before the ordinary wait. This interval
+cannot extend the exchange deadline or next liveness check. A spin hit
+resets the miss count. After four consecutive spin misses the client skips
+spinning for the next 16 eligible empty polls, then retries. This state
+belongs to one client; it stores no liveness result. See the
+[round-trip measurements](../investigations/ipc-round-trip.md).
+
+This does not change wire v2 or response delivery. Older clients can still
+notify a polling server, which retains its listener and drains those events.
+New clients still notify unnamed servers, including older builds. The server
+always notifies the requesting client after sending a reply, so PostgreSQL
+can continue to block on its normal wait set.
+
 ## Client owner checks
 
 Clients construct a monitor for the original owner's node token using the pinned

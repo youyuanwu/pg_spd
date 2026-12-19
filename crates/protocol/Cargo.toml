@@ -12,6 +12,7 @@ authors.workspace = true
 default = ["shm"]
 shm = ["dep:iceoryx2", "dep:iceoryx2-cal", "dep:libc"]
 retained-token = ["shm"]
+adaptive-poll = ["shm"]
 
 [dependencies]
 iceoryx2 = { workspace = true, optional = true }

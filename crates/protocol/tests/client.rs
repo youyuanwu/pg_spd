@@ -5,7 +5,7 @@ mod support;
 use std::{
     fs,
     io::{self, ErrorKind},
-    os::unix::fs::PermissionsExt,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::Path,
     sync::{
         Arc,
@@ -368,26 +368,50 @@ fn short_deadline_keeps_both_checks_before_the_first_wait() -> io::Result<()> {
             failed: bool,
         ) {
             assert!(failed);
+            assert_eq!(timings.pre_send.token.calls, 1);
+            assert_eq!(timings.pre_send.server_id.calls, 1);
             self.counts = Some((timings.pending.token.calls, timings.pending.server_id.calls));
         }
     }
     let directory = TestDirectory::new()?;
-    let _server = shm::Server::create(directory.ipc(), 1)?;
-    let client = shm::Client::open(directory.ipc())?;
-    let mut wait = FirstWait { counts: None };
-    let mut header = Header::request(Operation::Ping, IDENTITY, 17);
-    header.request_id = 1;
-    let error = client
-        .exchange_with_wait(
-            header,
-            &[],
-            Instant::now() + Duration::from_millis(100),
-            &mut wait,
-        )
-        .err()
-        .expect("injected first wait failure");
-    assert_eq!(error.to_string(), "reached first wait");
-    assert_eq!(wait.counts, Some((1, 1)));
+    for (polled, operation, notified) in [
+        (false, Operation::Read, true),
+        (true, Operation::Read, !cfg!(feature = "adaptive-poll")),
+        (true, Operation::Sync, true),
+    ] {
+        let server = if polled {
+            shm::Server::create_polled(directory.ipc(), 1)?
+        } else {
+            shm::Server::create(directory.ipc(), 1)?
+        };
+        let fd = server.notification_fd()?;
+        let client = shm::Client::open(directory.ipc())?;
+        let mut header = Header::request(operation, IDENTITY, 17);
+        header.request_id = 1;
+        if operation == Operation::Read {
+            header.relation = Some(RELATION);
+            header.count = 1;
+        }
+        let mut wait = FirstWait { counts: None };
+        let error = client
+            .exchange_with_wait(
+                header,
+                &[],
+                Instant::now() + Duration::from_millis(100),
+                &mut wait,
+            )
+            .err()
+            .expect("injected first wait failure");
+        assert_eq!(error.to_string(), "reached first wait");
+        assert_eq!(wait.counts, Some((1, 1)));
+        let mut event = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // The server has not consumed any events and the send has returned.
+        assert_eq!(unsafe { libc::poll(&mut event, 1, 0) }, i32::from(notified));
+    }
     Ok(())
 }
 
@@ -753,7 +777,7 @@ fn reused_nodes_recheck_namespace_privacy_and_directory_identity() -> io::Result
 fn replacement_owner_in_the_same_process_never_receives_an_old_clients_mutation() -> io::Result<()>
 {
     let directory = TestDirectory::new()?;
-    let server = shm::Server::create(directory.ipc(), 1)?;
+    let server = shm::Server::create_polled(directory.ipc(), 1)?;
     let node = shm::ClientNode::new(directory.ipc())?;
     let client = shm::Client::open_with_node(&node)?;
     drop(server);

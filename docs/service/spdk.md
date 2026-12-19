@@ -107,8 +107,11 @@ instead polls iceoryx2 on the existing SPDK reactor, without another polling
 thread. The frontend yields to storage and native completion processing
 when no reply is ready. This avoids waking a separate thread per completion,
 but IPC work including periodic node cleanup now competes with storage on
-one core. Client notifications, liveness checks and the wire format do not
-change. See the [measured tradeoffs](../investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
+one core. Both polling modes advertise support for the optional
+[adaptive read client](ipc.md#request-and-reply-notifications); the default
+client continues to send request notifications.
+Reply notifications, liveness checks and the wire format do not change.
+See the [measured tradeoffs](../investigations/spdk-ipc-polling.md#polling-ipc-on-the-spdk-reactor).
 
 On a shared CPU, `serve --poll-ipc-yield` is an alternative to `--poll-ipc`.
 Both run IPC on the storage reactor. The yielding mode asks the OS to run

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::hash_map::DefaultHasher,
     fmt::Display,
     fs,
@@ -35,8 +36,8 @@ use iceoryx2_cal::{
 };
 
 use crate::{
-    Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message_parts, encode_message,
-    profile::timed,
+    Frame, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, decode_message_parts, encode_header,
+    profile::timed, write_message,
 };
 
 #[cfg(all(
@@ -49,6 +50,8 @@ mod token;
 pub const DEFAULT_MAX_CLIENTS: usize = 8;
 pub const MAX_CLIENTS: usize = 128;
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
+const POLLED_SERVER: &str = "pg-spd-poll-reads-v1";
+const READ_SPIN: Duration = Duration::from_micros(10);
 
 #[derive(Default)]
 pub struct ConnectionTimings {
@@ -447,13 +450,22 @@ pub struct Server {
 
 impl Server {
     pub fn create(root: impl AsRef<Path>, max_clients: usize) -> io::Result<Self> {
+        Self::create_inner(root.as_ref(), max_clients, false)
+    }
+
+    /// The owner must poll requests for this port's entire lifetime, even when idle.
+    pub fn create_polled(root: impl AsRef<Path>, max_clients: usize) -> io::Result<Self> {
+        Self::create_inner(root.as_ref(), max_clients, true)
+    }
+
+    fn create_inner(root: &Path, max_clients: usize, polled: bool) -> io::Result<Self> {
         if !(1..=MAX_CLIENTS).contains(&max_clients) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "invalid IPC client limit",
             ));
         }
-        let endpoint = Endpoint::new(root.as_ref())?;
+        let endpoint = Endpoint::new(root)?;
         let wake = endpoint.wake(true, max_clients, "storage-owner")?;
         let name = service_name("pg_spd/requests")?;
         let service = endpoint
@@ -479,8 +491,13 @@ impl Server {
                 "existing IPC client capacity differs; stop all users and select a fresh IPC directory",
             ));
         }
-        let port = service
-            .server_builder()
+        let mut builder = service.server_builder();
+        if polled {
+            let name = PortName::new(POLLED_SERVER)
+                .map_err(|error| ipc_error("IPC polling port name", error))?;
+            builder = builder.name(&name);
+        }
+        let port = builder
             .initial_max_slice_len(MAX_MESSAGE_BYTES)
             .allocation_strategy(AllocationStrategy::Static)
             .max_loaned_responses_per_request(1)
@@ -523,13 +540,14 @@ impl Server {
             ));
         }
         let mut header = [0; MAX_HEADER_BYTES];
-        let length = frame.header.encode(&mut header)?.len() + frame.payload.len();
+        let encoded = encode_header(frame.header, &frame.payload, &mut header)?;
+        let length = encoded.len() + frame.payload.len();
         let mut response = timed(timings.as_deref_mut().map(|t| &mut t.loan), || {
             request.loan_slice(length)
         })
         .map_err(|error| ipc_error("loan IPC response", error))?;
-        crate::encode_message_with_copy(
-            frame.header,
+        write_message(
+            encoded,
             &frame.payload,
             response.payload_mut(),
             |dst, src| {
@@ -571,6 +589,27 @@ impl Server {
     }
 }
 
+#[derive(Default)]
+struct ReadBackoff {
+    misses: Cell<u8>,
+}
+
+impl ReadBackoff {
+    fn attempt<T>(&self, spin: impl FnOnce() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
+        const MISSES: u8 = 4;
+        const SKIP: u8 = 16;
+        let misses = self.misses.get();
+        if misses >= MISSES {
+            self.misses.set((misses + 1) % (MISSES + SKIP));
+            return Ok(None);
+        }
+        let response = spin()?;
+        self.misses
+            .set(if response.is_some() { 0 } else { misses + 1 });
+        Ok(response)
+    }
+}
+
 pub struct Client {
     port: ClientPort,
     factory: Factory,
@@ -578,6 +617,7 @@ pub struct Client {
     node: ClientNode,
     server_id: UniqueServerId,
     server_monitor: OwnerMonitor,
+    read_poll: Option<ReadBackoff>,
 }
 
 impl Client {
@@ -675,21 +715,29 @@ impl Client {
                     })
             },
         )?;
-        let (server_id, server_monitor) = timed(
+        let (server_id, server_monitor, server_polls) = timed(
             timings.as_deref_mut().map(|value| &mut value.owner_binding),
             || -> io::Result<_> {
                 let mut server = None;
                 factory.dynamic_config().list_servers(|details| {
-                    server = Some((details.server_id, details.node_id));
+                    server = Some((
+                        details.server_id,
+                        details.node_id,
+                        details.server_name == POLLED_SERVER,
+                    ));
                     CallbackProgression::Stop
                 });
-                let (server_id, server_node) = server.ok_or_else(|| {
+                let (server_id, server_node, server_polls) = server.ok_or_else(|| {
                     io::Error::new(
                         ErrorKind::ConnectionRefused,
                         "IPC service has no storage owner",
                     )
                 })?;
-                Ok((server_id, owner_monitor(&endpoint.node, server_node)?))
+                Ok((
+                    server_id,
+                    owner_monitor(&endpoint.node, server_node)?,
+                    server_polls,
+                ))
             },
         )?;
         let port = timed(
@@ -737,6 +785,7 @@ impl Client {
             node: node.clone(),
             server_id,
             server_monitor,
+            read_poll: (cfg!(feature = "adaptive-poll") && server_polls).then(ReadBackoff::default),
         })
     }
 
@@ -872,16 +921,8 @@ impl Client {
         let mut encoded = [0; MAX_HEADER_BYTES];
         let encoded = timed(
             timings.as_deref_mut().map(|value| &mut value.encoding),
-            || header.encode(&mut encoded),
+            || encode_header(header, payload, &mut encoded),
         )?;
-        if payload.len() != header.payload_len as usize
-            || encoded.len() + payload.len() > MAX_MESSAGE_BYTES
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "invalid IPC payload length",
-            ));
-        }
         // This bound belongs to this submission only. Never reuse liveness across requests.
         let mut first_recheck = Some(Instant::now() + WAKE_INTERVAL);
         self.check_server(timings.as_deref_mut().map(|t| &mut t.pre_send))?;
@@ -895,7 +936,14 @@ impl Client {
         )?;
         timed(
             timings.as_deref_mut().map(|value| &mut value.encoding),
-            || encode_message(header, payload, request.payload_mut()),
+            || {
+                write_message(
+                    encoded,
+                    payload,
+                    request.payload_mut(),
+                    <[u8]>::copy_from_slice,
+                )
+            },
         )?;
         request.user_header_mut().server = self.server_id.value();
         wait.check_interrupts()?;
@@ -914,10 +962,16 @@ impl Client {
                 "request has no storage owner",
             ));
         }
-        timed(
-            timings.as_deref_mut().map(|value| &mut value.notification),
-            || self.wake.notify("storage-owner"),
-        )?;
+        let read_poll = self
+            .read_poll
+            .as_ref()
+            .filter(|_| header.operation == crate::Operation::Read);
+        if read_poll.is_none() {
+            timed(
+                timings.as_deref_mut().map(|value| &mut value.notification),
+                || self.wake.notify("storage-owner"),
+            )?;
+        }
         let response = loop {
             wait.check_interrupts()?;
             remaining(deadline)?;
@@ -925,6 +979,27 @@ impl Client {
             let response = self.poll_response(&pending, true, timings.as_deref_mut())?;
             if let Some(response) = response {
                 break response;
+            }
+            if let (Some(backoff), Some(recheck)) = (read_poll, first_recheck) {
+                let response = backoff.attempt(|| {
+                    let until = deadline.min(recheck).min(Instant::now() + READ_SPIN);
+                    // Do not drain the event descriptor in the spin loop. A missed
+                    // reply must still wake the ordinary host wait.
+                    timed(timings.as_deref_mut().map(|t| &mut t.response_poll), || {
+                        while Instant::now() < until {
+                            std::hint::spin_loop();
+                            if let Some(response) = self.receive_response(&pending)? {
+                                return Ok(Some(response));
+                            }
+                        }
+                        Ok(None)
+                    })
+                })?;
+                wait.check_interrupts()?;
+                remaining(deadline)?;
+                if let Some(response) = response {
+                    break response;
+                }
             }
             // The first empty poll follows a fresh pre-send probe. Keep the ID and
             // connection checks, but don't probe the token back-to-back.
@@ -1000,6 +1075,24 @@ impl Client {
         }
         Ok(Some(response))
     }
+}
+
+#[test]
+fn read_poll_hit_resets_backoff_and_persistent_misses_pause_then_retry() -> io::Result<()> {
+    let backoff = ReadBackoff::default();
+    let miss = || backoff.attempt(|| Ok(None::<()>));
+    for _ in 0..3 {
+        miss()?;
+    }
+    assert_eq!(backoff.attempt(|| Ok(Some(())))?, Some(()));
+    for _ in 0..4 {
+        miss()?;
+    }
+    for _ in 0..16 {
+        assert_eq!(backoff.attempt::<()>(|| panic!("should not spin"))?, None);
+    }
+    assert_eq!(backoff.attempt(|| Ok(Some(())))?, Some(()));
+    Ok(())
 }
 
 pub fn cleanup_endpoint(root: impl AsRef<Path>) -> io::Result<()> {
