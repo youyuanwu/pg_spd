@@ -19,9 +19,9 @@ page I/O through that backend with optional bounded concurrent reads and
 disjoint buffered overwrites. The optional [write queue](../service/spdk.md#io-depth-and-queued-writes)
 can acknowledge submitted single-page buffered writes before completion.
 The `postgres` submodule's `pg-spd-smgr-pg19` development branch is based on
-PostgreSQL 19 stable commit `5fb01666854eca0af6b689b2149e9a03b0c437e6`.
-The development branch contains the experimental smgr interface;
-`REL_19_STABLE` remains unchanged. Recheck interfaces when changing the pin.
+PostgreSQL 19 stable commit `453e5b385f798cf544ea63780f6696212bedef43`.
+The development branch carries the experimental smgr interface as one patch;
+`REL_19_STABLE` tracks unmodified upstream. Recheck interfaces when changing the pin.
 
 The superproject's gitlink pins the exact commit; the branch setting in
 `.gitmodules` only selects the branch for explicit remote updates. Normal
