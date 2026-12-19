@@ -10,8 +10,8 @@ and build the optional binary. Use existing private mode-0700 directories on
 a filesystem supporting direct I/O (tested on ext4). For example:
 
 ```sh
-cargo build -j 2 --locked -p pg_spd_spdk --bin pg_spd_spdk_io
-service="${CARGO_TARGET_DIR:-target}/debug/pg_spd_spdk_io"
+cargo build -j 2 --locked -p pg_spd_service_spdk --bin pg_spd_service_spdk
+service="${CARGO_TARGET_DIR:-target}/debug/pg_spd_service_spdk"
 root=$(mktemp -d /var/tmp/pg-spd-demo.XXXXXX)
 install -d -m 700 "$root/store" "$root/ipc"
 "$service" init "$root/store" 12345
@@ -31,7 +31,7 @@ On Linux, the pinned SPDK 26.09 SDK
 includes OCF by default. For an older CMake build directory with OCF disabled,
 reconfigure with `-DSPDK_WITH_OCF=ON` and rebuild the SDK. Point
 `PKG_CONFIG_PATH` and `LD_LIBRARY_PATH` at that SDK. Build the service with
-`cargo build --release --locked -p pg_spd_spdk --features ocf`. Format the
+`cargo build --release --locked -p pg_spd_service_spdk --features ocf`. Format the
 private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.
 The default build does not link OCF; it rejects the flag, and even an
 OCF-enabled binary uses plain AIO unless requested.
@@ -44,7 +44,7 @@ RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
 in its plain mode: the pinned module's request pools initialize at startup
 and failed to initialize with 512 MiB on the test VM. The normal, non-OCF
 build retains its 512 MiB setting. See the [cache comparison](../investigations/spdk-page-cache.md#write-through-ocf-with-postgresql-unchanged).
-`cargo test --locked -p pg_spd_spdk --features ocf --test blob_reopen`
+`cargo test --locked -p pg_spd_service_spdk --features ocf --test blob_reopen`
 formats the plain core and reopens through a fresh cache, including injection
 of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
 side of the checkpoint barrier were also tested with `serve --ocf-wt`.
@@ -91,7 +91,7 @@ memory and successful Blobstore submission. PostgreSQL must still have
 `pg_spd.checkpoint_writes=on` to issue buffered writes. For example:
 
 ```sh
-pg_spd_spdk_io serve "$store" "$ipc" "$cluster_id" --queue-writes --poll-ipc-yield
+pg_spd_service_spdk serve "$store" "$ipc" "$cluster_id" --queue-writes --poll-ipc-yield
 ```
 
 The checkpointer can now send the next page before the preceding transfer
@@ -179,7 +179,7 @@ not a hardware power-loss test.
 
 ## File-backed Blobstore probe
 
-The [standalone contract test](../../crates/spdk/tests/blob_reopen.rs) runs on
+The [standalone contract test](../../crates/service-spdk/tests/blob_reopen.rs) runs on
 Linux without PCI, hugepages, root, or PostgreSQL. Each fixture uses an exclusively
 locked, newly created 64 MiB file under `/var/tmp` (use a filesystem supporting direct I/O; tested
 on ext4). Children run one at a time, each with a single reactor and 512 MiB
@@ -201,7 +201,7 @@ export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 From the repository root, run:
 
 ```sh
-cargo test -j 2 --locked -p pg_spd_spdk --test blob_reopen
+cargo test -j 2 --locked -p pg_spd_service_spdk --test blob_reopen
 ```
 
 This runs the same exact byte-I/O and page-store contract cases as the POSIX

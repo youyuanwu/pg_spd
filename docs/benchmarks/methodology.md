@@ -13,7 +13,7 @@ Run one mode at a time on the same host and storage placement:
 | `md` | Patched PostgreSQL, no extension preload, normal md tablespace | Primary baseline |
 | `md-preload` | Same binary, extension preloaded, routing disabled | Preload/hook overhead |
 | `md-adapter` | Same binary, selected tablespace routed through the md wrapper; `pg_spd.sync_reads=off` | Adapter/counter overhead |
-| `file-service` | Same binary, selected tablespace served by `pg_spd_io` | Complete current implementation |
+| `file-service` | Same binary, selected tablespace served by `pg_spd_service_file` | Complete current implementation |
 | `spdk-service` | [Opt-in SPDK service](../service/spdk.md#spdk-file-backed-service) | File-backed AIO only; use the equal-budget comparison for upstream and reactor CPU |
 
 The primary `md` baseline isolates the storage changes but is not an unpatched
@@ -160,8 +160,8 @@ include it in the server set. Choose CPU IDs for the actual host topology.
 ```sh
 export PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG=/path/to/upstream/bin/pg_config
 export PG_SPD_BENCH_TEST_PG_CONFIG=/path/to/patched/bin/pg_config
-export PG_SPD_BENCH_TEST_FILE_SERVICE=/path/to/release/pg_spd_io
-export PG_SPD_BENCH_TEST_SERVICE=/path/to/release/pg_spd_spdk_io
+export PG_SPD_BENCH_TEST_FILE_SERVICE=/path/to/release/pg_spd_service_file
+export PG_SPD_BENCH_TEST_SERVICE=/path/to/release/pg_spd_service_spdk
 export PG_SPD_BENCH_WORK=/path/to/short/disk-backed/parent
 export PG_SPD_BENCH_OUTPUT=/path/to/new/result-directory
 export PG_SPD_BENCH_SERVER_CPUS=0,2 PG_SPD_BENCH_CLIENT_CPU=3

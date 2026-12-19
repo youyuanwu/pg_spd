@@ -1,5 +1,5 @@
 use super::*;
-use pg_spd_io::profile::trace::{LifecycleSpan, ReadTrace, TracedRead};
+use pg_spd_service_file::profile::trace::{LifecycleSpan, ReadTrace, TracedRead};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod growth_cost;

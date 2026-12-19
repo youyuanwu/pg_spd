@@ -1,6 +1,6 @@
 [package]
-name = "pg_spd_io"
-description = "Standalone file-backed page-store service."
+name = "pg_spd_service_file"
+description = "File-backed page-store service and shared pg_spd service runtime."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

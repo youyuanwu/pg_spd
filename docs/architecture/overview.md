@@ -41,7 +41,7 @@ calling buffer APIs alone would not replace storage underneath those buffers.
 
 ### Implemented bootstrap and md adapter
 
-- Cargo workspace with the `pg_spd` extension in `crates/core`, following
+- Cargo workspace with the `pg_spd` extension in `crates/extension`, following
   `pg_transport`'s workspace layout, Rust 1.100.1, and exact pgrx 0.20.1 pin.
 - Repo-local PG19 build from the pinned submodule, with assertions enabled,
   isolated from `pg_transport` and other PostgreSQL installations.
@@ -140,7 +140,7 @@ page-I/O replacement.
 Use an opt-in experimental tablespace, a preloaded Rust extension built with
 pgrx, and a separate Rust storage service with interchangeable file and SPDK
 backends. The diagram shows the target architecture. The file service is
-`pg_spd_io`; the SPDK service is `pg_spd_spdk_io`. Today the latter uses
+`pg_spd_service_file`; the SPDK service is `pg_spd_service_spdk`. Today the latter uses
 a file-backed AIO bdev, not a dedicated NVMe device.
 
 ```text
@@ -157,7 +157,7 @@ SQL / heap / indexes / WAL generation
                                |
                      iceoryx2 shared memory
                                |
-                          pg_spd_io service
+                     file or SPDK service
                                |
                       shared page-store engine
                   (identity, lifecycle, logical EOF)

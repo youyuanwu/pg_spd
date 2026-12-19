@@ -114,7 +114,7 @@ There is no automatic retry, backend fallback, object deletion, or ID reuse.
 
 ## SPDK Blobstore
 
-The opt-in [`pg_spd_spdk`](../../crates/spdk/src/lib.rs) crate implements
+The opt-in [`pg_spd_service_spdk`](../../crates/service-spdk/src/lib.rs) crate implements
 `StorageBackendOps`, not the file service's prepared-I/O executor. Its caller
 supplies one exclusively owned bdev on an active SPDK app thread. Format and
 open are distinct; **never format an existing target to recover an open error**.

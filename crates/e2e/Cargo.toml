@@ -14,6 +14,6 @@ postgres.workspace = true
 tempfile.workspace = true
 iceoryx2.workspace = true
 libc.workspace = true
-pg_spd_io.workspace = true
 pg_spd_protocol = { workspace = true, default-features = true }
+pg_spd_service_file.workspace = true
 pg_spd_storage.workspace = true

@@ -11,9 +11,9 @@ nor the shared storage engine initializes an SDK. Build just the service
 you intend to use:
 
 ```sh
-cargo build --release --locked -p pg_spd_io --features telemetry
+cargo build --release --locked -p pg_spd_service_file --features telemetry
 # Alternatively, with the SPDK SDK configured:
-cargo build --release --locked -p pg_spd_spdk --features telemetry,ocf
+cargo build --release --locked -p pg_spd_service_spdk --features telemetry,ocf
 ```
 
 Start a collector with an OTLP HTTP receiver on loopback. Set the base URL
@@ -22,10 +22,10 @@ file store, for example:
 
 ```sh
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 \
-  target/release/pg_spd_io serve "$store" "$ipc" 12345
+  target/release/pg_spd_service_file serve "$store" "$ipc" 12345
 ```
 
-Use the same environment with `pg_spd_spdk_io serve`. Without the endpoint,
+Use the same environment with `pg_spd_service_spdk serve`. Without the endpoint,
 or with `OTEL_SDK_DISABLED=true`, the service starts no exporter. The
 collector is not part of the storage protocol or a durability dependency.
 Use a trusted local collector for plaintext HTTP and configure any remote

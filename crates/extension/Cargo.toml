@@ -1,6 +1,6 @@
 [package]
 name = "pg_spd"
-description = "Experimental PostgreSQL page I/O with SPDK."
+description = "PostgreSQL extension for routing page I/O to a pg_spd storage service."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

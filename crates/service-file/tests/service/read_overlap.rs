@@ -249,7 +249,7 @@ fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> 
 #[ignore = "opt-in fixed-work release read-overlap benchmark; see benchmark-infrastructure.md"]
 fn fixed_work_16_page_reads() -> io::Result<()> {
     let mut cases = [(1, true), (2, true), (1, false), (2, false)];
-    let mut binaries = vec![Path::new(env!("CARGO_BIN_EXE_pg_spd_io")).canonicalize()?];
+    let mut binaries = vec![Path::new(env!("CARGO_BIN_EXE_pg_spd_service_file")).canonicalize()?];
     if let Some(comparison) = env::var_os("PG_SPD_COMPARE_SERVICE") {
         let comparison = Path::new(&comparison).canonicalize()?;
         assert_ne!(

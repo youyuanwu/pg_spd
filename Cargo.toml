@@ -1,7 +1,14 @@
 [workspace]
 members = ["crates/*"]
 # Keep the native SPDK SDK optional for default builds.
-default-members = ["crates/bench", "crates/core", "crates/e2e", "crates/io", "crates/protocol", "crates/storage"]
+default-members = [
+    "crates/bench",
+    "crates/e2e",
+    "crates/extension",
+    "crates/protocol",
+    "crates/service-file",
+    "crates/storage",
+]
 exclude = ["rust-spdk-io"]
 resolver = "3"
 
@@ -14,8 +21,8 @@ repository = "https://github.com/youyuanwu/pg_spd"
 authors = ["pg_spd contributors"]
 
 [workspace.dependencies]
-pg_spd_io = { path = "crates/io" }
 pg_spd_protocol = { path = "crates/protocol", default-features = false }
+pg_spd_service_file = { path = "crates/service-file" }
 pg_spd_storage = { path = "crates/storage" }
 spdk-io = { path = "rust-spdk-io/spdk-io" }
 

@@ -13,7 +13,7 @@ The diagnostic checks the actual store filesystem with GNU `stat` and refuses
 tmpfs/ramfs. For example, on a disk-backed checkout:
 
 ```sh
-TMPDIR="$PWD/.pgrx" cargo test --release --locked -p pg_spd_io --test service \
+TMPDIR="$PWD/.pgrx" cargo test --release --locked -p pg_spd_service_file --test service \
     durable_write::fixed_work_overwrites -- --exact --ignored --nocapture
 ```
 
@@ -56,7 +56,7 @@ binaries for the patched PostgreSQL, extension, and service:
 
 ```sh
 PG_SPD_BENCH_TEST_PG_CONFIG="$PGRX_HOME/pg19/bin/pg_config" \
-PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_io" \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_service_file" \
     cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
     checkpoint_writes::fixed_dirty_heap -- --exact --ignored --nocapture
 ```
@@ -131,7 +131,7 @@ rechecks the heap after PostgreSQL restart.
 
 ```sh
 PG_SPD_BENCH_TEST_PG_CONFIG="$PGRX_HOME/pg19/bin/pg_config" \
-PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_spdk_io" \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_service_spdk" \
     cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
     checkpoint_writes::compare_spdk_sync_policies -- --exact --ignored --nocapture
 ```
@@ -234,8 +234,8 @@ checkpoint-enabled PG19 `pg_config`. With the [SDK environment](../service/spdk.
 configured, run:
 
 ```sh
-cargo build --release --locked -p pg_spd_spdk --features ocf
-export PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_spdk_io"
+cargo build --release --locked -p pg_spd_service_spdk --features ocf
+export PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_service_spdk"
 cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
     checkpoint_writes::updates::compare_spdk_update_policies -- --exact --ignored --nocapture
 ```
@@ -282,7 +282,7 @@ per eligible poll, including zero. Medians of the three per-run values:
 | Foreground WAL fsync ms/transaction | 1.43 | 1.21 |
 
 These are overlapping backend waits, **not** device queue depth. The
-[IPC loop](../../crates/io/src/reactor.rs) ran at depth one, waiting for each
+[IPC loop](../../crates/service-file/src/reactor.rs) ran at depth one, waiting for each
 reply before receiving the next request. The [Blobstore binding](../../rust-spdk-io/spdk-io/src/blob.rs)
 used for these measurements also permitted only one pending operation per
 mount. The [SPDK service](../service/spdk.md#spdk-file-backed-service) now

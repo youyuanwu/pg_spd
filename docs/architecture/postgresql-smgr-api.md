@@ -82,7 +82,7 @@ headers, server, and extension binaries.
 ## Rust adapter and error boundaries
 
 The extension uses pgrx's generated `pg_sys::f_smgr` and callback signatures
-directly. `crates/core/src/smgr.rs` owns registration, md delegation, routing,
+directly. `crates/extension/src/smgr.rs` owns registration, md delegation, routing,
 and shared counters/failure fencing. PostgreSQL atomics protect counters and
 the fence; pgrx's `PgSpinLock` protects the shared service incarnation.
 `admission.rs` owns the utility/function hooks, and `service.rs` calls the

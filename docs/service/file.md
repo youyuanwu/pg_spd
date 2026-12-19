@@ -1,6 +1,6 @@
 # File service
 
-[Start a disposable store](README.md#run-a-disposable-service) with `pg_spd_io`.
+[Start a disposable store](README.md#run-a-disposable-service) with `pg_spd_service_file`.
 For the shared wire format and client contract, see [IPC](ipc.md).
 
 ## Bounds, notifications, and ownership

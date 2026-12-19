@@ -209,7 +209,7 @@ above and `PG_SPD_OCF_OUTPUT` to a new result directory. With the OCF-enabled
 SDK selected, run:
 
 ```sh
-cargo test --release --locked -p pg_spd_spdk --features ocf --test ocf_replay \
+cargo test --release --locked -p pg_spd_service_spdk --features ocf --test ocf_replay \
   ocf_bdev_replay -- --exact --ignored --nocapture
 ```
 

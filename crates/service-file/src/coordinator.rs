@@ -153,7 +153,7 @@ impl Coordinator {
             // Blocking work cannot be cancelled by dropping its future. Account for all jobs.
             while let Some(result) = self.jobs.join_next_with_id().await {
                 if let Err(error) = self.finish_io(result) {
-                    eprintln!("pg_spd_io: draining failed I/O: {error}");
+                    eprintln!("pg_spd_service_file: draining failed I/O: {error}");
                 }
             }
             if let Some(lifecycle) = self.lifecycle.take() {
@@ -164,10 +164,14 @@ impl Coordinator {
                             self.store = Some(store);
                         }
                         Err(error) => {
-                            eprintln!("pg_spd_io: reclaiming failed lifecycle work: {error}")
+                            eprintln!(
+                                "pg_spd_service_file: reclaiming failed lifecycle work: {error}"
+                            )
                         }
                     },
-                    Err(error) => eprintln!("pg_spd_io: draining lifecycle work: {error}"),
+                    Err(error) => {
+                        eprintln!("pg_spd_service_file: draining lifecycle work: {error}")
+                    }
                 }
             }
         }
@@ -175,14 +179,14 @@ impl Coordinator {
         if let Some(task) = self.housekeeping.take() {
             cleanup = Self::cleanup_completion(task.await);
             if let Err(error) = &cleanup {
-                eprintln!("pg_spd_io: outstanding IPC cleanup: {error}");
+                eprintln!("pg_spd_service_file: outstanding IPC cleanup: {error}");
             }
         }
         self.start_cleanup();
         let final_cleanup =
             Self::cleanup_completion(self.housekeeping.take().expect("final cleanup task").await);
         if let Err(error) = &final_cleanup {
-            eprintln!("pg_spd_io: final IPC cleanup: {error}");
+            eprintln!("pg_spd_service_file: final IPC cleanup: {error}");
         }
         outcome.and(cleanup).and(final_cleanup)
     }
@@ -220,7 +224,9 @@ impl Coordinator {
                     let frame = match decode_message(request.payload()) {
                         Ok(frame) => frame,
                         Err(error) => {
-                            eprintln!("pg_spd_io: invalid shared-memory request: {error}");
+                            eprintln!(
+                                "pg_spd_service_file: invalid shared-memory request: {error}"
+                            );
                             continue;
                         }
                     };
@@ -790,7 +796,7 @@ impl Coordinator {
             capture.reply(response.header, result.is_ok());
         }
         if let Err(error) = result {
-            eprintln!("pg_spd_io: completion not delivered: {error}");
+            eprintln!("pg_spd_service_file: completion not delivered: {error}");
             return false;
         }
         true

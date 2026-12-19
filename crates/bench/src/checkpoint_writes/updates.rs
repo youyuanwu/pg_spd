@@ -47,7 +47,7 @@ fn check_setup(fixture: &Fixture, snapshot: &Value) -> Result<Value> {
     let store = fixture.path().join("store");
     if fixture.mode == Mode::SpdkService {
         let image = fs::metadata(store.join("store.aio"))?.len();
-        let config = pg_spd_io::store_config(1);
+        let config = pg_spd_service_file::store_config(1);
         ensure!(
             image == SPDK_IMAGE_BYTES && records <= u64::from(config.journal_records / 2),
             "blocked before timing: SPDK image {image} bytes, setup used up to {records} journal records"
@@ -69,7 +69,7 @@ fn check_setup(fixture: &Fixture, snapshot: &Value) -> Result<Value> {
 }
 
 fn budget(store_mib: u32, tx: usize) -> Result<Value> {
-    let (store, file) = pg_spd_io::store_options(1, store_mib)?;
+    let (store, file) = pg_spd_service_file::store_options(1, store_mib)?;
     // Reserve the entire validated scale-1 setup budget, then eight new pages
     // and length records per update for account/index, history and auxiliary forks.
     let growth_pages = u64::try_from(tx)? * 8;
@@ -199,11 +199,13 @@ fn measure_updates(
             | Policy::QueuedOcf
     );
     fixture.spdk_depth = match policy {
-        Policy::BufferedRead4 | Policy::BufferedOcfRead4 => Some(pg_spd_io::ReactorDepth::Reads(4)),
-        Policy::BufferedIo4(_) | Policy::BufferedOcfIo4(_) => {
-            Some(pg_spd_io::ReactorDepth::Pages(4))
+        Policy::BufferedRead4 | Policy::BufferedOcfRead4 => {
+            Some(pg_spd_service_file::ReactorDepth::Reads(4))
         }
-        Policy::Queued | Policy::QueuedOcf => Some(pg_spd_io::ReactorDepth::QueuedWrites),
+        Policy::BufferedIo4(_) | Policy::BufferedOcfIo4(_) => {
+            Some(pg_spd_service_file::ReactorDepth::Pages(4))
+        }
+        Policy::Queued | Policy::QueuedOcf => Some(pg_spd_service_file::ReactorDepth::QueuedWrites),
         _ => None,
     };
     fixture.ipc_mode = match policy {
@@ -355,7 +357,7 @@ fn measure_updates(
             .checked_sub(journal_bound(&snapshot)?)
             .context("SPDK lifecycle counters decreased")?;
         ensure!(
-            growth <= u64::from(pg_spd_io::store_config(1).journal_records / 2),
+            growth <= u64::from(pg_spd_service_file::store_config(1).journal_records / 2),
             "SPDK update growth exceeded the reserved half journal: {growth} records"
         );
     }
@@ -411,7 +413,7 @@ fn measure_updates(
     drop(client);
     fixture.finish(false)?;
     if fixture.capture_requests {
-        let captured: pg_spd_io::profile::capture::Stream = serde_json::from_reader(
+        let captured: pg_spd_service_file::profile::capture::Stream = serde_json::from_reader(
             std::io::BufReader::new(File::open(out.join("replay-input.json"))?),
         )?;
         let headers = captured
@@ -678,7 +680,7 @@ fn run_updates_with_baseline(
         .map(|(_, policies)| policies.len() * repetitions)
         .sum();
     let (storage_bytes, limits) = if service == Mode::SpdkService {
-        let config = pg_spd_io::store_config(1);
+        let config = pg_spd_service_file::store_config(1);
         // The fixed SPDK image has no --store-mib. Split its journal between
         // scale-1 setup and the measured updates, checking both against routed counters.
         (

@@ -45,9 +45,9 @@ pub struct Fixture {
     #[cfg(test)]
     pub direct_data: bool,
     #[cfg(test)]
-    pub spdk_depth: Option<pg_spd_io::ReactorDepth>,
+    pub spdk_depth: Option<pg_spd_service_file::ReactorDepth>,
     #[cfg(test)]
-    pub ipc_mode: pg_spd_io::ReactorIpc,
+    pub ipc_mode: pg_spd_service_file::ReactorIpc,
 }
 
 impl Fixture {
@@ -91,7 +91,7 @@ impl Fixture {
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
-            ipc_mode: pg_spd_io::ReactorIpc::Threaded,
+            ipc_mode: pg_spd_service_file::ReactorIpc::Threaded,
         };
         for name in ["socket", "tablespace", "store"] {
             let path = fixture.path().join(name);
@@ -456,20 +456,20 @@ impl Fixture {
         }
         #[cfg(test)]
         match self.ipc_mode {
-            pg_spd_io::ReactorIpc::Threaded => (),
-            pg_spd_io::ReactorIpc::Poll => {
+            pg_spd_service_file::ReactorIpc::Threaded => (),
+            pg_spd_service_file::ReactorIpc::Poll => {
                 command.arg("--poll-ipc");
             }
-            pg_spd_io::ReactorIpc::PollYield => {
+            pg_spd_service_file::ReactorIpc::PollYield => {
                 command.arg("--poll-ipc-yield");
             }
         }
         #[cfg(test)]
         let expected_depth = self.spdk_depth.map(|mode| {
             let (flag, name, depth) = match mode {
-                pg_spd_io::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
-                pg_spd_io::ReactorDepth::Pages(n) => ("--io-depth", "io_depth", n),
-                pg_spd_io::ReactorDepth::QueuedWrites => {
+                pg_spd_service_file::ReactorDepth::Reads(n) => ("--read-depth", "read_depth", n),
+                pg_spd_service_file::ReactorDepth::Pages(n) => ("--io-depth", "io_depth", n),
+                pg_spd_service_file::ReactorDepth::QueuedWrites => {
                     command.arg("--queue-writes");
                     return "write_queue_depth=4)".to_owned();
                 }
@@ -513,9 +513,9 @@ impl Fixture {
                 .find_map(|s| s.split_once(": shared-memory service ready "))
             {
                 let expected = if self.mode == Mode::SpdkService {
-                    "pg_spd_spdk_io"
+                    "pg_spd_service_spdk"
                 } else {
-                    "pg_spd_io"
+                    "pg_spd_service_file"
                 };
                 ensure!(
                     service == expected,
@@ -529,11 +529,11 @@ impl Fixture {
                     );
                 }
                 #[cfg(test)]
-                if self.ipc_mode != pg_spd_io::ReactorIpc::Threaded {
+                if self.ipc_mode != pg_spd_service_file::ReactorIpc::Threaded {
                     ensure!(
                         _ready.contains("poll_ipc=true,")
                             && _ready.contains("yield_idle=true,")
-                                == (self.ipc_mode == pg_spd_io::ReactorIpc::PollYield),
+                                == (self.ipc_mode == pg_spd_service_file::ReactorIpc::PollYield),
                         "service did not confirm IPC polling mode: {_ready}"
                     );
                 }

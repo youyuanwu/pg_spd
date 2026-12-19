@@ -13,12 +13,12 @@ use std::{
     },
 };
 
-use pg_spd_io::{
+use pg_spd_protocol::shm;
+use pg_spd_service_file::{
     ReactorDepth, ReactorIpc, ReactorOwner, ServerOptions, profile::reactor::ReactorProfile,
     store_config, with_reactor_service,
 };
-use pg_spd_protocol::shm;
-use pg_spd_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
+use pg_spd_service_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
 use pg_spd_storage::store::PageStore;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
@@ -34,7 +34,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_spdk_io init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N | --queue-writes] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
+        "usage: pg_spd_service_spdk init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N | --queue-writes] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
     )
 }
 
@@ -150,7 +150,7 @@ fn run() -> io::Result<()> {
     let image = image(&root, mode)?;
     #[cfg(feature = "telemetry")]
     let _telemetry = if ipc.is_some() {
-        pg_spd_io::telemetry::Telemetry::start("pg_spd_spdk_io")?
+        pg_spd_service_file::telemetry::Telemetry::start("pg_spd_service_spdk")?
     } else {
         None
     };
@@ -172,7 +172,7 @@ fn run() -> io::Result<()> {
     let devices = json!({"subsystems":[{"subsystem":"bdev","config":commands}]});
     let app =
         SpdkApp::builder()
-            .name("pg_spd_spdk_io")
+            .name("pg_spd_service_spdk")
             .rpc_addr(rpc.to_str().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 SPDK RPC path")
             })?)
@@ -218,7 +218,7 @@ fn run() -> io::Result<()> {
             if let Err(error) = serde_json::to_writer_pretty(output, &report) {
                 if let Err(service_error) = &outcome {
                     eprintln!(
-                        "pg_spd_spdk_io: service failed before profile output: {service_error}"
+                        "pg_spd_service_spdk: service failed before profile output: {service_error}"
                     );
                 }
                 return Err(error.into());
@@ -227,7 +227,7 @@ fn run() -> io::Result<()> {
         outcome?;
     } else {
         start(None)?;
-        println!("pg_spd_spdk_io: initialized cluster {cluster_id}");
+        println!("pg_spd_service_spdk: initialized cluster {cluster_id}");
     }
     Ok(())
 }
@@ -236,7 +236,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("pg_spd_spdk_io: {e}");
+            eprintln!("pg_spd_service_spdk: {e}");
             ExitCode::FAILURE
         }
     }

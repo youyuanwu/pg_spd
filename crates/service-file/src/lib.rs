@@ -211,7 +211,7 @@ fn failure(request: Header, error: &io::Error, fenced: bool) -> Frame {
         Status::from_error(error)
     };
     eprintln!(
-        "pg_spd_io: {:?} request {}: {error}",
+        "pg_spd service: {:?} request {}: {error}",
         request.operation, request.request_id
     );
     Frame::error(request, status, &error.to_string())

@@ -13,8 +13,8 @@ use iceoryx2::{
     node::NodeBuilder,
     prelude::{CallbackProgression, PortFactory as _, SignalHandlingMode, ipc},
 };
-use pg_spd_io::{Server, ServerOptions, file_options, file_runtime, store_config};
 use pg_spd_protocol::{Fork, RelationId, StoreIdentity, client::Client as StorageClient, shm};
+use pg_spd_service_file::{Server, ServerOptions, file_options, file_runtime, store_config};
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use postgres::{Client, error::SqlState};
 

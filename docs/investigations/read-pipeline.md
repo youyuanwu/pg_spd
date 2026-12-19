@@ -15,14 +15,14 @@ with OCF enabled, an ext4 work directory supporting direct I/O and the
 repo's release toolchain. CPU 0 must be available to the SPDK reactor.
 
 ```sh
-cargo build --release --locked -p pg_spd_spdk --features ocf
-export PG_SPD_TEST_SPDK_SERVICE="$PWD/target/release/pg_spd_spdk_io"
+cargo build --release --locked -p pg_spd_service_spdk --features ocf
+export PG_SPD_TEST_SPDK_SERVICE="$PWD/target/release/pg_spd_service_spdk"
 TMPDIR=/var/tmp taskset -c 0,2 cargo test --release --locked \
-  -p pg_spd_io --features retained-token --test service \
+  -p pg_spd_service_file --features retained-token --test service \
   read_overlap::single_port_pipeline -- --exact --ignored --nocapture
 ```
 
-The [probe](../../crates/io/tests/service/read_overlap.rs) starts one fresh
+The [probe](../../crates/service-file/tests/service/read_overlap.rs) starts one fresh
 service per device with `--max-clients 1 --read-depth 4 --poll-ipc-yield`.
 The second service adds `--ocf-wt`. A setup client fills a 16 MiB relation
 with block-specific contents, reads it back and disconnects. Every window

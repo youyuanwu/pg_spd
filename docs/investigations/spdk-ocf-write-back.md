@@ -27,10 +27,10 @@ a write-back cache drain:
 ### Reproduction
 
 With the [OCF SDK environment](../service/spdk.md#file-backed-blobstore-probe)
-and disk-backed `/var/tmp`, run the ignored [native characterization](../../crates/spdk/tests/blob_reopen/ocf_flush.rs):
+and disk-backed `/var/tmp`, run the ignored [native characterization](../../crates/service-spdk/tests/blob_reopen/ocf_flush.rs):
 
 ```sh
-cargo test --release --locked -p pg_spd_spdk --features ocf \
+cargo test --release --locked -p pg_spd_service_spdk --features ocf \
   --test blob_reopen ocf_flush::volatile_cache_barriers -- --exact --ignored --nocapture
 ```
 

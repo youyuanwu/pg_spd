@@ -22,11 +22,11 @@ use iceoryx2_cal::{
     monitoring::{Monitoring, MonitoringBuilder, MonitoringCleaner},
     named_concept::{NamedConceptBuilder, NamedConceptConfiguration, NamedConceptMgmt},
 };
-use pg_spd_io::{Server, ServerOptions, file_options, store_config};
 use pg_spd_protocol::{
     Fork, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, MAX_PAYLOAD_BYTES, Operation, OperationMode,
     RelationId, StoreIdentity, client::Client, decode_message, encode_message, shm,
 };
+use pg_spd_service_file::{Server, ServerOptions, file_options, store_config};
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use support::TestDirectory;
 
@@ -81,7 +81,7 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 #[test]
 fn cli_capacity_rejects_reconfiguration_before_serving() -> io::Result<()> {
     let store = tempfile::tempdir()?;
-    let binary = env!("CARGO_BIN_EXE_pg_spd_io");
+    let binary = env!("CARGO_BIN_EXE_pg_spd_service_file");
     for invalid in ["0", "513"] {
         let output = Command::new(binary)
             .arg("init")
@@ -135,7 +135,11 @@ impl Service {
     }
 
     fn with_capacity(max_clients: usize) -> io::Result<Self> {
-        Self::with_binary(max_clients, 0, Path::new(env!("CARGO_BIN_EXE_pg_spd_io")))
+        Self::with_binary(
+            max_clients,
+            0,
+            Path::new(env!("CARGO_BIN_EXE_pg_spd_service_file")),
+        )
     }
 
     fn with_binary(max_clients: usize, profile_every: u32, binary: &Path) -> io::Result<Self> {
@@ -328,7 +332,7 @@ fn configured_capacity_admits_idle_clients_and_reuses_released_slots() -> io::Re
     drop(idle.pop());
     service.client(21)?.ping()?;
     for value in ["0", "129", "invalid"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pg_spd_io"))
+        let output = Command::new(env!("CARGO_BIN_EXE_pg_spd_service_file"))
             .arg("serve")
             .arg(&service.store)
             .arg(&service.ipc)

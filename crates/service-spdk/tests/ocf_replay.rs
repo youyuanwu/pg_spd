@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pg_spd_spdk::{APP_MEM_MIB, cache_device};
+use pg_spd_service_spdk::{APP_MEM_MIB, cache_device};
 use serde_json::{Value, json};
 use spdk_io::{Bdev, DmaBuf, SpdkApp};
 

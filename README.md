@@ -14,6 +14,19 @@ disposable cluster. See the [documentation index](docs/README.md) for
 [architecture](docs/architecture/overview.md), [service setup and restrictions](docs/service/README.md),
 [running benchmarks](docs/benchmarks/README.md) and [performance results](docs/benchmarks/results.md).
 
+## Extension and services
+
+| Directory | Cargo package | Runs as |
+| --- | --- | --- |
+| [extension](crates/extension) | `pg_spd` | PostgreSQL extension, loaded inside the server |
+| [service-file](crates/service-file) | `pg_spd_service_file` | Standalone file service |
+| [service-spdk](crates/service-spdk) | `pg_spd_service_spdk` | Standalone SPDK Blobstore service |
+
+Each service executable has the same name as its package. The SPDK service
+reuses the service runtime in `pg_spd_service_file`; it does not start a
+second process. Both services use the [storage engine](crates/storage) and
+communicate with the extension over the [IPC protocol](crates/protocol).
+
 ## Setup
 
 Use the rustup-managed tools rather than a different system Cargo:
@@ -41,7 +54,7 @@ the bindings or require the native SPDK SDK.
 
 All project crates share the [root workspace](Cargo.toml) and [lockfile](Cargo.lock).
 Declare dependency versions and paths in `[workspace.dependencies]` and inherit
-them with `workspace = true` in each crate. Use `-p pg_spd_spdk` to select the
+them with `workspace = true` in each crate. Use `-p pg_spd_service_spdk` to select the
 SPDK crate, or `--workspace` to include it alongside the default members.
 
 Both storage executables have an optional [OpenTelemetry exporter](docs/service/telemetry.md#opentelemetry).

@@ -7,10 +7,10 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-use pg_spd_io::{
+use pg_spd_protocol::shm;
+use pg_spd_service_file::{
     DEFAULT_STORE_MIB, Server, ServerOptions, file_runtime, profile::Profile, store_options,
 };
-use pg_spd_protocol::shm;
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("pg_spd_io: {error}");
+            eprintln!("pg_spd_service_file: {error}");
             ExitCode::FAILURE
         }
     }
@@ -27,7 +27,7 @@ fn main() -> ExitCode {
 fn start() -> io::Result<()> {
     #[cfg(feature = "telemetry")]
     let _telemetry = if env::args_os().nth(1).is_some_and(|arg| arg == "serve") {
-        pg_spd_io::telemetry::Telemetry::start("pg_spd_io")?
+        pg_spd_service_file::telemetry::Telemetry::start("pg_spd_service_file")?
     } else {
         None
     };
@@ -39,7 +39,7 @@ async fn run() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             ErrorKind::InvalidInput,
-            "usage: pg_spd_io init STORE CLUSTER_ID [--store-mib N] | pg_spd_io serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--scoped-growth-sync] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
+            "usage: pg_spd_service_file init STORE CLUSTER_ID [--store-mib N] | pg_spd_service_file serve STORE IPC_DIR CLUSTER_ID [--store-mib N] [--max-clients N] [--growth-reads] [--scoped-growth-sync] [--profile-every N --profile-output NEW_FILE [--trace-reads] [--capture-requests NEW_FILE]] (1..512 MiB, default 64; 64 journal records/MiB; 1..128 clients, default 8; profiling 1..1000000, initially disabled; 8 KiB pages)",
         )
     };
     let command = args.next().ok_or_else(usage)?;
@@ -112,7 +112,7 @@ async fn run() -> io::Result<()> {
     match ipc_directory {
         None => {
             PageStore::initialize(backend, config).await?;
-            println!("pg_spd_io: initialized cluster {cluster_id}");
+            println!("pg_spd_service_file: initialized cluster {cluster_id}");
             Ok(())
         }
         Some(ipc_directory) => {
@@ -162,7 +162,7 @@ async fn run() -> io::Result<()> {
                 server = server.with_profile(profile.clone());
             }
             println!(
-                "pg_spd_io: shared-memory service ready {} (max_clients={})",
+                "pg_spd_service_file: shared-memory service ready {} (max_clients={})",
                 ipc_directory.display(),
                 options.max_clients,
             );
@@ -185,7 +185,7 @@ async fn run() -> io::Result<()> {
                 if let Err(error) = serde_json::to_writer_pretty(&mut output, &report) {
                     if let Err(service_error) = &outcome {
                         eprintln!(
-                            "pg_spd_io: service failed before profile output: {service_error}"
+                            "pg_spd_service_file: service failed before profile output: {service_error}"
                         );
                     }
                     return Err(io::Error::other(error));

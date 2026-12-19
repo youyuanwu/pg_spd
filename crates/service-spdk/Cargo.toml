@@ -1,5 +1,6 @@
 [package]
-name = "pg_spd_spdk"
+name = "pg_spd_service_spdk"
+description = "Standalone SPDK Blobstore page-store service."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +11,7 @@ publish = false
 
 [features]
 ocf = []
-telemetry = ["pg_spd_io/telemetry", "dep:tracing"]
+telemetry = ["pg_spd_service_file/telemetry", "dep:tracing"]
 
 [[test]]
 name = "ocf_replay"
@@ -18,8 +19,8 @@ required-features = ["ocf"]
 
 [dependencies]
 libc.workspace = true
-pg_spd_io.workspace = true
 pg_spd_protocol = { workspace = true, default-features = true }
+pg_spd_service_file.workspace = true
 pg_spd_storage.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
