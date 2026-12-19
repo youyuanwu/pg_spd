@@ -10,7 +10,7 @@ and build the optional binary. Use existing private mode-0700 directories on
 a filesystem supporting direct I/O (tested on ext4). For example:
 
 ```sh
-cargo build -j 2 --locked -p pg_spd_service_spdk --bin pg_spd_service_spdk
+cargo build --locked -p pg_spd_service_spdk --bin pg_spd_service_spdk
 service="${CARGO_TARGET_DIR:-target}/debug/pg_spd_service_spdk"
 root=$(mktemp -d /var/tmp/pg-spd-demo.XXXXXX)
 install -d -m 700 "$root/store" "$root/ipc"
@@ -44,7 +44,7 @@ RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
 in its plain mode: the pinned module's request pools initialize at startup
 and failed to initialize with 512 MiB on the test VM. The normal, non-OCF
 build retains its 512 MiB setting. See the [cache comparison](../investigations/spdk-page-cache.md#write-through-ocf-with-postgresql-unchanged).
-`cargo test --locked -p pg_spd_service_spdk --features ocf --test blob_reopen`
+`cargo test --locked -p pg_spd_service_spdk --features ocf --test blob_reopen -- --test-threads=1`
 formats the plain core and reopens through a fresh cache, including injection
 of a failed flush below OCF. PostgreSQL WAL recovery and crashes on either
 side of the checkpoint barrier were also tested with `serve --ocf-wt`.
@@ -158,21 +158,23 @@ file service, with a [read-specific report](../benchmarks/profiling.md#optional-
 
 ## PostgreSQL recovery test
 
-To run the PostgreSQL lifecycle/WAL recovery case with the installed extension
-and repo-local PG19, use the absolute path of the binary just built:
+To run all PostgreSQL service scenarios as in CI, use the extension installed
+against the pinned PG19 build with injection points and the absolute path of
+the SPDK binary just built:
 
 ```sh
 TMPDIR=/var/tmp PG_SPD_TEST_SPDK_SERVICE="$(realpath "$service")" \
-  cargo test --locked -p pg_spd_e2e --test smgr \
-  ipc_wait::service_backed_relations_preserve_lifecycle_and_wal_recovery -- --exact
+  cargo test --locked -p pg_spd_e2e --test smgr ipc_wait:: \
+    -- --include-ignored --skip ipc_wait::service_child --test-threads=1
 ```
 
-Without this environment variable the E2E fixture still starts the file
-service. The recovery case checks cold reads, externally stored forks, checksum
+Without `PG_SPD_TEST_SPDK_SERVICE` the same command exercises the file service.
+`service_child` is the file-service subprocess entry point, not a scenario.
+The suite covers client lifetime, cancellation, worker reads, truncation,
+and checkpoint failures before and after the storage barrier. The lifecycle
+case checks cold reads, externally stored forks, checksum
 failure on an intentionally damaged page, crash/WAL replay, and rejection of
-a replacement service. The ignored `buffered_checkpoint_recovery_on_either_side_of_barrier`
-case additionally needs a PostgreSQL installation and extension built with the
-matching checkpoint callback and injection points (`PG_SPD_TEST_PG_CONFIG`).
+a replacement service.
 Both sides of that checkpoint test passed on a private ext4 AIO image. This is
 not a hardware power-loss test.
 
@@ -201,7 +203,7 @@ export LD_LIBRARY_PATH="$sdk/opt/spdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 From the repository root, run:
 
 ```sh
-cargo test -j 2 --locked -p pg_spd_service_spdk --test blob_reopen
+cargo test --locked -p pg_spd_service_spdk --test blob_reopen -- --test-threads=1
 ```
 
 This runs the same exact byte-I/O and page-store contract cases as the POSIX

@@ -1,14 +1,16 @@
 set shell := ["bash", "-cu"]
 
 export PGRX_HOME := env_var_or_default("PGRX_HOME", justfile_directory() / ".pgrx")
-export CARGO_BUILD_JOBS := env_var_or_default("CARGO_BUILD_JOBS", "2")
 
 pg_config := PGRX_HOME / "pg19/bin/pg_config"
+pg_jobs := num_cpus()
 
 default:
     @just --list
 
-init:
+init: pg-build pgrx-init
+
+pg-build:
     #!/usr/bin/env bash
     set -euo pipefail
     source_dir="{{justfile_directory()}}/postgres"
@@ -27,11 +29,13 @@ init:
     "$source_dir/configure" --prefix="$prefix" \
         --enable-cassert --enable-debug --enable-depend --enable-injection-points \
         --enable-pg-spd --without-icu --without-readline
-    make -j "$CARGO_BUILD_JOBS"
+    make -j "{{pg_jobs}}"
     make install
-    make -C src/test/modules/injection_points -j "$CARGO_BUILD_JOBS" install
+    make -C src/test/modules/injection_points -j "{{pg_jobs}}" install
     git -C "$source_dir" rev-parse HEAD > "$prefix/source-revision"
-    cargo pgrx init --pg19 "$prefix/bin/pg_config"
+
+pgrx-init:
+    cargo pgrx init --pg19 "{{pg_config}}"
 
 build:
     cargo pgrx package --package pg_spd --pg-config "{{pg_config}}"
@@ -94,7 +98,7 @@ storage-test:
     cargo test --package pg_spd_protocol --package pg_spd_storage --package pg_spd_service_file --locked
 
 smgr-test: install
-    PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
+    PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked -- --test-threads=1
 
 bench-build:
     cargo build --package pg_spd_bench --package pg_spd_service_file --locked

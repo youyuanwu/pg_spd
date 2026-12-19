@@ -41,8 +41,8 @@ just --version
 Install the matching CLI and task runner if absent or using a different version:
 
 ```sh
-cargo install cargo-pgrx --version 0.20.1 --locked --jobs 2
-cargo install just --locked --jobs 2
+cargo install cargo-pgrx --version 0.20.1 --locked
+cargo install just --locked
 ```
 
 The [rust-spdk-io](./rust-spdk-io) submodule pins the Rust bindings for the
@@ -80,8 +80,9 @@ just init
 installs it under `.pgrx/pg19`, and registers its `pg_config` with pgrx. Unlike
 `pg_transport`'s shared default, this project defaults to a repo-local
 `PGRX_HOME` so its custom PG19 build does not replace another project's server.
-An explicit `PGRX_HOME` overrides that location. Build concurrency defaults to
-two jobs; set `CARGO_BUILD_JOBS=1` for a smaller machine.
+An explicit `PGRX_HOME` overrides that location. Cargo uses its default build
+parallelism. PostgreSQL builds use the available CPU count; run
+`just pg_jobs=1 init` to limit the C build on a smaller machine.
 Automatic C-header dependency tracking is enabled; older build directories
 without it are cleaned once before rebuilding to avoid stale objects.
 
@@ -92,6 +93,29 @@ The development build enables PostgreSQL injection points and installs its
 `injection_points` test module for deterministic read-failure/waiter tests.
 
 ## Build and validate
+
+[GitHub Actions CI](.github/workflows/ci.yml) runs on Ubuntu 24.04 for pull
+requests, pushes to `main`, and manual runs. Two native builds run in parallel:
+
+- **Build PostgreSQL 19** runs `just pg-build` and uploads the installed fork
+  and injection points as the `pg19` artifact.
+- **Package SPDK with OCF** builds the pinned SDK and uploads its `.deb` as
+  the `spdk-deb` artifact.
+
+Both builds use Mozilla's `sccache` action with the GitHub Actions cache
+backend. Compiler inputs determine which objects can be reused across revisions.
+
+Both artifacts are available for seven days. A third job installs the SDK,
+checks the PostgreSQL revision and runs `just pgrx-init` to register the
+prebuilt server. It runs `just check` and the remaining file-service E2E
+cases, then lints and tests the native SPDK service and runs the
+[same service E2E suite against SPDK](docs/service/spdk.md#postgresql-recovery-test).
+Both backends exercise worker reads and [checkpoint crash recovery](docs/investigations/checkpoint-writes.md).
+CI uses Rust's default test parallelism except for PostgreSQL E2E and native
+SPDK tests, which run one test at a time in the same job. No physical NVMe
+device or hugepages are required.
+
+To run the default workspace checks locally after `just init`:
 
 ```sh
 just check
@@ -151,7 +175,7 @@ To run the lifecycle test directly after `just install`:
 
 ```sh
 PG_SPD_TEST_PG_CONFIG="$PWD/.pgrx/pg19/bin/pg_config" \
-    cargo test --package pg_spd_e2e --test smgr --locked
+    cargo test --package pg_spd_e2e --test smgr --locked -- --test-threads=1
 ```
 
 `PG_SPD_TEST_PG_CONFIG` selects the patched server installation; otherwise the
