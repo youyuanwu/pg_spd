@@ -194,7 +194,9 @@ or page reconstruction from WAL during ordinary reads.
   pgrx 0.20.1 and enables its PG19 feature. Compilation, routing, and recovery
   checks have been validated against this source. Rust uses the generated
   callback-table layout and signatures. Rust assertions and the build script
-  require `PG_SPD_SMGR_API_VERSION == 4`; there is no extension-side C shim.
+  require `PG_SPD_SMGR_API_VERSION == 4` and the build script checks that
+  [pg_spd support](postgresql-smgr-api.md#build-switch) is enabled in the
+  installed headers; there is no extension-side C shim.
   Wait sets use RAII, unlink uses `PgTryBuilder`, and injection-point calls are
   gated on the installed PostgreSQL build configuration.
   PostgreSQL errors crossing into Rust use pgrx's FFI error guard.

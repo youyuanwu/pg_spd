@@ -26,7 +26,7 @@ init:
     cd "$build_dir"
     "$source_dir/configure" --prefix="$prefix" \
         --enable-cassert --enable-debug --enable-depend --enable-injection-points \
-        --without-icu --without-readline
+        --enable-pg-spd --without-icu --without-readline
     make -j "$CARGO_BUILD_JOBS"
     make install
     make -C src/test/modules/injection_points -j "$CARGO_BUILD_JOBS" install

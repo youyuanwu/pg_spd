@@ -53,7 +53,9 @@ Neon-inspired callback-registration patch and a synchronous AIO completion
 helper. API version 4 adds [worker-owned external reads](docs/service/README.md#worker-reads)
 and retains the version 3 change avoiding storage existence probes during post-commit
 buffer invalidation, so service loss can be reported safely by unlink.
-The stable branch is unchanged.
+The stable branch is unchanged. The fork also defaults to upstream behavior:
+`just init` opts in with `--enable-pg-spd` (`-Dpg_spd=true` for Meson).
+The extension requires the [enabled server and matching headers](docs/architecture/postgresql-smgr-api.md#build-switch).
 Rebuild after changing the submodule or its headers:
 
 ```sh

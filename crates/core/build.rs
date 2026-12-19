@@ -27,6 +27,12 @@ fn main() {
     let smgr = headers.join("storage/smgr.h");
     let pg_config = headers.join("pg_config.h");
     let sync = headers.join("storage/sync.h");
+    println!("cargo:rerun-if-changed={}", pg_config.display());
+    let config = std::fs::read_to_string(pg_config).expect("could not read pg_config.h");
+    assert!(
+        defines(&config, "USE_PG_SPD", "1"),
+        "pg_spd requires PostgreSQL built with --enable-pg-spd; run just init",
+    );
     println!("cargo:rerun-if-changed={}", sync.display());
     if defines(
         &std::fs::read_to_string(sync).expect("could not read sync.h"),
@@ -36,7 +42,6 @@ fn main() {
         println!("cargo:rustc-cfg=pg_spd_checkpoint_sync");
     }
     println!("cargo:rerun-if-changed={}", smgr.display());
-    println!("cargo:rerun-if-changed={}", pg_config.display());
     assert!(
         defines(
             &std::fs::read_to_string(smgr).expect("could not read smgr.h"),
@@ -45,11 +50,7 @@ fn main() {
         ),
         "pg_spd requires its patched PG19 smgr API; rebuild PostgreSQL with just init",
     );
-    if defines(
-        &std::fs::read_to_string(pg_config).expect("could not read pg_config.h"),
-        "USE_INJECTION_POINTS",
-        "1",
-    ) {
+    if defines(&config, "USE_INJECTION_POINTS", "1") {
         println!("cargo:rustc-cfg=pg_spd_injection_points");
     }
 }

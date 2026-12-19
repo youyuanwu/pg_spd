@@ -4,6 +4,36 @@ Project-specific documentation belongs in this root repository's `docs/`
 directory. Keep the PostgreSQL submodule's changes code-only; leave upstream
 documentation unchanged.
 
+## Build switch
+
+The fork defaults to upstream storage behavior. `just init` passes
+`--enable-pg-spd` to configure. For Meson use `-Dpg_spd=true`. Both set
+`USE_PG_SPD` in the installed `pg_config.h`, so the server, extension headers
+and pgrx bindings see the same API. Do not set it with a compiler flag or
+define it in an extension. Rebuild the server and reinstall the extension
+after changing the switch. It is independent of the runtime routing GUCs.
+
+Keep registration, checkpoint barriers, buffer invalidation and non-FD AIO
+under this one switch. With it off, the callback table is private to `smgr.c`,
+the extra operations and exported entry points are absent, and PostgreSQL
+uses the upstream buffer and worker paths. The Rust build checks `pg_config.h`
+first because the unpreprocessed storage headers contain the guarded API
+version even when the feature is disabled.
+
+When updating the fork, review `git -C postgres diff <upstream-base> HEAD`
+against the exact PG19 base. Keep one definition of the callback table and
+reuse upstream AIO staging. Regenerate `configure` and `src/include/pg_config.h.in`
+with the Autoconf version required by `configure.ac` when the option changes.
+Check both builds in separate directories:
+
+- **Off:** configure without `--enable-pg-spd`, build, and run
+  `make -C src/test/regress check-tests TESTS='test_setup create_table'`.
+  Verify that `smgrregister` is absent from the server and that building
+  the extension against this installation fails with the enable-switch hint.
+- **On:** run `just init`, `just install-release`, then
+  `PG_SPD_TEST_PG_CONFIG="$PWD/.pgrx/pg19/bin/pg_config" cargo test --locked --release -p pg_spd_e2e --test smgr -- --include-ignored --test-threads=1`
+  from the parent repository with its default `PGRX_HOME`.
+
 ## Callback registration and ownership
 
 The PostgreSQL development branch exposes `f_smgr` in
@@ -107,7 +137,7 @@ unlink-error handling followed by WAL cleanup.
 The development branch additionally exposes `pgaio_io_complete_readv_sync()` in
 [storage/aio.h](../../postgres/src/include/storage/aio.h) for completing an
 already-read result with `io_method=sync`, without storing an FD or using an I/O
-executor.
+method to issue another read.
 
 The caller sets the target and registers appropriate result callbacks, performs
 the synchronous read, and passes the result in the units expected by those
@@ -208,7 +238,8 @@ can support.
    file-descriptor-based AIO and completion callbacks. Therefore setting that
    GUC alone does not make an SPDK adapter work. The explicit synchronous bridge
    is now implemented and exercised by the md-backed spike: a distinct
-   `PGAIO_OP_READV_SYNC` completion-only operation has no FD or executor.
+   `PGAIO_OP_READV_SYNC` completion-only operation carries the supplied result
+   through ordinary synchronous staging without an FD or a second read.
    Synchronous reading precedes AIO staging; the resource owner still owns buffer
    I/O until the completion helper transfers pins and calls ordinary callbacks.
    This bridge requires `io_method=sync`. Service failures raise ERROR before staging;
