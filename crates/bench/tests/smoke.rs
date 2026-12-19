@@ -164,9 +164,10 @@ impl Drop for Run {
 }
 
 #[test]
-#[ignore = "requires installed patched PostgreSQL, extension, and pg_spd_io; run just bench-lifecycle-test"]
+#[ignore = "requires installed patched PostgreSQL, extension, and pg_spd_service_file; run just bench-lifecycle-test"]
 fn owned_success_setup_failure_and_interruption() -> Result<()> {
-    let service = Path::new(env!("CARGO_BIN_EXE_pg_spd_bench")).with_file_name("pg_spd_io");
+    let service =
+        Path::new(env!("CARGO_BIN_EXE_pg_spd_bench")).with_file_name("pg_spd_service_file");
     let mut success = Run::new("md,file-service", "1", &service, &[])?;
     ensure!(
         success.wait()?.success(),

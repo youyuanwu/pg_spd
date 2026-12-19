@@ -81,7 +81,7 @@ struct Cli {
     pg_config: Option<PathBuf>,
     #[arg(
         long,
-        help = "Service executable (default: pg_spd_io or pg_spd_spdk_io beside this runner)"
+        help = "Service executable (default: pg_spd_service_file or pg_spd_service_spdk beside this runner)"
     )]
     service: Option<PathBuf>,
     #[arg(
@@ -222,9 +222,9 @@ impl Cli {
             service: match self.service {
                 Some(service) => service,
                 None => env::current_exe()?.with_file_name(if spdk {
-                    "pg_spd_spdk_io"
+                    "pg_spd_service_spdk"
                 } else {
-                    "pg_spd_io"
+                    "pg_spd_service_file"
                 }),
             },
             output,
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn spdk_mode_selects_its_binary_and_rejects_file_only_options() -> Result<()> {
         let opts = parse(&["--modes", "md,spdk-service"])?;
-        assert!(opts.service.ends_with("pg_spd_spdk_io"));
+        assert!(opts.service.ends_with("pg_spd_service_spdk"));
         assert!(parse(&["--modes", "file-service,spdk-service"]).is_err());
         parse(&["--modes", "spdk-service", "--profile-io-every", "1"])?;
         Ok(())
@@ -836,7 +836,7 @@ mod tests {
             "--pg-config",
             "/custom pg/bin/pg_config",
             "--service",
-            "/custom pg/pg_spd_io",
+            "/custom pg/pg_spd_service_file",
             "--output",
             "/custom results/run",
             "--work-root",
@@ -864,7 +864,7 @@ mod tests {
             ]
         );
         assert_eq!(options.pg_config, Path::new("/custom pg/bin/pg_config"));
-        assert_eq!(options.service, Path::new("/custom pg/pg_spd_io"));
+        assert_eq!(options.service, Path::new("/custom pg/pg_spd_service_file"));
         assert_eq!(options.output, Path::new("/custom results/run"));
         assert_eq!(options.work_root, Path::new("/custom work"));
         assert_eq!(options.ipc_root.as_deref(), Some(Path::new("/custom ipc")));

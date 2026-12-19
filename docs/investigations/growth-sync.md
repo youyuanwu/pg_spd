@@ -133,7 +133,7 @@ the same release probe with one additional path:
 ```sh
 PG_SPD_BENCH_TEST_UPSTREAM_PG_CONFIG=/path/to/upstream/bin/pg_config \
 PG_SPD_BENCH_TEST_PG_CONFIG=/path/to/patched/bin/pg_config \
-PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_io" \
+PG_SPD_BENCH_TEST_SERVICE="$PWD/target/release/pg_spd_service_file" \
     cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
     checkpoint_writes::updates::compare_upstream_updates -- --exact --ignored --nocapture
 ```

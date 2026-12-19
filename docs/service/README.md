@@ -16,7 +16,7 @@ identifier **before initializing the store**.
 
 ## Service and client
 
-`pg_spd_io` serves the shared page store through
+`pg_spd_service_file` serves the shared page store through
 [iceoryx2 0.10.1 request/response](https://docs.rs/iceoryx2/0.10.1/iceoryx2/service/port_factory/request_response/index.html).
 It replaces the application's Unix-stream transport; there is no socket or
 gRPC fallback. iceoryx2 owns the shared-memory queues, loans, request/response
@@ -44,9 +44,9 @@ Create separate private storage and IPC directories:
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 install -d -m 700 "$PWD/.pgrx/io-demo/store" "$PWD/.pgrx/io-demo/ipc"
-cargo run --package pg_spd_io --locked -- \
+cargo run --package pg_spd_service_file --locked -- \
     init "$PWD/.pgrx/io-demo/store" 12345
-cargo run --package pg_spd_io --locked -- \
+cargo run --package pg_spd_service_file --locked -- \
     serve "$PWD/.pgrx/io-demo/store" "$PWD/.pgrx/io-demo/ipc" 12345 --max-clients 16
 ```
 

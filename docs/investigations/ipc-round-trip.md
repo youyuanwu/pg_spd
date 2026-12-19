@@ -21,7 +21,7 @@ to the candidate. Neither unmodified PostgreSQL nor the file service is needed.
 
 ```sh
 export PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG=/path/to/control/bin/pg_config
-export PG_SPD_BENCH_TEST_CONTROL_SERVICE=/path/to/control/pg_spd_spdk_io
+export PG_SPD_BENCH_TEST_CONTROL_SERVICE=/path/to/control/pg_spd_service_spdk
 taskset -c "$PG_SPD_BENCH_SERVER_CPUS" cargo test --release --locked \
   -p pg_spd_bench --bin pg_spd_bench spdk_comparison::ipc_round_trip \
   -- --exact --ignored --nocapture

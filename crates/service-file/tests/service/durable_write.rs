@@ -5,8 +5,11 @@ const PAGES: usize = 2048;
 
 fn measure(pages_per_request: usize, profile: bool) -> io::Result<Value> {
     let profile_every = u32::from(profile);
-    let mut service =
-        Service::with_binary(2, profile_every, Path::new(env!("CARGO_BIN_EXE_pg_spd_io")))?;
+    let mut service = Service::with_binary(
+        2,
+        profile_every,
+        Path::new(env!("CARGO_BIN_EXE_pg_spd_service_file")),
+    )?;
     let stat = Command::new("stat")
         .args(["-f", "--format=%T", "--"])
         .arg(&service.store)

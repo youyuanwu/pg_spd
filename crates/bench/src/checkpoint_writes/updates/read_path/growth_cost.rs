@@ -1,5 +1,5 @@
 use super::*;
-use pg_spd_io::profile::trace::TimedCalls;
+use pg_spd_service_file::profile::trace::TimedCalls;
 
 pub(super) fn summarize(
     spans: &[LifecycleSpan],

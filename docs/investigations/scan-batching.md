@@ -122,7 +122,7 @@ Separately, to isolate overlapping warm read RPCs from SQL, buffer hits and
 synchronized scans, run the opt-in fixed-work service diagnostic:
 
 ```sh
-cargo test --release --locked -p pg_spd_io --test service \
+cargo test --release --locked -p pg_spd_service_file --test service \
     read_overlap::fixed_work_16_page_reads -- --exact --ignored --nocapture
 ```
 
@@ -136,7 +136,7 @@ submitted-but-not-reaped reads. Case order reverses on alternate repetitions.
 This tests overlapping **independent clients**, not PostgreSQL async scans.
 
 To compare two service builds, set `PG_SPD_COMPARE_SERVICE` to the absolute
-path to a second optimized `pg_spd_io` executable and run the same command.
+path to a second optimized `pg_spd_service_file` executable and run the same command.
 Both builds need the read timing fields from service profile schema 3 or later. The test pairs the executables in
 each cell and reverses their order on the middle repetition. Rows identify
 the executable and include sampled read counts and nanosecond totals for

@@ -97,7 +97,7 @@ The service defaults are unchanged:
 | File page workers | 2, plus one housekeeping slot |
 | Payload per request | 256 KiB |
 
-Limits come from the [service defaults](../../crates/io/src/lib.rs) and
+Limits come from the [service defaults](../../crates/service-file/src/lib.rs) and
 [transport contract](../service/README.md). Drop/truncate does not reclaim the
 physical allocation or journal budget. Repeatedly initializing pgbench tables
 in the same store is not a valid reset strategy.

@@ -21,4 +21,4 @@ signal-hook.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
-pg_spd_io.workspace = true
+pg_spd_service_file.workspace = true

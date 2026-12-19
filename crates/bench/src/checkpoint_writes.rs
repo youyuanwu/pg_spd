@@ -1,5 +1,5 @@
 use super::*;
-use pg_spd_io::ReactorIpc;
+use pg_spd_service_file::ReactorIpc;
 use postgres::Client;
 
 mod updates;
@@ -262,7 +262,7 @@ fn measure(
         return Ok(row);
     }
     let report: Value = serde_json::from_slice(&fs::read(output.join("service-profile.json"))?)?;
-    let trace: pg_spd_io::profile::trace::ReadTrace =
+    let trace: pg_spd_service_file::profile::trace::ReadTrace =
         serde_json::from_value(report["read_trace"].clone())?;
     let wire_syncs = trace
         .lifecycle

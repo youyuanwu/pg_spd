@@ -84,7 +84,9 @@ impl Capture {
 
     pub(crate) fn reply(&self, h: Header, delivered: bool) {
         let Ok(mut s) = self.0.lock() else {
-            eprintln!("pg_spd_io: request capture mutex poisoned; capture cannot be saved");
+            eprintln!(
+                "pg_spd_service_file: request capture mutex poisoned; capture cannot be saved"
+            );
             return;
         };
         if let Some(slot) = s.pending.remove(&(h.client_id, h.request_id)) {

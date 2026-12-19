@@ -15,7 +15,7 @@ heap-scan comparisons with isolated PostgreSQL/service fixtures,
 raw transaction logs, JSON/CSV results, and failure/interruption cleanup.
 It is a smoke harness, not a published performance result. The fixed-work
 write and upstream comparisons are separate, opt-in test commands.
-`--modes spdk-service --service /path/to/pg_spd_spdk_io` selects
+`--modes spdk-service --service /path/to/pg_spd_service_spdk` selects
 the release file-backed SPDK service. Run it separately from `file-service`;
 it does not implement file-worker profiling. In the normal CLI, `md` uses the
 same PostgreSQL installation as the other selected modes, not a separate

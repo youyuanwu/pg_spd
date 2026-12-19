@@ -21,7 +21,7 @@ cargo test --release --locked -p pg_spd_bench --bin pg_spd_bench \
 # Substitute the capture directory printed by the first command.
 PG_SPD_REPLAY_INPUT="<capture-directory>/buffered-4-1/replay-input.json" \
 PG_SPD_REPLAY_OUTPUT="$PGRX_HOME/bench-results/transport-replay" \
-TMPDIR="$PGRX_HOME" cargo test --release --locked -p pg_spd_io --lib \
+TMPDIR="$PGRX_HOME" cargo test --release --locked -p pg_spd_service_file --lib \
     coordinator::replay::compare_transports -- --exact --ignored --nocapture
 ```
 
@@ -87,11 +87,11 @@ or replaying any I/O:
 
 ```sh
 PG_SPD_REPLAY_INPUT="<capture-directory>/buffered-4-1/replay-input.json" \
-    cargo test --locked -p pg_spd_io --lib \
+    cargo test --locked -p pg_spd_service_file --lib \
     coordinator::replay::overlap::analyze_admissions -- --exact --ignored --nocapture
 ```
 
-The [diagnostic](../../crates/io/src/coordinator/replay/overlap.rs) uses the
+The [diagnostic](../../crates/service-file/src/coordinator/replay/overlap.rs) uses the
 validated replay plan but counts **original admissions**, not replay batches
 or request pairs. It excludes setup, non-page arrivals and the synthetic
 final `Sync`. Each read or overwrite is compared with **all** earlier

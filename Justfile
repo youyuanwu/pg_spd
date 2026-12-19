@@ -91,16 +91,16 @@ test:
     cargo pgrx test pg19 --package pg_spd --cargo=--locked
 
 storage-test:
-    cargo test --package pg_spd_protocol --package pg_spd_storage --package pg_spd_io --locked
+    cargo test --package pg_spd_protocol --package pg_spd_storage --package pg_spd_service_file --locked
 
 smgr-test: install
     PG_SPD_TEST_PG_CONFIG="{{pg_config}}" cargo test --package pg_spd_e2e --test smgr --locked
 
 bench-build:
-    cargo build --package pg_spd_bench --package pg_spd_io --locked
+    cargo build --package pg_spd_bench --package pg_spd_service_file --locked
 
 bench-release-build:
-    cargo build --release --package pg_spd_bench --package pg_spd_io --locked
+    cargo build --release --package pg_spd_bench --package pg_spd_service_file --locked
 
 bench-test:
     cargo test --package pg_spd_bench --locked

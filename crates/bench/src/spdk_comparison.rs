@@ -1,5 +1,5 @@
 use super::*;
-use pg_spd_io::ReactorIpc::{Poll, PollYield, Threaded};
+use pg_spd_service_file::ReactorIpc::{Poll, PollYield, Threaded};
 use std::collections::BTreeSet;
 
 fn path_var(name: &str) -> Result<PathBuf> {
@@ -698,11 +698,11 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 f.direct_data = option == PgDirect;
                 f.spdk_depth = depth.map(|n| {
                     if queued {
-                        pg_spd_io::ReactorDepth::QueuedWrites
+                        pg_spd_service_file::ReactorDepth::QueuedWrites
                     } else if buffered {
-                        pg_spd_io::ReactorDepth::Pages(n)
+                        pg_spd_service_file::ReactorDepth::Pages(n)
                     } else {
-                        pg_spd_io::ReactorDepth::Reads(n)
+                        pg_spd_service_file::ReactorDepth::Reads(n)
                     }
                 });
                 f.ipc_mode = ipc_mode;

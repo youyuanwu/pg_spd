@@ -128,7 +128,7 @@ pub fn with_reactor_service(
         .join()
         .map_err(|_| io::Error::other("reactor IPC thread panicked"))?;
     if let Err(e) = &frontend {
-        eprintln!("pg_spd_spdk_io: IPC thread: {e}");
+        eprintln!("pg_spd_service_spdk: IPC thread: {e}");
     }
     outcome.and(frontend)
 }
@@ -160,7 +160,7 @@ impl Frontend {
             .ipc_mode
             .bind(&self.ipc, self.max_clients, self.submit.max_capacity())?;
         println!(
-            "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
+            "pg_spd_service_spdk: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
             self.ipc.display(),
             self.max_clients,
             self.ipc_mode != ReactorIpc::Threaded,
@@ -181,7 +181,7 @@ impl Frontend {
         .await;
         let cleanup = server.cleanup_dead_nodes();
         if let Err(e) = &cleanup {
-            eprintln!("pg_spd_spdk_io: final IPC cleanup: {e}");
+            eprintln!("pg_spd_service_spdk: final IPC cleanup: {e}");
         }
         outcome.and(cleanup)
     }
@@ -379,7 +379,7 @@ async fn queued_reply(
                     if !fenced() {
                         return Err(error);
                     }
-                    eprintln!("pg_spd_spdk_io: queued write failed; storage fenced: {error}");
+                    eprintln!("pg_spd_service_spdk: queued write failed; storage fenced: {error}");
                 }
                 return sent.map(|()| None);
             }
@@ -473,7 +473,7 @@ async fn receive(
             let frame = match decode_message(request.payload()) {
                 Ok(frame) => frame,
                 Err(error) => {
-                    eprintln!("pg_spd_spdk_io: invalid shared-memory request: {error}");
+                    eprintln!("pg_spd_service_spdk: invalid shared-memory request: {error}");
                     continue;
                 }
             };
@@ -573,7 +573,7 @@ fn respond(
     #[cfg(feature = "telemetry")]
     request.finish(reply.header.status, result.is_ok());
     if let Err(e) = result {
-        eprintln!("pg_spd_spdk_io: completion not delivered: {e}");
+        eprintln!("pg_spd_service_spdk: completion not delivered: {e}");
         return false;
     }
     true

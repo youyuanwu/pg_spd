@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pg_spd_spdk::{APP_MEM_MIB, Mount, SpdkBackend, cache_device, with_bdev};
+use pg_spd_service_spdk::{APP_MEM_MIB, Mount, SpdkBackend, cache_device, with_bdev};
 use pg_spd_storage::{
     ObjectId, SharedIoBackend, StorageBackendOps,
     store::{Fork, PageStore, RelationId, StoreConfig},
