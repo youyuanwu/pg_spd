@@ -139,6 +139,15 @@ impl Service {
     }
 
     fn with_binary(max_clients: usize, profile_every: u32, binary: &Path) -> io::Result<Self> {
+        Self::with_args(max_clients, profile_every, binary, &[])
+    }
+
+    fn with_args(
+        max_clients: usize,
+        profile_every: u32,
+        binary: &Path,
+        args: &[&str],
+    ) -> io::Result<Self> {
         let directory = TestDirectory::new()?;
         let ipc = directory.ipc().to_path_buf();
         let store = support::private_dir(directory.path(), "store")?;
@@ -160,7 +169,9 @@ impl Service {
             directory,
             max_clients,
         };
-        service.start(profile_every)?;
+        service.start_with(profile_every, |command| {
+            command.args(args);
+        })?;
         Ok(service)
     }
 
@@ -182,12 +193,12 @@ impl Service {
                 command.env_remove(name);
             }
         }
-        configure(&mut command);
         command
             .arg("serve")
             .arg(&self.store)
             .arg(&self.ipc)
             .arg(IDENTITY.cluster_id.to_string());
+        configure(&mut command);
         if profile_every != 0 {
             command
                 .arg("--profile-every")

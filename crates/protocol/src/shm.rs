@@ -140,7 +140,7 @@ type OwnerMonitoring = <ipc::Service as iceoryx2::service::Service>::Monitoring;
 type CalMonitor = <OwnerMonitoring as Monitoring>::Monitor;
 pub type Request = ActiveRequest<ipc::Service, [u8], RequestTarget, [u8], ()>;
 pub type Pending = PendingResponse<ipc::Service, [u8], RequestTarget, [u8], ()>;
-type Response = iceoryx2::response::Response<ipc::Service, [u8], ()>;
+pub(crate) type Response = iceoryx2::response::Response<ipc::Service, [u8], ()>;
 
 struct OwnerMonitor {
     cal: CalMonitor,
@@ -450,22 +450,30 @@ pub struct Server {
 
 impl Server {
     pub fn create(root: impl AsRef<Path>, max_clients: usize) -> io::Result<Self> {
-        Self::create_inner(root.as_ref(), max_clients, false)
+        Self::create_with_depth(root, max_clients, 1, false)
     }
 
     /// The owner must poll requests for this port's entire lifetime, even when idle.
     pub fn create_polled(root: impl AsRef<Path>, max_clients: usize) -> io::Result<Self> {
-        Self::create_inner(root.as_ref(), max_clients, true)
+        Self::create_with_depth(root, max_clients, 1, true)
     }
 
-    fn create_inner(root: &Path, max_clients: usize, polled: bool) -> io::Result<Self> {
+    /// Reserve one response per pending read, plus one for the sending owner.
+    /// A polled owner must drive receive even when no event has arrived.
+    pub fn create_with_depth(
+        root: impl AsRef<Path>,
+        max_clients: usize,
+        depth: usize,
+        polled: bool,
+    ) -> io::Result<Self> {
+        validate_depth(depth)?;
         if !(1..=MAX_CLIENTS).contains(&max_clients) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "invalid IPC client limit",
             ));
         }
-        let endpoint = Endpoint::new(root)?;
+        let endpoint = Endpoint::new(root.as_ref())?;
         let wake = endpoint.wake(true, max_clients, "storage-owner")?;
         let name = service_name("pg_spd/requests")?;
         let service = endpoint
@@ -479,13 +487,15 @@ impl Server {
             .max_servers(1)
             .max_clients(max_clients)
             .max_nodes(max_clients + 2)
-            .max_active_requests_per_client(1)
+            .max_active_requests_per_client(depth)
             .max_loaned_requests(1)
             .max_response_buffer_size(1)
             .max_borrowed_responses_per_pending_response(1)
             .open_or_create()
             .map_err(|error| ipc_error("create IPC request service", error))?;
-        if service.static_config().max_clients() != max_clients {
+        if service.static_config().max_clients() != max_clients
+            || service.static_config().max_active_requests_per_client() != depth
+        {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "existing IPC client capacity differs; stop all users and select a fresh IPC directory",
@@ -501,8 +511,7 @@ impl Server {
             .initial_max_slice_len(MAX_MESSAGE_BYTES)
             .allocation_strategy(AllocationStrategy::Static)
             .max_loaned_responses_per_request(1)
-            // One owner loans one reply; each client retains one completion.
-            .override_response_preallocation(move |required| required.min(max_clients + 1))
+            .override_response_preallocation(move |required| required.min(max_clients * depth + 1))
             .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
             .create()
             .map_err(|error| ipc_error("create IPC server", error))?;
@@ -610,6 +619,22 @@ impl ReadBackoff {
     }
 }
 
+fn validate_depth(depth: usize) -> io::Result<()> {
+    if !matches!(depth, 1 | 2 | 4) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "IPC depth must be 1, 2 or 4",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct PendingRead {
+    pub header: Header,
+    pub deadline: Instant,
+    pending: Pending,
+}
+
 pub struct Client {
     port: ClientPort,
     factory: Factory,
@@ -630,7 +655,12 @@ impl Client {
     }
 
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
-        Self::register(&ClientNode::new(root)?, None)
+        Self::register(&ClientNode::new(root)?, None, None)
+    }
+
+    pub(crate) fn open_read_pipeline(root: impl AsRef<Path>, depth: usize) -> io::Result<Self> {
+        validate_depth(depth)?;
+        Self::register(&ClientNode::new(root)?, Some(depth), None)
     }
 
     pub fn open_with_node(node: &ClientNode) -> io::Result<Self> {
@@ -655,14 +685,15 @@ impl Client {
                 .map(|value| &mut value.namespace_validation),
             || node.validate(),
         )?;
-        Self::register(node, timings)
+        Self::register(node, None, timings)
     }
 
     fn register(
         node: &ClientNode,
+        read_depth: Option<usize>,
         mut timings: Option<&mut ConnectionTimings>,
     ) -> io::Result<Self> {
-        match Self::open_registered(node, timings.as_deref_mut()) {
+        match Self::open_registered(node, read_depth, timings.as_deref_mut()) {
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
                 // Retry only resource admission, before sending any request.
                 timed(
@@ -671,7 +702,7 @@ impl Client {
                         .map(|value| &mut value.admission_cleanup),
                     || cleanup_node(&node.endpoint.node),
                 )?;
-                Self::open_registered(node, timings)
+                Self::open_registered(node, read_depth, timings)
             }
             result => result,
         }
@@ -679,9 +710,15 @@ impl Client {
 
     fn open_registered(
         node: &ClientNode,
+        read_depth: Option<usize>,
         mut timings: Option<&mut ConnectionTimings>,
     ) -> io::Result<Self> {
         let endpoint = &node.endpoint;
+        // A pipeline can send only Hello and Read, both header-only.
+        let (depth, request_bytes) = match read_depth {
+            Some(depth) => (depth, MAX_HEADER_BYTES),
+            None => (1, MAX_MESSAGE_BYTES),
+        };
         let factory = timed(
             timings
                 .as_deref_mut()
@@ -698,7 +735,7 @@ impl Client {
                     .enable_fire_and_forget_requests(false)
                     .max_servers(1)
                     .max_clients(1)
-                    .max_active_requests_per_client(1)
+                    .max_active_requests_per_client(depth)
                     .max_loaned_requests(1)
                     .max_response_buffer_size(1)
                     .max_borrowed_responses_per_pending_response(1)
@@ -747,9 +784,9 @@ impl Client {
             || {
                 factory
                     .client_builder()
-                    .initial_max_slice_len(MAX_MESSAGE_BYTES)
+                    .initial_max_slice_len(request_bytes)
                     .allocation_strategy(AllocationStrategy::Static)
-                    .max_active_requests(1)
+                    .max_active_requests(depth)
                     .set_backpressure_handler(|_| BackpressureAction::DiscardDataAndFail)
                     .create()
                     .map_err(|error| {
@@ -901,15 +938,14 @@ impl Client {
         result.map(|(_, value)| value)
     }
 
-    fn exchange_inner<T>(
+    fn submit(
         &self,
         header: Header,
         payload: &[u8],
         deadline: Instant,
         wait: &mut impl Wait,
         mut timings: Option<&mut ExchangeTimings>,
-        consume: impl FnOnce(Header, &[u8], Option<&mut Duration>) -> T,
-    ) -> io::Result<(crate::Status, T)> {
+    ) -> io::Result<(Pending, Instant)> {
         wait.check_interrupts()?;
         remaining(deadline)?;
         timed(
@@ -924,7 +960,7 @@ impl Client {
             || encode_header(header, payload, &mut encoded),
         )?;
         // This bound belongs to this submission only. Never reuse liveness across requests.
-        let mut first_recheck = Some(Instant::now() + WAKE_INTERVAL);
+        let first_recheck = Instant::now() + WAKE_INTERVAL;
         self.check_server(timings.as_deref_mut().map(|t| &mut t.pre_send))?;
         let mut request = timed(
             timings.as_deref_mut().map(|value| &mut value.request_loan),
@@ -962,16 +998,82 @@ impl Client {
                 "request has no storage owner",
             ));
         }
+        if self.read_poll.is_none() || header.operation != crate::Operation::Read {
+            timed(timings.map(|value| &mut value.notification), || {
+                self.wake.notify("storage-owner")
+            })?;
+        }
+        Ok((pending, first_recheck))
+    }
+
+    pub(crate) fn submit_read(&self, header: Header, deadline: Instant) -> io::Result<PendingRead> {
+        let (pending, _) = self.submit(header, &[], deadline, &mut EventWait, None)?;
+        Ok(PendingRead {
+            header,
+            deadline,
+            pending,
+        })
+    }
+
+    pub(crate) fn next_read(
+        &self,
+        reads: &[PendingRead],
+        block: bool,
+    ) -> io::Result<Option<(usize, Response)>> {
+        // Submission order is deadline order. A younger completion must not
+        // keep an older stalled read alive.
+        let deadline = reads[0].deadline;
+        loop {
+            remaining(deadline)?;
+            // All response channels share one listener. Drain before scanning
+            // every channel, never between candidates or just before sleeping.
+            self.wake.drain()?;
+            for (index, read) in reads.iter().enumerate() {
+                if let Some(response) = self.receive_response(&read.pending)? {
+                    return Ok(Some((index, response)));
+                }
+                if !read.pending.is_connected() {
+                    if let Some(response) = self.receive_response(&read.pending)? {
+                        return Ok(Some((index, response)));
+                    }
+                    return Err(io::Error::new(
+                        ErrorKind::ConnectionAborted,
+                        "storage owner dropped a read",
+                    ));
+                }
+            }
+            if let Err(error) = self.check_server(None) {
+                // The last reply may have been queued just before owner exit.
+                for (index, read) in reads.iter().enumerate() {
+                    if let Some(response) = self.receive_response(&read.pending)? {
+                        return Ok(Some((index, response)));
+                    }
+                }
+                return Err(error);
+            }
+            if !block {
+                return Ok(None);
+            }
+            self.wake.wait(remaining(deadline)?.min(WAKE_INTERVAL))?;
+        }
+    }
+
+    fn exchange_inner<T>(
+        &self,
+        header: Header,
+        payload: &[u8],
+        deadline: Instant,
+        wait: &mut impl Wait,
+        mut timings: Option<&mut ExchangeTimings>,
+        consume: impl FnOnce(Header, &[u8], Option<&mut Duration>) -> T,
+    ) -> io::Result<(crate::Status, T)> {
+        let (pending, recheck) =
+            self.submit(header, payload, deadline, wait, timings.as_deref_mut())?;
+        let mut first_recheck = Some(recheck);
         let read_poll = self
             .read_poll
             .as_ref()
             .filter(|_| header.operation == crate::Operation::Read);
-        if read_poll.is_none() {
-            timed(
-                timings.as_deref_mut().map(|value| &mut value.notification),
-                || self.wake.notify("storage-owner"),
-            )?;
-        }
         let response = loop {
             wait.check_interrupts()?;
             remaining(deadline)?;
@@ -1159,7 +1261,7 @@ fn ipc_error(context: &str, error: impl Display) -> io::Error {
     io::Error::other(format!("{context}: {error}"))
 }
 
-fn remaining(deadline: Instant) -> io::Result<Duration> {
+pub(crate) fn remaining(deadline: Instant) -> io::Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|duration| !duration.is_zero())

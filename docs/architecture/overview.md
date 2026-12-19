@@ -229,8 +229,9 @@ or page reconstruction from WAL during ordinary reads.
 - Initially copy between transport payloads and service-owned I/O buffers; the
   SPDK backend allocates DMA-compatible `DmaBuf` buffers. Do not pass PostgreSQL
   virtual addresses to the service or assume shared buffers are DMA-registered.
-- Start with one outstanding request per client, while allowing multiple clients
-  to have in-flight work. Include protocol version, client incarnation, request
+- Keep one outstanding request per PostgreSQL client. A separate
+  [standalone read pipeline](../service/ipc.md#standalone-read-pipeline)
+  supports up to four reads on one port. Include protocol version, client incarnation, request
   ID, operation, relation identity, fork, block range, payload length, and
   explicit completion status. Do not confuse stale completions with requests
   from a restarted client.

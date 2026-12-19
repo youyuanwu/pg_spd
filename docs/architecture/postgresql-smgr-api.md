@@ -122,6 +122,41 @@ The default md proof still uses `mdreadv()` and md's error reporter.
 Service reads use only the ordinary buffer completion/verification callbacks;
 they never report an RPC failure as an md file-path error or supply an FD.
 
+### Asynchronous service reads
+
+The [standalone pipeline](../service/ipc.md#standalone-read-pipeline) does
+not make `smgrstartreadv()` asynchronous. The issuing backend alone cannot
+be responsible for reaping shared-buffer replies. It could block while a
+second backend waits on one of its buffers, producing an undetected deadlock.
+See [PG19's progress requirement](../../postgres/src/backend/storage/aio/README.md#deadlock-and-starvation-dangers-due-to-aio)
+and `WaitIO()` in [bufmgr.c](../../postgres/src/backend/storage/buffer/bufmgr.c).
+
+The next integration candidate is a **worker-owned non-FD read**, not just
+removing the `io_method=sync` guard:
+
+1. Stage shared reads through PostgreSQL's AIO machinery before returning.
+   Keep the buffer IDs, target and generation in the handle, not a Rust
+   pointer or IPC loan. Staging transfers pins so aborting the issuer
+   cannot release pages still used by the operation.
+2. Give a PostgreSQL worker its own post-fork service client. The current
+   [worker](../../postgres/src/backend/storage/aio/method_worker.c) calls
+   [smgr_aio_reopen](../../postgres/src/backend/storage/smgr/smgr.c) for
+   an FD, and the [executor](../../postgres/src/backend/storage/aio/aio_io.c)
+   uses `pg_preadv`. Neither can execute `PGAIO_OP_READV_SYNC`. A new
+   execution path must also handle forced synchronous execution and worker
+   queue saturation without falling back to md.
+3. Validate and scatter completed reads, release IPC loans, then publish
+   success or failure exactly once via [AIO completion](../../postgres/src/backend/storage/aio/aio.c).
+   Preserve page verification, waiter wakeup and owner-local cleanup.
+   Prepare IPC resources outside critical sections. A transport failure
+   must fence storage and resolve every affected handle, not strand pins.
+
+Before enabling this path, demonstrate progress with a blocked issuer and
+another backend waiting on its buffer, then test cancellation, service loss,
+checksum errors and worker failure. Measure the extra worker handoff against
+the existing synchronous path. No PostgreSQL AIO mode has been enabled by
+the pipeline experiment.
+
 ## Service-wait integration probe
 
 The extension's superuser-only `pg_spd_service_ping()` diagnostic validates a

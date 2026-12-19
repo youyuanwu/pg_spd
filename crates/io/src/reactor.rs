@@ -45,11 +45,13 @@ pub enum ReactorIpc {
 }
 
 impl ReactorIpc {
-    fn bind(self, ipc: &std::path::Path, max_clients: usize) -> io::Result<shm::Server> {
-        match self {
-            Self::Threaded => shm::Server::create(ipc, max_clients),
-            Self::Poll | Self::PollYield => shm::Server::create_polled(ipc, max_clients),
-        }
+    fn bind(
+        self,
+        ipc: &std::path::Path,
+        max_clients: usize,
+        depth: usize,
+    ) -> io::Result<shm::Server> {
+        shm::Server::create_with_depth(ipc, max_clients, depth, self != Self::Threaded)
     }
 }
 
@@ -154,7 +156,9 @@ struct Frontend {
 
 impl Frontend {
     async fn run(self, identity: StoreIdentity, busy: &Cell<bool>) -> io::Result<()> {
-        let server = self.ipc_mode.bind(&self.ipc, self.max_clients)?;
+        let server = self
+            .ipc_mode
+            .bind(&self.ipc, self.max_clients, self.submit.max_capacity())?;
         println!(
             "pg_spd_spdk_io: shared-memory service ready {} (max_clients={}, poll_ipc={}, yield_idle={}, {}={})",
             self.ipc.display(),
@@ -839,7 +843,7 @@ mod tests {
 
     fn reordered_replies(mode: ReactorIpc) -> io::Result<()> {
         let directory = support::TestDirectory::new()?;
-        let server = mode.bind(directory.ipc(), 3)?;
+        let server = mode.bind(directory.ipc(), 3, 2)?;
         let clients = (0..3)
             .map(|_| shm::Client::open(directory.ipc()))
             .collect::<io::Result<Vec<_>>>()?;

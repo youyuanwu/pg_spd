@@ -1,8 +1,142 @@
 use super::*;
+use pg_spd_protocol::client::ReadPipeline;
 use serde_json::{Value, json};
 
 const PAGES: usize = 16;
 const REQUESTS: usize = 16_384;
+
+#[test]
+#[ignore = "Linux, release OCF-enabled PG_SPD_TEST_SPDK_SERVICE and disk-backed TMPDIR"]
+fn single_port_pipeline() -> io::Result<()> {
+    let binary = PathBuf::from(
+        env::var_os("PG_SPD_TEST_SPDK_SERVICE")
+            .ok_or_else(|| io::Error::other("set PG_SPD_TEST_SPDK_SERVICE"))?,
+    )
+    .canonicalize()?;
+    let mut data = vec![0; 2048 * PAGE];
+    for (block, page) in data.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+        for word in page.as_chunks_mut::<4>().0 {
+            word.copy_from_slice(&(block as u32).to_le_bytes());
+        }
+    }
+    for cached in [false, true] {
+        let mut args = vec!["--read-depth", "4", "--poll-ipc-yield"];
+        if cached {
+            args.push("--ocf-wt");
+        }
+        let mut service = Service::with_args(1, 0, &binary, &args)?;
+        assert!(
+            service
+                .log()
+                .contains("poll_ipc=true, yield_idle=true, read_depth=4)")
+        );
+        {
+            let mut client = service.client(2)?;
+            client.create(MAIN, OperationMode::Normal)?;
+            let chunks = data.as_chunks::<{ PAGES * PAGE }>().0;
+            for (i, chunk) in chunks.iter().enumerate() {
+                client.extend(MAIN, (i * PAGES) as u32, chunk)?;
+            }
+            let mut warm = vec![0; PAGES * PAGE];
+            for (i, chunk) in chunks.iter().enumerate() {
+                client.read_pages(MAIN, (i * PAGES) as u32, &mut warm)?;
+                assert!(warm.as_slice() == chunk);
+            }
+        }
+        let mut order = [0, 1, 2, 4];
+        for repetition in 1..=order.len() {
+            for pages in [1, PAGES] {
+                for depth in order {
+                    let mut row = pipeline_window(&service, &data, pages, depth)?;
+                    row["ocf_wt"] = json!(cached);
+                    row["repetition"] = json!(repetition);
+                    println!("pipeline {row}");
+                }
+            }
+            order.rotate_left(1);
+        }
+        service.stop(false)?;
+    }
+    Ok(())
+}
+
+fn runtime_ns(task: &str) -> io::Result<u64> {
+    fs::read_to_string(format!("/proc/{task}/schedstat"))?
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| io::Error::other("missing task runtime"))?
+        .parse()
+        .map_err(io::Error::other)
+}
+
+fn pipeline_window(
+    service: &Service,
+    data: &[u8],
+    pages: usize,
+    depth: usize,
+) -> io::Result<Value> {
+    const N: usize = 1024;
+    let mut buffer = vec![0; pages * PAGE];
+    let mut latency = Vec::with_capacity(N);
+    let mut pending = Vec::with_capacity(depth);
+    let block = |i: usize| {
+        if pages == 1 {
+            (i * 977) % 2048
+        } else {
+            (i * pages) % 2048
+        }
+    };
+    let mut pipeline = (depth > 0)
+        .then(|| ReadPipeline::connect(&service.ipc, IDENTITY, 3, TIMEOUT, depth))
+        .transpose()?;
+    let mut sync = (depth == 0).then(|| service.client(3)).transpose()?;
+    let pid = service.child.as_ref().unwrap().id().to_string();
+    let client_cpu = runtime_ns("thread-self")?;
+    let reactor_cpu = runtime_ns(&pid)?;
+    let start = Instant::now();
+    let mut submitted = 0;
+    for i in 0..N {
+        let (offset, sent) = if let Some(client) = &mut pipeline {
+            while pending.len() < depth && submitted < N {
+                let offset = block(submitted);
+                let sent = Instant::now();
+                let id = client.submit(MAIN, offset as u32, pages as u32)?;
+                pending.push((id, offset, sent));
+                submitted += 1;
+            }
+            let id = client.wait_next(|request, result| -> io::Result<_> {
+                buffer.copy_from_slice(result?);
+                Ok(request.request_id)
+            })??;
+            let index = pending
+                .iter()
+                .position(|entry| entry.0 == id)
+                .expect("unknown reply");
+            let (_, offset, sent) = pending.swap_remove(index);
+            (offset, sent)
+        } else {
+            let offset = block(i);
+            let sent = Instant::now();
+            sync.as_mut()
+                .unwrap()
+                .read_pages(MAIN, offset as u32, &mut buffer)?;
+            (offset, sent)
+        };
+        latency.push(sent.elapsed().as_nanos() as u64);
+        assert!(
+            buffer == data[offset * PAGE..(offset + pages) * PAGE],
+            "wrong block at {offset}"
+        );
+    }
+    let elapsed = start.elapsed();
+    let reactor_ns = runtime_ns(&pid)? - reactor_cpu;
+    let client_ns = runtime_ns("thread-self")? - client_cpu;
+    assert!(pending.is_empty());
+    latency.sort_unstable();
+    Ok(json!({"depth":depth, "pages":pages, "requests":N,
+        "seconds":elapsed.as_secs_f64(), "reads_per_second":N as f64 / elapsed.as_secs_f64(),
+        "p99_ns":latency[(N*99).div_ceil(100)-1], "reactor_ns":reactor_ns, "client_ns":client_ns}))
+}
 
 fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> {
     let mut service = Service::with_binary(3, 64, binary)?;

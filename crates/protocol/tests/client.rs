@@ -19,7 +19,7 @@ use std::{
 use pg_spd_protocol::{
     Fork, Frame, Header, MAX_MESSAGE_BYTES, Operation, OperationMode, RelationId, Status,
     StoreIdentity,
-    client::{Client, ReadCopyTimings},
+    client::{Client, ReadCopyTimings, ReadPipeline},
     decode_message,
     profile::READ_COPY_BYTES,
     shm,
@@ -68,13 +68,21 @@ fn with_peer(
     peer: impl FnOnce(&shm::Server) -> io::Result<()> + Send,
     client: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    with_depth(1, peer, client)
+}
+
+fn with_depth(
+    depth: usize,
+    peer: impl FnOnce(&shm::Server) -> io::Result<()> + Send,
+    client: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let directory = TestDirectory::new()?;
     let root = directory.ipc();
     thread::scope(|scope| {
         let (ready, readiness) = mpsc::sync_channel(1);
         let (finished, client_done) = mpsc::sync_channel(1);
         let task = scope.spawn(move || {
-            let server = shm::Server::create(root, 1);
+            let server = shm::Server::create_with_depth(root, 1, depth, false);
             ready
                 .send(
                     server
@@ -97,6 +105,159 @@ fn with_peer(
         let peer_result = task.join().expect("peer must not panic");
         result.and(peer_result)
     })
+}
+
+#[test]
+fn pipeline_reaps_out_of_order_and_refills_one_port_without_losing_events() -> io::Result<()> {
+    let (go, start) = mpsc::sync_channel(1);
+    let (sent, ready) = mpsc::sync_channel(1);
+    with_depth(
+        4,
+        move |server| {
+            hello(server)?;
+            let mut reads = Vec::new();
+            for block in 0..4 {
+                let request = receive(server)?;
+                let header = decode_message(request.payload())?.header;
+                assert_eq!(header.block, block);
+                assert_eq!(header.operation, Operation::Read);
+                reads.push((request, header));
+            }
+            start.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            let (request, header) = reads.remove(2);
+            server.respond(&request, &Frame::error(header, Status::NotFound, "missing"))?;
+            drop(request);
+            let request = receive(server)?;
+            let header = decode_message(request.payload())?.header;
+            assert_eq!(header.block, 4);
+            reads.push((request, header));
+            for (request, header) in reads.iter().rev() {
+                server.respond(
+                    request,
+                    &Frame {
+                        header: header.response(Status::Ok, 1, 8192),
+                        payload: vec![header.block as u8; 8192],
+                    },
+                )?;
+            }
+            sent.send(()).map_err(io::Error::other)
+        },
+        |root| {
+            let mut pipeline = ReadPipeline::connect(root, IDENTITY, 7, TIMEOUT, 4)?;
+            assert_eq!(
+                pipeline.submit(RELATION, u32::MAX, 1).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            let mut ids = Vec::new();
+            for block in 0..4 {
+                ids.push(pipeline.submit(RELATION, block, 1)?);
+            }
+            assert_eq!(
+                pipeline.submit(RELATION, 4, 1).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            assert!(pipeline.try_next(|_, _| ())?.is_none());
+            go.send(()).map_err(io::Error::other)?;
+            pipeline.wait_next(|request, result| {
+                assert_eq!(request.request_id, ids[2]);
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+            })?;
+            ids.push(pipeline.submit(RELATION, 4, 1)?);
+            assert_eq!(ids[4], ids[3] + 1);
+            ready.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let block = pipeline
+                    .try_next(|request, result| {
+                        assert_eq!(request.request_id, ids[request.block as usize]);
+                        assert_eq!(result.unwrap(), vec![request.block as u8; 8192]);
+                        request.block
+                    })?
+                    .expect("all replies queued");
+                seen.push(block);
+            }
+            seen.sort();
+            assert_eq!(seen, [0, 1, 3, 4]);
+            assert!(pipeline.try_next(|_, _| ())?.is_none());
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn pipeline_mismatch_releases_all_pending_loans_and_disables_submission() -> io::Result<()> {
+    let (done, check) = mpsc::sync_channel(1);
+    with_depth(
+        2,
+        move |server| {
+            hello(server)?;
+            let first = receive(server)?;
+            let second = receive(server)?;
+            let header = decode_message(first.payload())?.header;
+            server.respond(
+                &second,
+                &Frame {
+                    header: header.response(Status::Ok, 1, 8192),
+                    payload: vec![0; 8192],
+                },
+            )?;
+            check.recv_timeout(TIMEOUT).map_err(io::Error::other)?;
+            assert!(!first.is_connected() && !second.is_connected());
+            assert!(server.receive()?.is_none());
+            Ok(())
+        },
+        |root| {
+            let mut pipeline = ReadPipeline::connect(root, IDENTITY, 7, TIMEOUT, 2)?;
+            pipeline.submit(RELATION, 0, 1)?;
+            pipeline.submit(RELATION, 1, 1)?;
+            assert_eq!(
+                pipeline
+                    .wait_next(|_, _| panic!("invalid response exposed"))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(
+                pipeline.submit(RELATION, 2, 1).unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
+            done.send(()).map_err(io::Error::other)
+        },
+    )
+}
+
+#[test]
+fn pipeline_requires_negotiated_capacity_and_enforces_submission_deadlines() -> io::Result<()> {
+    with_depth(
+        2,
+        |server| {
+            hello(server)?;
+            let first = receive(server)?;
+            let second = receive(server)?;
+            let deadline = Instant::now() + TIMEOUT;
+            while first.is_connected() || second.is_connected() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
+        },
+        |root| {
+            assert!(ReadPipeline::connect(root, IDENTITY, 7, TIMEOUT, 4).is_err());
+            let mut pipeline =
+                ReadPipeline::connect(root, IDENTITY, 7, Duration::from_millis(300), 2)?;
+            pipeline.submit(RELATION, 0, 1)?;
+            pipeline.submit(RELATION, 1, 1)?;
+            assert_eq!(
+                pipeline.wait_next(|_, _| ()).unwrap_err().kind(),
+                ErrorKind::TimedOut
+            );
+            assert_eq!(
+                pipeline.try_next(|_, _| ()).unwrap_err().kind(),
+                ErrorKind::NotConnected
+            );
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -706,17 +867,29 @@ fn profiled_connections_measure_hello_and_release_their_admission_slot() -> io::
 #[test]
 fn service_reopen_rejects_a_different_admission_capacity() -> io::Result<()> {
     let directory = TestDirectory::new()?;
-    let server = shm::Server::create(directory.ipc(), 12)?;
+    let server = shm::Server::create_with_depth(directory.ipc(), 12, 2, false)?;
     let client = shm::Client::open(directory.ipc())?;
     drop(server);
     assert_eq!(
-        shm::Server::create(directory.ipc(), 8)
+        shm::Server::create_with_depth(directory.ipc(), 8, 2, false)
             .err()
             .expect("capacity mismatch")
             .kind(),
         ErrorKind::InvalidInput
     );
-    drop(shm::Server::create(directory.ipc(), 12)?);
+    assert_eq!(
+        shm::Server::create(directory.ipc(), 12)
+            .err()
+            .expect("depth mismatch")
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+    drop(shm::Server::create_with_depth(
+        directory.ipc(),
+        12,
+        2,
+        false,
+    )?);
     drop(client);
     Ok(())
 }
@@ -804,7 +977,7 @@ fn replacement_owner_in_the_same_process_never_receives_an_old_clients_mutation(
 #[test]
 fn client_and_pending_request_limits_release_without_lossy_overwrite() -> io::Result<()> {
     let directory = TestDirectory::new()?;
-    let server = shm::Server::create(directory.ipc(), 1)?;
+    let server = shm::Server::create_with_depth(directory.ipc(), 1, 4, false)?;
     let client = shm::Client::open(directory.ipc())?;
     assert_eq!(
         shm::Client::open(directory.ipc())

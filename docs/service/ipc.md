@@ -6,7 +6,7 @@ for namespace permissions and connection limits.
 
 ## Client behavior and recovery
 
-The typed client opens an existing service and sends `Hello` to validate the
+The synchronous `Client` opens an existing service and sends `Hello` to validate the
 cluster ID, page size, and healthy storage state. It holds a persistent client
 port, uses increasing request IDs, and permits one outstanding request at a
 time. iceoryx2 supplies transport correlation; the adapter additionally checks
@@ -37,6 +37,40 @@ interruptible. The smgr adapter instead retains the caller's interrupt holdoffs
 and drains its exchanges. A timed-out mutation may have completed. A fenced engine rejects
 even `Hello`/`Ping` with `Fenced`, rather than pretending storage is ready.
 Create clients only after fork; never inherit a live node/port from postmaster.
+
+## Standalone read pipeline
+
+[`ReadPipeline`](../../crates/protocol/src/client/pipeline.rs) is a separate
+read-only client for independent requests. It occupies **one** port, not
+one port per read. `connect` runs `Hello` and requests depth 1, 2 or 4.
+Opening against a service with insufficient capacity fails rather than
+silently reducing the depth. The [SPDK service](spdk.md#io-depth-and-queued-writes)
+supports depths above one; the file service and ordinary PostgreSQL client
+still use one outstanding request per port.
+
+- `submit(relation, block, count)` sends a read and returns its request ID
+  without waiting for data. At capacity it returns `WouldBlock` before
+  sending anything. Reap one completion before refilling the window.
+- `try_next` checks for a ready response without sleeping; `wait_next`
+  waits for **any** response. Both supply the original request header and
+  either validated borrowed bytes or a service rejection to a scoped
+  callback. Match by request ID, not submission order. Copy before returning;
+  the client holds no destination pointers. No executor thread is required.
+- Every submission checks the original live token and server ID. The
+  pipeline drains the shared listener before scanning all pending channels,
+  then checks ownership again before sleeping. The earliest outstanding
+  deadline bounds the wait; younger completions cannot reset it. The
+  synchronous client's adaptive spin loop is not used to wait on a single
+  channel in this path.
+- A well-formed rejection retires that read. A malformed response, lost
+  owner, transport error, expired deadline or callback unwind releases all
+  pending loans and disables the pipeline. Discard all outstanding IDs in
+  that case. Dropping a pipeline abandons replies, not already accepted
+  server work. There is no retry, cancellation of individual reads, or
+  write API on this port.
+
+See the [single-port measurements](../investigations/read-pipeline.md) and
+the [PostgreSQL completion constraints](../architecture/postgresql-smgr-api.md#asynchronous-service-reads).
 
 ## Request and reply notifications
 

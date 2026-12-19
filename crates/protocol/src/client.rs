@@ -9,6 +9,9 @@ use crate::{
     malformed, profile::timed, shm,
 };
 
+mod pipeline;
+pub use pipeline::ReadPipeline;
+
 #[derive(Default)]
 pub struct ConnectionTimings {
     pub transport: shm::ConnectionTimings,
@@ -179,28 +182,38 @@ impl<W: shm::Wait> Client<W> {
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "timeout overflow"))
     }
 
-    fn exchange_until(
-        &mut self,
-        mut header: Header,
-        payload: &[u8],
-        deadline: Instant,
-        timings: Option<&mut shm::ExchangeTimings>,
-        consume: impl FnOnce(&[u8]),
-    ) -> io::Result<Header> {
+    fn check_connected(&self) -> io::Result<()> {
         if self.broken {
             return Err(io::Error::new(
                 ErrorKind::NotConnected,
                 "client is disconnected; requests are never automatically replayed",
             ));
         }
+        Ok(())
+    }
+
+    fn prepare_request(&mut self, mut header: Header, payload_len: usize) -> io::Result<Header> {
+        self.check_connected()?;
         header.request_id = self.next_request;
-        header.payload_len = u32::try_from(payload.len())
+        header.payload_len = u32::try_from(payload_len)
             .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "payload length overflow"))?;
         header.validate_request()?;
         self.next_request = self
             .next_request
             .checked_add(1)
             .ok_or_else(|| io::Error::other("request ID exhausted"))?;
+        Ok(header)
+    }
+
+    fn exchange_until(
+        &mut self,
+        header: Header,
+        payload: &[u8],
+        deadline: Instant,
+        timings: Option<&mut shm::ExchangeTimings>,
+        consume: impl FnOnce(&[u8]),
+    ) -> io::Result<Header> {
+        let header = self.prepare_request(header, payload.len())?;
         self.broken = true;
         // Only a well-formed remote rejection is recoverable. Transport, validation,
         // or unwinding failures leave the client broken, including during observation.
