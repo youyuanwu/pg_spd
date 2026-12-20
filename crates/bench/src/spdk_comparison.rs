@@ -217,10 +217,14 @@ fn measure(
     let resources = resources.finish(true)?;
     write_json(&out.join("resources.json"), &resources)?;
     write_json(&out.join("stats-before.json"), &before)?;
-    write_json(
-        &out.join("stats-after.json"),
-        &snapshot(f, &mut db, service)?,
-    )?;
+    let after = snapshot(f, &mut db, service)?;
+    write_json(&out.join("stats-after.json"), &after)?;
+    if before.get("io_profile").is_some() {
+        write_json(
+            &out.join("client-profile.json"),
+            &profile::client_window(&before, &after)?,
+        )?;
+    }
     let tx = results::transactions(&out)?;
     ensure!(tx.successful == count as usize, "fixed work differs");
     Ok(
@@ -254,8 +258,9 @@ fn record_affinity(
     let pg_mask = affinity(postmaster)?;
     let backend: i32 = db.query_one("SELECT pg_backend_pid()", &[])?.get(0);
     let backend_mask = affinity(backend.try_into()?)?;
+    let expected_pg = f.postgres_cpu.map(|cpu| BTreeSet::from([cpu]));
     ensure!(
-        cpus(&pg_mask)? == *server && cpus(&backend_mask)? == *server,
+        &cpus(&pg_mask)? == expected_pg.as_ref().unwrap_or(server) && pg_mask == backend_mask,
         "PostgreSQL mask differs"
     );
     let mut service_threads = vec![];
@@ -276,6 +281,26 @@ fn record_affinity(
     )
 }
 
+fn measure_idle(f: &Fixture, dir: &Path) -> Result<()> {
+    let pid = f.process_ids()?.1.context("missing reactor")?;
+    ensure!(affinity(pid)? == "0", "expected SPDK reactor on CPU 0");
+    let path = PathBuf::from(format!("/proc/{pid}/task/{pid}/schedstat"));
+    let before = f.snapshot()?;
+    let start = SchedulerStats::read(&path)?;
+    let now = Instant::now();
+    std::thread::sleep(Duration::from_secs(1));
+    let elapsed = now.elapsed().as_secs_f64();
+    let delta = SchedulerStats::read(&path)?.delta(&start)?;
+    ensure!(
+        before["smgr"] == f.snapshot()?["smgr"],
+        "storage activity during idle measurement"
+    );
+    write_json(
+        &dir.join("idle.json"),
+        &json!({"wall_s":elapsed, "reactor_schedstat":delta}),
+    )
+}
+
 pub(super) fn verify_data_io(f: &Fixture, db: &mut postgres::Client, dir: &Path) -> Result<()> {
     let mut tx = db.transaction()?;
     // Touch the actual heap on every arm; pg_relation_size alone only stats the path.
@@ -290,7 +315,12 @@ pub(super) fn verify_data_io(f: &Fixture, db: &mut postgres::Client, dir: &Path)
         "unexpected debug_io_direct={setting:?}"
     );
     let (pid, path) = if let Some(service) = f.process_ids()?.1 {
-        (service, f.path().join("store/store.aio"))
+        let store = f.path().join("store");
+        if f.mode == Mode::FileService {
+            (service, store)
+        } else {
+            (service, store.join("store.aio"))
+        }
     } else {
         let pid: i32 = row.try_get(0)?;
         (
@@ -304,11 +334,18 @@ pub(super) fn verify_data_io(f: &Fixture, db: &mut postgres::Client, dir: &Path)
     let proc = PathBuf::from(format!("/proc/{pid}"));
     for entry in fs::read_dir(proc.join("fd"))? {
         let entry = entry?;
-        match fs::read_link(entry.path()) {
-            Ok(path) if path == target => (),
-            Ok(_) => continue,
+        let path = match fs::read_link(entry.path()) {
+            Ok(path) => path,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
+        };
+        let data_file = if f.mode == Mode::FileService {
+            path.parent() == Some(&target) && path.extension().is_some_and(|ext| ext == "object")
+        } else {
+            path == target
+        };
+        if !data_file {
+            continue;
         }
         let info = fs::read_to_string(proc.join("fdinfo").join(entry.file_name()))?;
         let raw = info
@@ -318,7 +355,7 @@ pub(super) fn verify_data_io(f: &Fixture, db: &mut postgres::Client, dir: &Path)
             .trim();
         let direct = u32::from_str_radix(raw, 8)? & libc::O_DIRECT as u32 != 0;
         direct_count += usize::from(direct);
-        flags.push(json!({"flags":raw, "direct":direct}));
+        flags.push(json!({"path":path, "flags":raw, "direct":direct}));
     }
     tx.commit()?;
     write_json(
@@ -388,6 +425,18 @@ fn direct_io() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires upstream and patched PG19, file and OCF-enabled SPDK services and direct I/O"]
+fn five_way() -> Result<()> {
+    compare_services(Comparison::FiveWay)
+}
+
+#[test]
+#[ignore = "separate instrumented pass over the three service arms of five_way"]
+fn service_profile() -> Result<()> {
+    compare_services(Comparison::ServiceProfile)
+}
+
+#[test]
 #[ignore = "requires patched PG19 and an OCF-enabled SPDK service with --queue-writes"]
 fn queued_writes() -> Result<()> {
     compare_services(Comparison::QueuedWrites)
@@ -405,6 +454,18 @@ fn worker_reads() -> Result<()> {
     compare_services(Comparison::WorkerReads)
 }
 
+#[test]
+#[ignore = "requires patched PG19, OCF-enabled SPDK, two server CPUs and Linux schedstat"]
+fn reactor_placement() -> Result<()> {
+    compare_services(Comparison::Placement { profile: false })
+}
+
+#[test]
+#[ignore = "separate instrumented pairs for reactor_placement"]
+fn reactor_placement_profile() -> Result<()> {
+    compare_services(Comparison::Placement { profile: true })
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -414,9 +475,12 @@ enum Comparison {
     IdleYield,
     MixedUpstream,
     DirectIo,
+    FiveWay,
+    ServiceProfile,
     QueuedWrites,
     RoundTrip,
     WorkerReads,
+    Placement { profile: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -426,12 +490,13 @@ enum StorageOption {
     Ocf,
     Queued,
     QueuedOcf,
+    SplitOcf,
     Worker,
     WorkerOcf,
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
-    use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, Standard, Worker, WorkerOcf};
+    use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, SplitOcf, Standard, Worker, WorkerOcf};
     let (server, cpu) = cpu_budget()?;
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
@@ -442,9 +507,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         .then(|| path_var("PG_SPD_BENCH_TEST_CONTROL_SERVICE"))
         .transpose()?;
     let mixed = matches!(comparison, Comparison::MixedUpstream);
-    let direct_io = matches!(comparison, Comparison::DirectIo);
+    let direct_io = matches!(comparison, Comparison::DirectIo | Comparison::FiveWay);
+    let placement = matches!(comparison, Comparison::Placement { .. });
+    let profiling = matches!(
+        comparison,
+        Comparison::ServiceProfile | Comparison::Placement { profile: true }
+    );
+    let current_services = matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile);
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
     let worker_probe = matches!(comparison, Comparison::WorkerReads);
+    let queued_only = current_services || worker_probe || placement;
     let control =
         if clients_only || mixed || direct_io || matches!(comparison, Comparison::Backends) {
             let control = path_var(if clients_only {
@@ -457,16 +529,17 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         } else {
             None
         };
-    let file = if matches!(comparison, Comparison::Client | Comparison::Backends) {
-        let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
-        ensure!(
-            spdk_service != file,
-            "select distinct SPDK and file service executables"
-        );
-        Some(file)
-    } else {
-        None
-    };
+    let file =
+        if current_services || matches!(comparison, Comparison::Client | Comparison::Backends) {
+            let file = path_var("PG_SPD_BENCH_TEST_FILE_SERVICE")?;
+            ensure!(
+                spdk_service != file,
+                "select distinct SPDK and file service executables"
+            );
+            Some(file)
+        } else {
+            None
+        };
     let work = path_var("PG_SPD_BENCH_WORK")?;
     let out = PathBuf::from(env::var_os("PG_SPD_BENCH_OUTPUT").context("set PG_SPD_BENCH_OUTPUT")?);
     fs::create_dir(&out)?;
@@ -515,7 +588,21 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             Standard,
         ));
     }
-    if worker_probe {
+    if placement {
+        ensure!(
+            server.len() == 2 && server.contains(&0),
+            "placement requires CPU 0 and one other server CPU"
+        );
+        for (label, option) in [("shared", QueuedOcf), ("split", SplitOcf)] {
+            arms.push((
+                Mode::SpdkService,
+                &patched,
+                label,
+                Some(&spdk_service),
+                option,
+            ));
+        }
+    } else if worker_probe {
         for (label, option) in [
             ("aio-sync", Queued),
             ("aio-worker", Worker),
@@ -531,7 +618,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             ));
         }
     }
-    if !clients_only && !mixed && !worker_probe {
+    if !clients_only && !mixed && !queued_only {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -540,7 +627,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             Standard,
         ));
     }
-    if !matches!(comparison, Comparison::Backends) && !worker_probe {
+    if !matches!(comparison, Comparison::Backends) && !queued_only {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -549,7 +636,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             if round_trip { QueuedOcf } else { Ocf },
         ));
     }
-    if queue_probe {
+    if queue_probe || current_services {
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -607,13 +694,20 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         | Comparison::Client
         | Comparison::IdleYield
         | Comparison::DirectIo
+        | Comparison::FiveWay
+        | Comparison::ServiceProfile
         | Comparison::QueuedWrites
         | Comparison::RoundTrip
         | Comparison::WorkerReads
+        | Comparison::Placement { .. }
         | Comparison::MixedUpstream => &[4],
         _ => &[1, 4],
     };
-    let repetitions = if direct_io || queue_probe || worker_probe {
+    let repetitions = if placement {
+        if profiling { 2 } else { 4 }
+    } else if profiling {
+        1
+    } else if direct_io || queue_probe || worker_probe {
         arms.len()
     } else {
         3
@@ -645,9 +739,12 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
                     Comparison::Client if cached => vec![(Some(4), Poll)],
                     Comparison::DirectIo
+                    | Comparison::FiveWay
+                    | Comparison::ServiceProfile
                     | Comparison::QueuedWrites
                     | Comparison::RoundTrip
                     | Comparison::WorkerReads
+                    | Comparison::Placement { .. }
                         if arm.0 == Mode::SpdkService =>
                     {
                         vec![(Some(4), PollYield)]
@@ -668,15 +765,22 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 cases.rotate_left(repetition - 1);
             }
             for ((mode, config, label, service_bin, option), (depth, ipc_mode)) in cases {
-                let buffered = (mixed || direct_io || queue_probe || round_trip || worker_probe)
-                    && mode == Mode::SpdkService;
+                let buffered = if current_services || placement {
+                    mode.service()
+                } else {
+                    (mixed || direct_io || queue_probe || round_trip || worker_probe)
+                        && mode == Mode::SpdkService
+                };
                 let worker = matches!(option, Worker | WorkerOcf);
-                let queued = matches!(option, Queued | QueuedOcf) || worker;
+                let queued = matches!(option, Queued | QueuedOcf | SplitOcf) || worker;
                 let mut opts =
                     Cli::try_parse_from(["pg_spd_bench", "--modes", mode.name()])?.resolve()?;
                 opts.work_root.clone_from(&work);
                 opts.ipc_root = Some("/dev/shm".into());
                 opts.shared_buffers_mib = 8;
+                if profiling {
+                    opts.profile_io_every = 1;
+                }
                 if let Some(service_bin) = service_bin {
                     opts.service.clone_from(service_bin);
                 }
@@ -690,7 +794,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 fs::create_dir(&dir)?;
                 let bin = PathBuf::from(pg(config, "--bindir")?);
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
-                f.ocf_wt = matches!(option, Ocf | QueuedOcf | WorkerOcf);
+                f.ocf_wt = matches!(option, Ocf | QueuedOcf | WorkerOcf | SplitOcf);
+                if option == SplitOcf {
+                    f.postgres_cpu = server.last().copied();
+                }
                 if worker_probe {
                     f.service_clients = 16;
                     f.worker_reads = worker;
@@ -732,10 +839,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
-                if direct_io {
+                if direct_io || profiling || placement {
                     verify_data_io(&f, &mut db, &dir)?;
                 }
                 f.scan_geometry()?;
+                if placement {
+                    measure_idle(&f, &dir)?;
+                }
+                if profiling {
+                    f.signal_profile(true)?;
+                }
                 for (wl, n, warmup) in [
                     ("point", 32768, 128),
                     ("scan", 128, 2),
@@ -749,7 +862,13 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                         .then(|| worker_calls(&mut db))
                         .transpose()?;
                     let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
+                    if placement && profiling && wl == "point" {
+                        f.signal_profile(false)?;
+                    }
                     row["backend"] = json!(label);
+                    if profiling {
+                        row["profile_io_every"] = json!(opts.profile_io_every);
+                    }
                     if worker_probe {
                         row["worker_reads"] = json!(worker);
                         row["service_clients"] = json!(f.service_clients);
@@ -760,11 +879,13 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                             );
                         }
                     }
-                    if queue_probe || round_trip || worker_probe {
+                    if queue_probe || round_trip || queued_only {
                         row["queue_writes"] = json!(queued);
                     }
                     if buffered {
-                        row["io_depth"] = json!(depth);
+                        if let Some(depth) = depth {
+                            row["io_depth"] = json!(depth);
+                        }
                         row["checkpoint_writes"] = json!(true);
                         row["yield_idle"] = json!(ipc_mode == PollYield);
                     } else if let Some(depth) = depth {
@@ -789,6 +910,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                         row["transactions"]["tps"], row["transactions"]["p99_ms"]
                     );
                     rows.push(row);
+                }
+                if profiling && !placement {
+                    f.signal_profile(false)?;
                 }
                 drop(db);
                 f.restart_pg(&stop)?;

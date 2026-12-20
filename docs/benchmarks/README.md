@@ -118,6 +118,8 @@ not necessarily the current defaults.
 
 | Question | Report |
 | --- | --- |
+| How do both services compare with current upstream PG19 in one run? | [Five-way SQL comparison and IPC profile](../investigations/five-way.md) |
+| How much reply time is scheduling, and does idle yielding save CPU? | [Reactor placement and idle backoff](../investigations/reactor-placement.md) |
 | How many pages does a scan actually request? | [Read batching and page copies](../investigations/scan-batching.md) |
 | Would dedicated file workers help? | [Dispatch and reply overhead](../investigations/file-service-overhead.md) |
 | What does a checkpoint send and when must writes be durable? | [Checkpoint writes](../investigations/checkpoint-writes.md) |

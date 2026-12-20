@@ -1,5 +1,34 @@
 # PostgreSQL and SPDK performance
 
+## Five-way comparison on PG19
+
+In the [five-way run](../investigations/five-way.md), queued SPDK with OCF
+write-through reached **36% of buffered PostgreSQL's point throughput, 44% of
+scans, 90% of inserts and 83% of updates**. Updates including the final
+checkpoint took 28% longer and used 4.7 times as much sampled CPU.
+
+Medians of five rotations, four clients, equal server CPU budgets. The two
+PG columns use unmodified `453e5b3`. All services use `aea9f0b`, the same
+release extension and checkpoint writes. Both SPDK modes queue writes.
+
+| Measure | PG buffered | PG direct | File service | SPDK AIO | SPDK OCF WT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Point reads/s | 52,363 | 15,772 | 19,966 | 10,404 | 18,929 |
+| Whole-heap scans/s | 348.57 | 65.39 | 126.23 | 50.00 | 153.70 |
+| Inserts/s | 1,563 | 1,533 | 1,364 | 1,419 | 1,401 |
+| Updates/s | 1,343 | 937 | 1,153 | 1,032 | 1,110 |
+| Final update checkpoint (ms) | 159 | 1,054 | 208 | 359 | 363 |
+| Updates including checkpoint (s) | 2.469 | 4.371 | 2.908 | 3.369 | 3.171 |
+
+The file service and OCF both avoided storage reads during the timed read
+windows, yet both trailed buffered PG. A [follow-up scheduling experiment](../investigations/reactor-placement.md)
+found that reserving one of the two server CPUs for the reactor shortened
+reply waits but cut point throughput by 35%. A private idle-backoff trial
+saved CPU but regressed single-client reads and uncached writes. Neither
+change is part of the table above. This was file-backed storage, not native NVMe.
+
+## Historical comparison on PG19 `5fb0166`
+
 On this four-client VM workload, queued SPDK with OCF write-through reached
 about **96% of buffered PostgreSQL's insert and update throughput**, but
 only **35% of its point reads and 42% of its scans**. It also used more CPU.
@@ -10,7 +39,7 @@ four-way experiment. The PostgreSQL columns come from the
 the SPDK columns come from the [queued-write comparison](../investigations/spdk-queued-writes.md).
 Use the within-run controls in those reports to assess an individual change.
 
-## Fixed work with an equal CPU budget
+### Fixed work with an equal CPU budget
 
 Four clients, scale 1, 8 MiB shared buffers, ext4, PostgreSQL and the active
 service sharing CPUs `0,2`, pgbench on CPU `3`. Each cell is a median of
@@ -46,7 +75,7 @@ SPDK with adaptive polling in both arms. Workers handled most scan requests
 but no point reads. OCF scan throughput rose 2.3%, uncached scans fell 2.2%,
 and neither comparison included a new vanilla run.
 
-## Updates during checkpoints
+### Updates during checkpoints
 
 This separate, unpinned workload used 4 MiB shared buffers, four clients,
 3,072 seeded `pgbench -N` updates and three explicit checkpoints during
@@ -67,7 +96,7 @@ transaction p99 rose from 20.15 to 21.56 ms. The
 also showed substantial run-to-run variation. Do not compare absolute
 throughput across the two workloads.
 
-## Configuration and limits
+### Configuration and limits
 
 - **PG** is unmodified PG19 `5fb0166`, not the patched runner's `md` mode.
   Direct sets `debug_io_direct='data'` for native data files, including

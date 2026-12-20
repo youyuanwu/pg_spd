@@ -45,6 +45,8 @@ pub struct Fixture {
     #[cfg(test)]
     pub direct_data: bool,
     #[cfg(test)]
+    pub postgres_cpu: Option<u32>,
+    #[cfg(test)]
     pub spdk_depth: Option<pg_spd_service_file::ReactorDepth>,
     #[cfg(test)]
     pub ipc_mode: pg_spd_service_file::ReactorIpc,
@@ -88,6 +90,8 @@ impl Fixture {
             worker_reads: false,
             #[cfg(test)]
             direct_data: false,
+            #[cfg(test)]
+            postgres_cpu: None,
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
@@ -383,8 +387,19 @@ impl Fixture {
             .create(true)
             .append(true)
             .open(self.output.join("postgres.log"))?;
+        let postgres = self.bin.join("postgres");
+        #[cfg(test)]
+        let mut command = if let Some(cpu) = self.postgres_cpu {
+            let mut cmd = Command::new("taskset");
+            cmd.arg("-c").arg(cpu.to_string()).arg(postgres);
+            cmd
+        } else {
+            Command::new(postgres)
+        };
+        #[cfg(not(test))]
+        let mut command = Command::new(postgres);
         self.postgres = Some(
-            Command::new(self.bin.join("postgres"))
+            command
                 .arg("-D")
                 .arg(self.path().join("data"))
                 .env("LC_ALL", "C")

@@ -112,6 +112,12 @@ the reply attempt, not the lifetime of the deferred transfer. See the
 
 ### IPC scheduling
 
+**Recommended CPU placement.** Pin the SPDK reactor to a dedicated CPU and
+exclude it from PostgreSQL's CPU affinity mask. Prefer a separate physical
+core so PostgreSQL does not compete with the reactor on an SMT sibling.
+Continuous polling can use 100% of the dedicated CPU even when idle. This
+is expected and does not by itself indicate a performance problem.
+
 **Optional reactor polling.** By default a separate IPC thread waits on
 notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
 instead polls iceoryx2 on the existing SPDK reactor, without another polling
