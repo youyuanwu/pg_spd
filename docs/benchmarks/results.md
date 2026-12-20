@@ -27,6 +27,21 @@ reply waits but cut point throughput by 35%. A private idle-backoff trial
 saved CPU but regressed single-client reads and uncached writes. Neither
 change is part of the table above. This was file-backed storage, not native NVMe.
 
+A separate [owner-check comparison](../investigations/owner-checks.md) kept
+PostgreSQL on the same CPU in both arms and SPDK polling on another. Retaining
+token descriptors improved point and scan throughput by 9-15% over the default
+monitor. The five-way service builds already used this option.
+
+With the same isolated CPU placement, [adaptive response polling](../investigations/response-polling.md)
+improved one-client point throughput by 13.5% over a no-spin control, but
+not four-client point throughput. Copying an 8 KiB point reply took about
+1.2 us; most of the measured polling time was spinning and draining events.
+
+The [single-ID event service](../investigations/event-drain.md) reduced
+mean point-read drain time from 3.27 to 1.56 us with one client and from
+3.61 to 1.98 us with four. Median point throughput rose about 2% at both
+client counts. This later change is not included in the five-way table.
+
 ## Historical comparison on PG19 `5fb0166`
 
 On this four-client VM workload, queued SPDK with OCF write-through reached

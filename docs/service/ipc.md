@@ -74,8 +74,14 @@ the [PostgreSQL completion constraints](../architecture/postgresql-smgr-api.md#a
 
 ## Request and reply notifications
 
-By default clients send a targeted event after each request. To test
-adaptive polling, build the **client extension** for a stopped installation:
+By default clients send a targeted event after each request. Listener names
+select the recipient; all wakeups use event ID `0`. A newly created
+`pg_spd/events` service reserves just that ID. This [reduces drain work](../investigations/event-drain.md)
+without limiting the number of listeners, outstanding requests or repeated
+notifications. Existing event services with the older `0..255` range remain
+compatible and keep their original capacity until recreated.
+
+To test adaptive polling, build the **client extension** for a stopped installation:
 
 ```sh
 cargo pgrx install --release --package pg_spd --features adaptive-poll \
@@ -97,7 +103,8 @@ cannot extend the exchange deadline or next liveness check. A spin hit
 resets the miss count. After four consecutive spin misses the client skips
 spinning for the next 16 eligible empty polls, then retries. This state
 belongs to one client; it stores no liveness result. See the
-[round-trip measurements](../investigations/ipc-round-trip.md).
+[round-trip measurements](../investigations/ipc-round-trip.md) and the
+[breakdown by request size](../investigations/response-polling.md).
 
 This does not change wire v2 or response delivery. Older clients can still
 notify a polling server, which retains its listener and drains those events.
@@ -125,8 +132,11 @@ cargo pgrx install --release --package pg_spd --features retained-token \
 ```
 
 No service flag or wire change is required. The default still uses the
-CAL monitor directly: the cheaper
-probe did not consistently improve [end-to-end performance](../investigations/spdk-ipc-polling.md#retaining-client-owner-token-descriptors).
+CAL monitor directly. Retaining descriptors improved reads with an
+[isolated polling reactor](../investigations/owner-checks.md) but did not
+consistently improve [shared-CPU performance](../investigations/spdk-ipc-polling.md#retaining-client-owner-token-descriptors).
+Linux `pidfd` readiness detects process exit, not loss or replacement of
+the original node token while the process remains alive.
 
 After CAL verifies a remote node, the client retains three descriptors
 for its `FileLockMonitoring` state, cleaner lock and context. Each probe

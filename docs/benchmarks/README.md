@@ -120,6 +120,9 @@ not necessarily the current defaults.
 | --- | --- |
 | How do both services compare with current upstream PG19 in one run? | [Five-way SQL comparison and IPC profile](../investigations/five-way.md) |
 | How much reply time is scheduling, and does idle yielding save CPU? | [Reactor placement and idle backoff](../investigations/reactor-placement.md) |
+| Can a process descriptor replace owner checks, and what do they cost? | [Owner checks on an isolated reactor](../investigations/owner-checks.md) |
+| How much of response polling is spinning versus copying pages? | [Client polling and page copies](../investigations/response-polling.md) |
+| Can we reduce notification drain work without skipping wakeups? | [Single-ID event service](../investigations/event-drain.md) |
 | How many pages does a scan actually request? | [Read batching and page copies](../investigations/scan-batching.md) |
 | Would dedicated file workers help? | [Dispatch and reply overhead](../investigations/file-service-overhead.md) |
 | What does a checkpoint send and when must writes be durable? | [Checkpoint writes](../investigations/checkpoint-writes.md) |

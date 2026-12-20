@@ -302,6 +302,9 @@ impl Endpoint {
                     .node
                     .service_builder(&name)
                     .event()
+                    // Listener names select the peer. Every wake uses ID 0, and
+                    // iceoryx2 resets every configured ID on each drain.
+                    .event_id_max_value(0)
                     .max_nodes(max_clients + 2)
                     .max_notifiers(max_clients + 1)
                     .max_listeners(max_clients + 1);
