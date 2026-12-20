@@ -3,6 +3,7 @@ use crate::fixture::pinned;
 use pg_spd_service_file::ReactorIpc::{Poll, PollYield, Threaded};
 use std::collections::BTreeSet;
 
+mod mixed;
 #[path = "../../service-spdk/tests/support/exchange.rs"]
 mod spdk_rpc;
 
@@ -70,6 +71,7 @@ fn snapshot(
     Ok(snapshot)
 }
 
+#[derive(Clone, Copy)]
 struct SchedulerStats {
     runtime_ns: u64,
     runnable_ns: u64,
@@ -113,7 +115,8 @@ fn measure(
 ) -> Result<Value> {
     let out = root.join(workload);
     fs::create_dir(&out)?;
-    let write = matches!(workload, "insert" | "update");
+    let mix = mixed::schedule(workload);
+    let write = matches!(workload, "insert" | "update" | "point-update" | "oltp");
     let mut cmd = f.pgbench("postgres");
     cmd.args([
         "-n",
@@ -145,7 +148,12 @@ fn measure(
             )?;
             cmd.arg("-f").arg(script);
         }
-        _ => bail!("unknown workload"),
+        _ => {
+            let mix = mix.context("unknown workload")?;
+            let script = out.join("workload.sql");
+            fs::write(&script, mix.script(clients))?;
+            cmd.args(["-D", "step=0", "-f"]).arg(script);
+        }
     }
     let stop = AtomicBool::new(false);
     if warmup_per_client > 0 {
@@ -178,10 +186,13 @@ fn measure(
         f.signal_profile(true)?;
     }
     let start = Instant::now();
+    let mut backends =
+        (mix.is_some() && f.track_io_timing).then(|| mixed::BackendSamples::new(workload));
     let mut verified = false;
     let exe = PathBuf::from(cmd.get_program()).canonicalize()?;
     let mut cmd = pinned(&cmd, cpu);
-    if f.track_io_timing {
+    let tagged = f.track_io_timing || mix.is_some();
+    if tagged {
         cmd.env("PGAPPNAME", format!("spd-timed-{workload}"));
     }
     cmd.arg("-t")
@@ -209,6 +220,9 @@ fn measure(
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
+            }
+            if let Some(samples) = &mut backends {
+                samples.observe(&mut db)?;
             }
             resources.observe(pid)
         },
@@ -238,7 +252,7 @@ fn measure(
     let resources = resources.finish(true)?;
     write_json(&out.join("resources.json"), &resources)?;
     write_json(&out.join("stats-before.json"), &before)?;
-    if f.track_io_timing {
+    if tagged {
         // pgbench can exit before the backends flush their final pg_stat_io counters.
         let deadline = Instant::now() + Duration::from_secs(5);
         let name = format!("spd-timed-{workload}");
@@ -258,9 +272,14 @@ fn measure(
             &profile::client_window(&before, &after)?,
         )?;
     }
-    let tx = results::transactions(&out)?;
+    let (tx, classes) = if let Some(mix) = mix {
+        let (tx, classes) = mix.results(&out, clients, count)?;
+        (tx, Some(classes))
+    } else {
+        (results::transactions(&out)?, None)
+    };
     ensure!(tx.successful == count as usize, "fixed work differs");
-    if f.track_io_timing {
+    if tagged {
         let commits = |snapshot: &Value| {
             snapshot["database"]["xact_commit"]
                 .as_u64()
@@ -276,6 +295,12 @@ fn measure(
     let mut row = json!({"workload":workload,"transactions":tx,"pgbench_wall_s":timed,"final_checkpoint_s":checkpoint,
         "total_s":timed+checkpoint,"groups":resources["groups"],"reactor_cpu_s":reactor,"reactor_cpu_percent":reactor.map(|s|100.*s/(timed+checkpoint)),
         "reactor_schedstat":scheduler});
+    if let Some(classes) = classes {
+        row["classes"] = classes;
+    }
+    if let Some(samples) = backends {
+        row["backend_schedstat"] = samples.finish(clients)?;
+    }
     if let Some(geometry) = geometry {
         row["scan"] = json!(geometry.metrics(f.mode, &tx, &before, &after, Some(&resources))?);
     }
@@ -569,6 +594,18 @@ fn ipc_pair() -> Result<()> {
 #[ignore = "separate instrumented pass for ipc_pair"]
 fn ipc_pair_profile() -> Result<()> {
     compare_services(Comparison::IpcPair { profile: true })
+}
+
+#[test]
+#[ignore = "requires upstream PG19, adaptive and solo PG19 installs and an OCF service"]
+fn workload_mix() -> Result<()> {
+    mixed::compare(false)
+}
+
+#[test]
+#[ignore = "separate instrumented pass for workload_mix"]
+fn workload_mix_profile() -> Result<()> {
+    mixed::compare(true)
 }
 
 #[test]
@@ -959,6 +996,20 @@ fn compare_large_scans(
         limits.rotate_left(1);
     }
     Ok(())
+}
+
+fn reconcile(f: &Fixture, inserts: i64, updates: i64) -> Result<String> {
+    let row = f.connect()?.query_one(
+        "WITH h AS (SELECT aid,sum(delta) AS b FROM pgbench_history GROUP BY aid) SELECT
+         (SELECT count(*)=$1 AND bool_and(length(payload)=192) FROM bench_insert)
+         AND (SELECT count(*) FROM pgbench_history)=$2
+         AND count(*)=100000 AND bool_and(a.aid IS NOT NULL AND a.abalance=coalesce(h.b,0)),
+         md5(string_agg(a.abalance::text,',' ORDER BY a.aid))
+         FROM pgbench_accounts a FULL JOIN h USING(aid)",
+        &[&inserts, &updates],
+    )?;
+    ensure!(row.get::<_, bool>(0), "restarted data did not reconcile");
+    Ok(row.get(1))
 }
 
 fn compare_services(comparison: Comparison) -> Result<()> {
@@ -1508,12 +1559,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 }
                 drop(db);
                 f.restart_pg(&stop)?;
-                let row=f.connect()?.query_one("WITH h AS (SELECT aid,sum(delta) AS b FROM pgbench_history GROUP BY aid) SELECT
-                    (SELECT count(*) FROM bench_insert WHERE length(payload)=192)=3072 AND (SELECT count(*) FROM pgbench_history)=3072
-                    AND count(*)=100000 AND bool_and(a.aid IS NOT NULL AND a.abalance=coalesce(h.b,0)),md5(string_agg(a.abalance::text,',' ORDER BY a.aid))
-                    FROM pgbench_accounts a FULL JOIN h USING(aid)",&[])?;
-                ensure!(row.get::<_, bool>(0), "restarted data did not reconcile");
-                let hash: String = row.get(1);
+                let hash = reconcile(&f, 3072, 3072)?;
                 ensure!(
                     digest.get_or_insert(hash.clone()) == &hash,
                     "update digest differs for {case} at {clients} clients, repetition {repetition}"

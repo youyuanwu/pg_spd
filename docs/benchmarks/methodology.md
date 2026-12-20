@@ -70,6 +70,7 @@ hide writes.
 | Read scan | Serial aggregate over the full accounts heap (scale 1 or 2) | Sequential page reads and batching |
 | Updates | pgbench simple-update (`-N`) | Existing-row updates, WAL, and checkpoint interaction |
 | Mixed | pgbench built-in default workload | Multi-table updates, insert growth, and lock contention |
+| Fixed transaction mixes | [Staggered pgbench scripts](../investigations/mixed-polling.md) | Per-class latency under overlapping point, scan, update and insert transactions |
 | Bulk load | Timed initialization/COPY as its own case | Extension, allocation, and lifecycle cost |
 | Checkpoint | Explicit checkpoint after a recorded write phase | Remaining persistence cost |
 

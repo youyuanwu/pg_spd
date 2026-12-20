@@ -21,6 +21,26 @@ opt-in `solo-poll` raised cached SPDK scans from 87.49 to 110.27/s with
 one client, using more PostgreSQL CPU. Four-client scans went from 142.88
 to 141.93/s. This changes neither the defaults nor the upstream comparison.
 
+With [staggered transaction mixes](../investigations/mixed-polling.md),
+solo polling improved single-client point + scan throughput by 19.5% over
+adaptive polling, but by less than 1% in either direction at 2-8 clients.
+At four clients in the custom OLTP mix, upstream / adaptive / solo reached
+5,210 / 3,908 / 3,958 TPS. Point p99 was 0.37 / 6.30 / 6.42 ms; most
+multi-millisecond service-path points started during a long write.
+The [matched reactor trace](../investigations/reactor-blocking.md) found
+another backend's relation growth occupied more than half the exchange
+for 649 of 696 routed reads over 4.096 ms in the two write mixes. The
+file-backed SPDK reactor also stopped polling during image `fsync`.
+In a [private four-way experiment](../investigations/async-growth.md),
+allowing unrelated reads during growth lowered four-client OLTP point
+p99 from 6.30 to 2.11 ms but raised insert p99 from 12.84 to 18.07 ms.
+Making the flush asynchronous also kept the reactor polling, but did
+not improve that tradeoff. Neither change is a runtime option.
+In a [separate PostgreSQL trace](../investigations/insert-locks.md),
+16 of the 44 slowest inserts waited for the table extension lock in the
+control, versus 40 with read overlap. The mean wait across those 44
+inserts rose from 3.71 to 13.30 ms.
+
 ## Dedicated storage CPU on PG19
 
 With **the same PostgreSQL CPU allocation** in every arm, queued SPDK with

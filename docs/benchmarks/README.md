@@ -134,6 +134,10 @@ not necessarily the current defaults.
 | How does pg_spd compare with bare iceoryx2 and published IPC benchmarks? | [IPC latency references](../investigations/ipc-reference.md) |
 | Do cheaper token lookups or single-pass loan writes improve SQL? | [Paired IPC builds and PostgreSQL results](../investigations/ipc-loans.md) |
 | When is PostgreSQL waiting for storage versus resuming after a reply? | [Matched wakeup traces and contention-sensitive polling](../investigations/ipc-wakeups.md) |
+| Does solo polling help when different transactions overlap? | [Mixed workloads and backend scheduling](../investigations/mixed-polling.md) |
+| What holds up a point read during another backend's write? | [SPDK growth, queueing and image fsync](../investigations/reactor-blocking.md) |
+| Can unrelated reads finish during growth without relaxing durability? | [Private async flush and growth-read prototype](../investigations/async-growth.md) |
+| Why did faster reads make some OLTP inserts slower? | [PostgreSQL extension-lock waits and insert tails](../investigations/insert-locks.md) |
 | Why do file-backed SPDK scans miss the Linux page cache? | [AIO and OCF write-through](../investigations/spdk-page-cache.md) |
 | Does a flush protect volatile OCF write-back data? | [Cache-loss and failed-drain tests](../investigations/spdk-ocf-write-back.md) |
 | Does higher admission depth improve throughput? | [SPDK read and write concurrency](../investigations/spdk-concurrency.md) |

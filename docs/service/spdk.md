@@ -170,6 +170,13 @@ drains preceding work and executes alone before later requests can start.
 normally waits for the Blobstore overwrite, not a flush. A subsequent
 `Sync` drains all prior submissions, checks their results and flushes
 the entire bdev, including through OCF. A failed flush fences the store.
+The pinned Linux AIO bdev calls `fsync` synchronously on flush. Even
+with `--poll-ipc` the reactor cannot poll while inside that call. Growth
+also runs exclusively between the data and journal barriers, so an
+unrelated read can wait for both. See the [matched SQL and reactor
+trace](../investigations/reactor-blocking.md). This is not a measurement
+of native NVMe.
+
 The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
 admission; accepted work completes,
