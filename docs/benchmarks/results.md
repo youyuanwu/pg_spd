@@ -1,6 +1,32 @@
 # PostgreSQL and SPDK performance
 
-## Five-way comparison on PG19
+## Dedicated storage CPU on PG19
+
+With **the same PostgreSQL CPU allocation** in every arm, queued SPDK with
+OCF write-through reached **81% of buffered vanilla point throughput, 76%
+of scans, 87% of inserts and 94% of updates** at four clients. Updates
+including the final checkpoint took 14% longer. Each service used a
+separate CPU that vanilla did not have. This measures SQL performance at
+fixed PostgreSQL capacity, not equal total CPU cost.
+
+Four clients, medians of five rotations. The [dedicated comparison](../investigations/dedicated-five-way.md)
+also reports one-client results, transaction p99 and separate CPU costs.
+
+| Measure | PG buffered | PG direct | File service | SPDK AIO | SPDK OCF WT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Point reads/s | 15,149 | 11,000 | 12,027 | 10,503 | 12,211 |
+| Whole-heap scans/s | 185.55 | 67.73 | 131.54 | 52.86 | 141.22 |
+| Inserts/s | 1,647 | 1,574 | 1,483 | 1,418 | 1,434 |
+| Updates/s | 1,261 | 772 | 1,137 | 1,080 | 1,181 |
+| Final update checkpoint (ms) | 165 | 1,071 | 190 | 351 | 367 |
+| Updates including checkpoint (s) | 2.621 | 5.071 | 2.896 | 3.230 | 2.997 |
+
+The comparison includes the [single-ID event service](../investigations/event-drain.md)
+and continuous polling. Do not interpret the smaller relative read gap
+as a speedup over the older run below: vanilla previously had two logical
+CPUs, not one. Both comparisons used warm, file-backed storage, not NVMe.
+
+## Earlier five-way comparison with a shared CPU budget
 
 In the [five-way run](../investigations/five-way.md), queued SPDK with OCF
 write-through reached **36% of buffered PostgreSQL's point throughput, 44% of

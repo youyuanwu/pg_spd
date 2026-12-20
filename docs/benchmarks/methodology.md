@@ -141,6 +141,23 @@ explicitly rejected. Use analyzed catalog estimates, store-aware logical sizes
 when available, and separately labeled physical allocation from owned paths.
 Do not present allocated bytes as logical EOF or count unrelated files as data.
 
+## Upstream with a dedicated storage CPU (Linux)
+
+Use `spdk_comparison::dedicated_five_way` to keep **PostgreSQL's CPU
+allocation fixed** across buffered and direct upstream, the file service,
+SPDK AIO and SPDK OCF write-through. Unlike the [equal-budget comparison](#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux),
+this gives each storage service an additional logical CPU. Report its CPU
+use separately. It does not measure efficiency at equal total CPU cost.
+
+Set the binary paths, work root and a fresh output directory as below.
+`PG_SPD_BENCH_SERVER_CPUS` must contain CPU `0` for the active service and
+one other CPU for PostgreSQL. Choose CPUs on different physical cores.
+The runner checks the postmaster, a connected backend, each service thread
+and the executing pgbench process. The SPDK reactor polls continuously.
+The test runs one and four clients in five rotations per client count.
+See the [dedicated comparison](../investigations/dedicated-five-way.md)
+for the command, settings and measurements.
+
 ## SPDK AIO vs upstream with an equal CPU budget (Linux)
 
 For other equal-CPU investigations, reuse the environment below with a new

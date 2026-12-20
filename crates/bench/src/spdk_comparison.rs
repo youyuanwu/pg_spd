@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixture::pinned;
 use pg_spd_service_file::ReactorIpc::{Poll, PollYield, Threaded};
 use std::collections::BTreeSet;
 
@@ -25,15 +26,6 @@ fn cpus(list: &str) -> Result<BTreeSet<u32>> {
         ids.extend(lo..=hi);
     }
     Ok(ids)
-}
-
-fn pinned(command: &Command, cpu: u32) -> Command {
-    let mut pinned = Command::new("taskset");
-    pinned
-        .args(["-c", &cpu.to_string()])
-        .arg(command.get_program())
-        .args(command.get_args());
-    pinned
 }
 
 fn snapshot(f: &Fixture, db: &mut postgres::Client, service: Option<u32>) -> Result<Value> {
@@ -265,7 +257,7 @@ fn record_affinity(
     );
     let mut service_threads = vec![];
     if let Some(pid) = service {
-        if f.postgres_cpu.is_some() {
+        if f.mode == Mode::SpdkService && f.postgres_cpu.is_some() {
             ensure!(affinity(pid)? == "0", "expected SPDK reactor on CPU 0");
         }
         for task in fs::read_dir(format!("/proc/{pid}/task"))? {
@@ -275,6 +267,12 @@ fn record_affinity(
                 cpus(&mask)?.is_subset(server),
                 "service thread {tid} escaped server budget: {mask}"
             );
+            if let Some(cpu) = f.service_cpu {
+                ensure!(
+                    mask == cpu.to_string(),
+                    "service thread {tid} not pinned to CPU {cpu}: {mask}"
+                );
+            }
             service_threads.push(json!({"tid":tid,"name":fs::read_to_string(format!("/proc/{tid}/comm"))?.trim(),"affinity":mask}));
         }
     }
@@ -434,6 +432,12 @@ fn five_way() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires both PG19 installs, file and OCF services, and separate PG and service CPUs"]
+fn dedicated_five_way() -> Result<()> {
+    compare_services(Comparison::DedicatedFiveWay)
+}
+
+#[test]
 #[ignore = "separate instrumented pass over the three service arms of five_way"]
 fn service_profile() -> Result<()> {
     compare_services(Comparison::ServiceProfile)
@@ -503,6 +507,7 @@ enum Comparison {
     MixedUpstream,
     DirectIo,
     FiveWay,
+    DedicatedFiveWay,
     ServiceProfile,
     QueuedWrites,
     RoundTrip,
@@ -531,15 +536,17 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let round_trip = matches!(comparison, Comparison::RoundTrip);
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
-    let isolated = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
-    let queued_clients = round_trip || isolated;
+    let dedicated = matches!(comparison, Comparison::DedicatedFiveWay);
+    let isolated_clients = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
+    let isolated = isolated_clients || dedicated;
+    let queued_clients = round_trip || isolated_clients;
     let clients_only =
         matches!(comparison, Comparison::Client | Comparison::IdleYield) || queued_clients;
     let control_service = (round_trip || event_drain)
         .then(|| path_var("PG_SPD_BENCH_TEST_CONTROL_SERVICE"))
         .transpose()?;
     let mixed = matches!(comparison, Comparison::MixedUpstream);
-    let direct_io = matches!(comparison, Comparison::DirectIo | Comparison::FiveWay);
+    let direct_io = matches!(comparison, Comparison::DirectIo | Comparison::FiveWay) || dedicated;
     let placement = matches!(comparison, Comparison::Placement { .. });
     let profiling = matches!(
         comparison,
@@ -548,7 +555,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             | Comparison::OwnerChecks { profile: true }
             | Comparison::EventDrain { profile: true }
     );
-    let current_services = matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile);
+    let current_services =
+        matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile) || dedicated;
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
     let worker_probe = matches!(comparison, Comparison::WorkerReads);
     let queued_only = current_services || worker_probe || placement;
@@ -783,7 +791,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                         (Some(4), Threaded),
                     ],
                     Comparison::Polling => vec![(Some(4), Threaded), (Some(4), Poll)],
-                    Comparison::OwnerChecks { .. } | Comparison::EventDrain { .. } => {
+                    _ if isolated && arm.0 == Mode::SpdkService => {
                         vec![(Some(4), Poll)]
                     }
                     Comparison::Client if cached => vec![(Some(4), Poll)],
@@ -847,6 +855,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 if option == SplitOcf || isolated {
                     f.postgres_cpu = server.last().copied();
                 }
+                if dedicated && mode.service() {
+                    f.service_cpu = Some(0);
+                }
                 if worker_probe {
                     f.service_clients = 16;
                     f.worker_reads = worker;
@@ -888,7 +899,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
-                if event_drain {
+                if event_drain || (dedicated && mode.service()) {
                     use iceoryx2::prelude::{MessagingPattern, ServiceName, ipc};
                     use iceoryx2::service::Service;
                     let events = ipc::Service::details(

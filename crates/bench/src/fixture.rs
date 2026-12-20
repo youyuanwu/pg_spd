@@ -24,6 +24,16 @@ use crate::{
     results::{ScanGeometry, write_json},
 };
 
+#[cfg(test)]
+pub(super) fn pinned(command: &Command, cpu: u32) -> Command {
+    let mut pinned = Command::new("taskset");
+    pinned
+        .args(["-c", &cpu.to_string()])
+        .arg(command.get_program())
+        .args(command.get_args());
+    pinned
+}
+
 pub struct Fixture {
     root: Option<TempDir>,
     ipc: Option<TempDir>,
@@ -46,6 +56,8 @@ pub struct Fixture {
     pub direct_data: bool,
     #[cfg(test)]
     pub postgres_cpu: Option<u32>,
+    #[cfg(test)]
+    pub service_cpu: Option<u32>,
     #[cfg(test)]
     pub spdk_depth: Option<pg_spd_service_file::ReactorDepth>,
     #[cfg(test)]
@@ -92,6 +104,8 @@ impl Fixture {
             direct_data: false,
             #[cfg(test)]
             postgres_cpu: None,
+            #[cfg(test)]
+            service_cpu: None,
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
@@ -387,17 +401,11 @@ impl Fixture {
             .create(true)
             .append(true)
             .open(self.output.join("postgres.log"))?;
-        let postgres = self.bin.join("postgres");
+        let mut command = Command::new(self.bin.join("postgres"));
         #[cfg(test)]
-        let mut command = if let Some(cpu) = self.postgres_cpu {
-            let mut cmd = Command::new("taskset");
-            cmd.arg("-c").arg(cpu.to_string()).arg(postgres);
-            cmd
-        } else {
-            Command::new(postgres)
-        };
-        #[cfg(not(test))]
-        let mut command = Command::new(postgres);
+        if let Some(cpu) = self.postgres_cpu {
+            command = pinned(&command, cpu);
+        }
         self.postgres = Some(
             command
                 .arg("-D")
@@ -452,6 +460,10 @@ impl Fixture {
         )?;
         let log = File::create(self.output.join("service.log"))?;
         let mut command = Command::new(&options.service);
+        #[cfg(test)]
+        if let Some(cpu) = self.service_cpu {
+            command = pinned(&command, cpu);
+        }
         command
             .arg("serve")
             .arg(self.path().join("store"))
