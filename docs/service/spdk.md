@@ -37,7 +37,11 @@ The default build does not link OCF; it rejects the flag, and even an
 OCF-enabled binary uses plain AIO unless requested.
 
 The cache is a fresh 64 MiB malloc bdev in write-through mode with 4 KiB
-lines; the AIO image remains the backing store. Neither the cache contents nor
+lines; the AIO image remains the backing store. The device size includes
+OCF metadata. On the [tested SDK](../investigations/large-scans.md), only
+28.375 MiB was usable for cache lines. Check actual occupancy, free lines
+and pass-through reads rather than assuming that a heap fits.
+Neither the cache contents nor
 the cache device must survive a restart. Blobstore still issues explicit
 flushes through the selected bdev; never switch the live cache mode or treat
 RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even

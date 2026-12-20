@@ -26,6 +26,14 @@ and continuous polling. Do not interpret the smaller relative read gap
 as a speedup over the older run below: vanilla previously had two logical
 CPUs, not one. Both comparisons used warm, file-backed storage, not NVMe.
 
+Cache behavior changes with the working set. In a separate
+[single-client scale-2 scan](../investigations/large-scans.md) with a
+16 MiB PostgreSQL pool, the 64 MiB OCF device passed through over 96% of
+read requests. At an eight-page combine limit with workers it delivered
+19.06 scans/s versus buffered upstream's 86.08. A private 80 MiB OCF
+device served all timed reads from cache and reached 65.78 scans/s.
+This was a capacity diagnostic, not a new default.
+
 ## Earlier five-way comparison with a shared CPU budget
 
 In the [five-way run](../investigations/five-way.md), queued SPDK with OCF

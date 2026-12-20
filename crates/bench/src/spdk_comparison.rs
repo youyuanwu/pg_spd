@@ -3,6 +3,9 @@ use crate::fixture::pinned;
 use pg_spd_service_file::ReactorIpc::{Poll, PollYield, Threaded};
 use std::collections::BTreeSet;
 
+#[path = "../../service-spdk/tests/support/exchange.rs"]
+mod spdk_rpc;
+
 fn path_var(name: &str) -> Result<PathBuf> {
     PathBuf::from(env::var_os(name).with_context(|| format!("set {name}"))?)
         .canonicalize()
@@ -28,8 +31,20 @@ fn cpus(list: &str) -> Result<BTreeSet<u32>> {
     Ok(ids)
 }
 
-fn snapshot(f: &Fixture, db: &mut postgres::Client, service: Option<u32>) -> Result<Value> {
+fn snapshot(
+    f: &Fixture,
+    db: &mut postgres::Client,
+    service: Option<u32>,
+    ocf_stats: bool,
+) -> Result<Value> {
     let mut snapshot = f.snapshot()?;
+    if ocf_stats {
+        snapshot["ocf"] = spdk_rpc::call(
+            &f.path().join("store/spdk.sock"),
+            "bdev_ocf_get_stats",
+            json!({"name":"Wt"}),
+        )?;
+    }
     let row = db.query_one(
         "SELECT heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit
          FROM pg_statio_user_tables WHERE relid='pgbench_accounts'::regclass",
@@ -89,9 +104,8 @@ fn measure(
     root: &Path,
     clients: u32,
     cpu: u32,
-    workload: &str,
-    count: u32,
-    warmup_per_client: u32,
+    (workload, count, warmup_per_client): (&str, u32, u32),
+    geometry: Option<&results::ScanGeometry>,
 ) -> Result<Value> {
     let out = root.join(workload);
     fs::create_dir(&out)?;
@@ -144,7 +158,8 @@ fn measure(
     let mut db = f.connect()?;
     db.batch_execute("CHECKPOINT")?;
     let (pg, service) = f.process_ids()?;
-    let before = snapshot(f, &mut db, service)?;
+    let ocf_stats = geometry.is_some() && f.ocf_wt;
+    let before = snapshot(f, &mut db, service, ocf_stats)?;
     let mut resources = profile::Resources::new(pg, service)?;
     let reactor_pid = service.filter(|_| f.mode == Mode::SpdkService);
     let reactor_start = reactor_pid.map(profile::main_thread_cpu).transpose()?;
@@ -216,7 +231,7 @@ fn measure(
     let resources = resources.finish(true)?;
     write_json(&out.join("resources.json"), &resources)?;
     write_json(&out.join("stats-before.json"), &before)?;
-    let after = snapshot(f, &mut db, service)?;
+    let after = snapshot(f, &mut db, service, ocf_stats)?;
     write_json(&out.join("stats-after.json"), &after)?;
     if before.get("io_profile").is_some() {
         write_json(
@@ -226,11 +241,13 @@ fn measure(
     }
     let tx = results::transactions(&out)?;
     ensure!(tx.successful == count as usize, "fixed work differs");
-    Ok(
-        json!({"workload":workload,"transactions":tx,"pgbench_wall_s":timed,"final_checkpoint_s":checkpoint,
+    let mut row = json!({"workload":workload,"transactions":tx,"pgbench_wall_s":timed,"final_checkpoint_s":checkpoint,
         "total_s":timed+checkpoint,"groups":resources["groups"],"reactor_cpu_s":reactor,"reactor_cpu_percent":reactor.map(|s|100.*s/(timed+checkpoint)),
-        "reactor_schedstat":scheduler}),
-    )
+        "reactor_schedstat":scheduler});
+    if let Some(geometry) = geometry {
+        row["scan"] = json!(geometry.metrics(f.mode, &tx, &before, &after, Some(&resources))?);
+    }
+    Ok(row)
 }
 
 fn cpu_budget() -> Result<(BTreeSet<u32>, u32)> {
@@ -287,6 +304,24 @@ fn record_affinity(
         path,
         &json!({"postmaster":pg_mask,"backend":backend_mask,"service_threads":service_threads}),
     )
+}
+
+fn verify_events(f: &Fixture, dir: &Path, expected: usize) -> Result<()> {
+    use iceoryx2::prelude::{MessagingPattern, ServiceName, ipc};
+    use iceoryx2::service::Service;
+    let events = ipc::Service::details(
+        &ServiceName::new("pg_spd/events")?,
+        &pg_spd_protocol::shm::endpoint_config(&f.ipc_path())?,
+        MessagingPattern::Event,
+    )?
+    .context("missing IPC event service")?;
+    let max_id = events.static_details.event().event_id_max_value();
+    ensure!(
+        max_id == expected,
+        "unexpected event ID maximum in {}: {max_id}",
+        dir.display()
+    );
+    write_json(&dir.join("events.json"), &json!({"event_id_max": max_id}))
 }
 
 fn measure_idle(f: &Fixture, dir: &Path) -> Result<()> {
@@ -510,6 +545,18 @@ fn scan_capture() -> Result<()> {
     compare_services(Comparison::ScanCapture)
 }
 
+#[test]
+#[ignore = "requires upstream and patched PG19, isolated CPUs and an OCF-enabled SPDK service"]
+fn large_scans() -> Result<()> {
+    compare_services(Comparison::LargeScans { profile: false })
+}
+
+#[test]
+#[ignore = "separate bounded service captures for large_scans"]
+fn large_scans_profile() -> Result<()> {
+    compare_services(Comparison::LargeScans { profile: true })
+}
+
 fn scan_requests(dir: &Path, clients: u32, worker: bool, heap: u32) -> Result<Value> {
     use pg_spd_protocol::{Fork, Header, Operation};
     use pg_spd_service_file::profile::capture::Stream;
@@ -596,6 +643,7 @@ enum Comparison {
     FiveWay,
     DedicatedFiveWay,
     ScanCapture,
+    LargeScans { profile: bool },
     ServiceProfile,
     QueuedWrites,
     RoundTrip,
@@ -617,6 +665,130 @@ enum StorageOption {
     WorkerOcf,
 }
 
+type Arm<'a> = (
+    Mode,
+    &'a PathBuf,
+    &'static str,
+    Option<&'a PathBuf>,
+    StorageOption,
+);
+
+fn compare_large_scans(
+    arms: &[Arm<'_>],
+    server: &BTreeSet<u32>,
+    cpu: u32,
+    work: &Path,
+    out: &Path,
+    capture: bool,
+) -> Result<()> {
+    let stop = AtomicBool::new(false);
+    let mut rows = Vec::new();
+    // Short captures leave room for setup and fragmented reads in the header budget.
+    let scans = if capture { 32 } else { 128 };
+    let mut limits = [4, 8, 16];
+    for repetition in 1..=if capture { 1 } else { 3 } {
+        let mut order = arms.to_vec();
+        order.rotate_left(2 * (repetition - 1));
+        if repetition == 2 {
+            for pair in order.as_chunks_mut::<2>().0 {
+                pair.reverse();
+            }
+        }
+        for (mode, config, label, service, option) in order {
+            let worker = matches!(option, StorageOption::Worker | StorageOption::WorkerOcf);
+            let bin = PathBuf::from(process::text(Command::new(config).arg("--bindir"))?);
+            for pages in limits {
+                let mut opts = Cli::try_parse_from([
+                    "pg_spd_bench",
+                    "--modes",
+                    mode.name(),
+                    "--workload",
+                    "seq-scan",
+                    "--scan-scale",
+                    "2",
+                    "--scan-buffers-mib",
+                    "16",
+                    "--scan-combine-pages",
+                    &pages.to_string(),
+                ])?
+                .resolve()?;
+                opts.work_root = work.to_owned();
+                opts.ipc_root = Some("/dev/shm".into());
+                opts.profile_io_every = u32::from(capture);
+                if let Some(service) = service {
+                    opts.service.clone_from(service);
+                }
+                let case = format!("{repetition}-{label}-p{pages}");
+                let dir = out.join(&case);
+                fs::create_dir(&dir)?;
+                let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
+                f.postgres_cpu = server.last().copied();
+                f.worker_reads = worker;
+                if mode.service() {
+                    f.service_cpu = Some(0);
+                    f.service_clients = 16;
+                    f.spdk_depth = Some(pg_spd_service_file::ReactorDepth::QueuedWrites);
+                    f.ipc_mode = Poll;
+                    f.ocf_wt =
+                        matches!(option, StorageOption::QueuedOcf | StorageOption::WorkerOcf);
+                    f.capture_requests = capture;
+                }
+                f.provision_pgbench(&opts, &stop, mode.service(), None)?;
+                f.connect()?
+                    .batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
+                f.restart_pg(&stop)?;
+                let mut db = f.connect()?;
+                let settings = db.query_one(
+                    "SELECT current_setting('io_method'), setting::int,
+                     pg_size_bytes(current_setting('shared_buffers')), pg_relation_filenode('pgbench_accounts')
+                     FROM pg_settings WHERE name='io_combine_limit'", &[])?;
+                ensure!(
+                    settings.get::<_, String>(0) == if worker { "worker" } else { "sync" }
+                        && settings.get::<_, i32>(1) == pages
+                        && settings.get::<_, i64>(2) == 16 << 20,
+                    "unexpected scan settings for {case}"
+                );
+                let heap = settings.get::<_, u32>(3);
+                if mode.service() {
+                    verify_events(&f, &dir, 0)?;
+                    let policy = db.query_one(
+                        "SELECT current_setting('pg_spd.worker_reads')::bool,
+                         current_setting('pg_spd.checkpoint_writes')::bool",
+                        &[],
+                    )?;
+                    ensure!(
+                        policy.get::<_, bool>(0) == worker && policy.get::<_, bool>(1),
+                        "unexpected service policy for {case}"
+                    );
+                }
+                record_affinity(&f, &mut db, &dir.join("affinity.json"), server)?;
+                verify_data_io(&f, &mut db, &dir)?;
+                let geometry = f.scan_geometry()?;
+                drop(db);
+                let mut row = measure(&f, &dir, 1, cpu, ("scan", scans, 32), Some(&geometry))?;
+                f.restart_pg(&stop)?;
+                f.verify(opts.scale)?;
+                f.finish(false)?;
+                row["backend"] = json!(label);
+                row["repetition"] = json!(repetition);
+                row["combine_pages"] = json!(pages);
+                row["profile_io_every"] = json!(opts.profile_io_every);
+                if capture {
+                    row["capture"] = scan_requests(&dir, 1, worker, heap)?;
+                }
+                println!(
+                    "{case}: {} scans/s, p99 {} ms",
+                    row["transactions"]["tps"], row["transactions"]["p99_ms"]
+                );
+                rows.push(row);
+                write_json(&out.join("rows.json"), &rows)?;
+            }
+        }
+        limits.rotate_left(1);
+    }
+    Ok(())
+}
+
 fn compare_services(comparison: Comparison) -> Result<()> {
     use StorageOption::{Ocf, PgDirect, Queued, QueuedOcf, SplitOcf, Standard, Worker, WorkerOcf};
     let (server, cpu) = cpu_budget()?;
@@ -625,9 +797,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let round_trip = matches!(comparison, Comparison::RoundTrip);
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
     let dedicated = matches!(comparison, Comparison::DedicatedFiveWay);
+    let large_scans = matches!(comparison, Comparison::LargeScans { .. });
     let scan_capture = matches!(comparison, Comparison::ScanCapture);
     let isolated_clients = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
-    let isolated = isolated_clients || dedicated || scan_capture;
+    let isolated = isolated_clients || dedicated || scan_capture || large_scans;
     let queued_clients = round_trip || isolated_clients;
     let clients_only =
         matches!(comparison, Comparison::Client | Comparison::IdleYield) || queued_clients;
@@ -641,6 +814,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         comparison,
         Comparison::ServiceProfile
             | Comparison::ScanCapture
+            | Comparison::LargeScans { profile: true }
             | Comparison::Placement { profile: true }
             | Comparison::OwnerChecks { profile: true }
             | Comparison::EventDrain { profile: true }
@@ -648,11 +822,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let current_services =
         matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile) || dedicated;
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
-    let worker_probe = matches!(comparison, Comparison::WorkerReads) || scan_capture;
+    let worker_probe = matches!(comparison, Comparison::WorkerReads) || scan_capture || large_scans;
     let queued_only = current_services || worker_probe || placement;
     let control = if event_drain {
         Some(patched.clone())
-    } else if clients_only || mixed || direct_io || matches!(comparison, Comparison::Backends) {
+    } else if clients_only
+        || mixed
+        || direct_io
+        || (large_scans && !profiling)
+        || matches!(comparison, Comparison::Backends)
+    {
         let control = path_var(if clients_only {
             "PG_SPD_BENCH_TEST_CONTROL_PG_CONFIG"
         } else {
@@ -689,7 +868,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 "PostgreSQL build mismatch: {flag}"
             );
         }
-        if clients_only {
+        if large_scans {
+            arms.push((Mode::Md, control, "vanilla-sync", None, Standard));
+            arms.push((Mode::Md, control, "vanilla-worker", None, Worker));
+        } else if clients_only {
             if let Some(file) = &file {
                 arms.push((
                     Mode::FileService,
@@ -831,6 +1013,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         "extension":process::text(Command::new("sha256sum").arg(PathBuf::from(pg(&patched,"--pkglibdir")?).join("pg_spd.so")))?,
         "cpu_topology":process::text(Command::new("lscpu").arg("-e=CPU,CORE,SOCKET,NODE"))?,"server_cpus":server,"client_cpu":cpu}),
     )?;
+    if large_scans {
+        return compare_large_scans(&arms, &server, cpu, &work, &out, profiling);
+    }
     let mut rows = vec![];
     let client_counts: &[u32] = match comparison {
         Comparison::ReadDepth
@@ -991,20 +1176,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
                 if event_drain || ((dedicated || scan_capture) && mode.service()) {
-                    use iceoryx2::prelude::{MessagingPattern, ServiceName, ipc};
-                    use iceoryx2::service::Service;
-                    let events = ipc::Service::details(
-                        &ServiceName::new("pg_spd/events")?,
-                        &pg_spd_protocol::shm::endpoint_config(&f.ipc_path())?,
-                        MessagingPattern::Event,
-                    )?
-                    .context("missing IPC event service")?;
-                    let max_id = events.static_details.event().event_id_max_value();
-                    ensure!(
-                        max_id == if label == "ocf-control" { 255 } else { 0 },
-                        "unexpected event ID maximum for {case}: {max_id}"
-                    );
-                    write_json(&dir.join("events.json"), &json!({"event_id_max": max_id}))?;
+                    verify_events(&f, &dir, if label == "ocf-control" { 255 } else { 0 })?;
                 }
                 if direct_io || profiling || placement || isolated {
                     verify_data_io(&f, &mut db, &dir)?;
@@ -1037,7 +1209,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     let before_scan = (worker_probe && wl == "scan")
                         .then(|| worker_calls(&mut db))
                         .transpose()?;
-                    let mut row = measure(&f, &dir, clients, cpu, wl, n, warmup)?;
+                    let mut row = measure(&f, &dir, clients, cpu, (wl, n, warmup), None)?;
                     if placement && profiling && wl == "point" {
                         f.signal_profile(false)?;
                     }
@@ -1167,7 +1339,7 @@ fn postgres_memory_control() -> Result<()> {
                     )?;
                     let (geometry, shared) = f.scan_plan()?;
                     ensure!(shared == mib * 1024 * 1024, "wrong measurement buffer pool");
-                    let mut row = measure(&f, &dir, 1, cpu, wl, n, warmup)?;
+                    let mut row = measure(&f, &dir, 1, cpu, (wl, n, warmup), None)?;
                     row["mode"] = json!(mode.name());
                     row["pool_mib"] = json!(mib);
                     row["heap_pages"] = json!(geometry.heap_pages);

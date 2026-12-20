@@ -197,6 +197,10 @@ impl Fixture {
             writeln!(config, "io_combine_limit = {pages}")?;
         }
         #[cfg(test)]
+        if self.mode == Mode::Md && self.worker_reads {
+            writeln!(config, "io_method = 'worker'")?;
+        }
+        #[cfg(test)]
         if self.direct_data {
             ensure!(
                 self.mode == Mode::Md,

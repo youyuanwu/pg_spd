@@ -117,8 +117,8 @@ All eight windows read 24,408-24,429 heap pages each. Smaller requests
 exposed overlap on slow AIO (95.5% with workers, including 5,527 depth-four
 admissions), but generated about 76% more IPC exchanges. OCF worker overlap
 was only 1.17%. One pass does not establish a stable throughput gain.
-Next, test a larger heap and pool with enough pins for multiple combined
-reads, keeping both fixed across arms. Preserve independent PostgreSQL
+The [larger heap and pool experiment](large-scans.md) tests multiple
+combined reads with both sizes fixed across arms. Preserve independent PostgreSQL
 completion progress; an issuer-only reaper is [unsafe](../architecture/postgresql-smgr-api.md#asynchronous-service-reads).
 
 ## Reproduction
