@@ -112,6 +112,30 @@ New clients still notify unnamed servers, including older builds. The server
 always notifies the requesting client after sending a reply, so PostgreSQL
 can continue to block on its normal wait set.
 
+### Experimental polling for an uncontended reader
+
+`solo-poll` is an opt-in **extension** feature that includes `adaptive-poll`.
+Build for a stopped PostgreSQL installation, for example:
+
+```sh
+cargo pgrx install --release --package pg_spd --features retained-token,solo-poll \
+  --pg-config "$PGRX_HOME/pg19/bin/pg_config" --cargo=--locked
+```
+
+For synchronous reads against a polling server, the client samples the
+existing shared `sync_readv` call count after the first empty poll. After
+16 consecutive increments of exactly one it allows up to 22 us instead
+of 10 us. A gap, repeat or missing observation at the budget check resets
+the streak. This is a hint about competing readers, not a count of active
+sessions. It does not change the miss backoff, deadlines, ownership checks,
+reply notifications or PostgreSQL wait set. Worker mode keeps the ordinary
+adaptive budget. Nonpolling services do not spin.
+
+The [paired SQL tests](../investigations/ipc-wakeups.md) found faster
+single-client cached scans at higher PostgreSQL CPU cost, not a general
+throughput gain. Leave it off for the standard comparison. Rebuild with
+`adaptive-poll` instead of `solo-poll` to restore the 10 us limit.
+
 ## Client owner checks
 
 Clients construct a monitor for the original owner's node token using the pinned

@@ -132,6 +132,8 @@ not necessarily the current defaults.
 | Can growth avoid blocking unrelated work? | [File growth and sync](../investigations/growth-sync.md) |
 | How much does cross-process IPC cost? | [Matched transport replay](../investigations/transport-replay.md) |
 | How does pg_spd compare with bare iceoryx2 and published IPC benchmarks? | [IPC latency references](../investigations/ipc-reference.md) |
+| Do cheaper token lookups or single-pass loan writes improve SQL? | [Paired IPC builds and PostgreSQL results](../investigations/ipc-loans.md) |
+| When is PostgreSQL waiting for storage versus resuming after a reply? | [Matched wakeup traces and contention-sensitive polling](../investigations/ipc-wakeups.md) |
 | Why do file-backed SPDK scans miss the Linux page cache? | [AIO and OCF write-through](../investigations/spdk-page-cache.md) |
 | Does a flush protect volatile OCF write-back data? | [Cache-loss and failed-drain tests](../investigations/spdk-ocf-write-back.md) |
 | Does higher admission depth improve throughput? | [SPDK read and write concurrency](../investigations/spdk-concurrency.md) |

@@ -16,6 +16,11 @@ coincided with relation growth on **both** services. These are separate
 optimization targets. The earlier five-way comparison below also includes
 direct I/O controls, which the backend attribution run omitted.
 
+In a separate [paired extension comparison](../investigations/ipc-wakeups.md),
+opt-in `solo-poll` raised cached SPDK scans from 87.49 to 110.27/s with
+one client, using more PostgreSQL CPU. Four-client scans went from 142.88
+to 141.93/s. This changes neither the defaults nor the upstream comparison.
+
 ## Dedicated storage CPU on PG19
 
 With **the same PostgreSQL CPU allocation** in every arm, queued SPDK with

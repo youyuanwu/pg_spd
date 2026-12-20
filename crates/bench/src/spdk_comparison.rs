@@ -560,6 +560,18 @@ fn owner_checks_profile() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires paired extension and OCF service builds, identical PG19 and isolated CPUs"]
+fn ipc_pair() -> Result<()> {
+    compare_services(Comparison::IpcPair { profile: false })
+}
+
+#[test]
+#[ignore = "separate instrumented pass for ipc_pair"]
+fn ipc_pair_profile() -> Result<()> {
+    compare_services(Comparison::IpcPair { profile: true })
+}
+
+#[test]
 #[ignore = "requires patched PG19 and two OCF-enabled SPDK services with different event capacities"]
 fn event_drain() -> Result<()> {
     compare_services(Comparison::EventDrain { profile: false })
@@ -702,6 +714,7 @@ enum Comparison {
     WorkerReads,
     Placement { profile: bool },
     OwnerChecks { profile: bool },
+    IpcPair { profile: bool },
     EventDrain { profile: bool },
 }
 
@@ -954,18 +967,20 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let patched = path_var("PG_SPD_BENCH_TEST_PG_CONFIG")?;
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let round_trip = matches!(comparison, Comparison::RoundTrip);
+    let ipc_pair = matches!(comparison, Comparison::IpcPair { .. });
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
     let backend_path = matches!(comparison, Comparison::BackendPath { .. });
     let dedicated = matches!(comparison, Comparison::DedicatedFiveWay) || backend_path;
     let large_scans = matches!(comparison, Comparison::LargeScans { .. });
     let capacity = matches!(comparison, Comparison::OcfCapacity);
     let scan_capture = matches!(comparison, Comparison::ScanCapture);
-    let isolated_clients = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
+    let isolated_clients =
+        matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain || ipc_pair;
     let isolated = isolated_clients || dedicated || scan_capture || large_scans || capacity;
     let queued_clients = round_trip || isolated_clients;
     let clients_only =
         matches!(comparison, Comparison::Client | Comparison::IdleYield) || queued_clients;
-    let control_service = (round_trip || event_drain)
+    let control_service = (round_trip || event_drain || ipc_pair)
         .then(|| path_var("PG_SPD_BENCH_TEST_CONTROL_SERVICE"))
         .transpose()?;
     let mixed = matches!(comparison, Comparison::MixedUpstream);
@@ -982,6 +997,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             | Comparison::LargeScans { profile: true }
             | Comparison::Placement { profile: true }
             | Comparison::OwnerChecks { profile: true }
+            | Comparison::IpcPair { profile: true }
             | Comparison::EventDrain { profile: true }
     );
     let current_services =
@@ -1163,6 +1179,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             );
         }
         builds[0]["service"] = json!(control_hash);
+        if ipc_pair {
+            builds[1]["service"] = json!(service_hash);
+        }
     }
     if clients_only {
         let hash =
@@ -1171,7 +1190,13 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             hash(0, "postgres") == hash(1, "postgres"),
             "different postgres binaries"
         );
-        if !event_drain {
+        if ipc_pair {
+            ensure!(
+                hash(0, "extension") != hash(1, "extension")
+                    || hash(0, "service") != hash(1, "service"),
+                "identical IPC builds"
+            );
+        } else if !event_drain {
             ensure!(
                 hash(0, "extension") != hash(1, "extension"),
                 "identical client extensions"
@@ -1212,6 +1237,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         if profiling { 2 } else { 4 }
     } else if profiling {
         1
+    } else if ipc_pair {
+        4
     } else if direct_io || queue_probe || worker_probe || isolated {
         arms.len()
     } else {
@@ -1307,8 +1334,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     f.postgres_cpu = server.last().copied();
                 }
                 f.capture_requests = scan_capture;
-                f.track_io_timing = backend_path && profiling;
-                if (dedicated || scan_capture) && mode.service() {
+                f.track_io_timing = (backend_path || ipc_pair) && profiling;
+                if (dedicated || scan_capture || ipc_pair) && mode.service() {
                     f.service_cpu = Some(0);
                 }
                 if worker_probe {
@@ -1377,8 +1404,16 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
-                if event_drain || ((dedicated || scan_capture) && mode.service()) {
-                    verify_events(&f, &dir, if label == "ocf-control" { 255 } else { 0 })?;
+                if event_drain || ((dedicated || scan_capture || ipc_pair) && mode.service()) {
+                    verify_events(
+                        &f,
+                        &dir,
+                        if event_drain && label == "ocf-control" {
+                            255
+                        } else {
+                            0
+                        },
+                    )?;
                 }
                 if direct_io || profiling || placement || isolated {
                     verify_data_io(&f, &mut db, &dir)?;
