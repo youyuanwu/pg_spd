@@ -105,9 +105,9 @@ No OCF errors or dirty lines were observed. A 128 MiB attempt failed
 cache attachment for insufficient free SPDK memory at the same 1 GiB
 reservation and produced no measurements.
 
-Next test several working sets, including ones larger than the cache,
-before recommending a size or changing the admission policy. This is
-file-backed AIO with volatile write-through caching, not NVMe.
+The [follow-up sizing comparison](ocf-capacity.md) tests several working
+sets, including one larger than the cache, using the new opt-in size flag.
+This is file-backed AIO with volatile write-through caching, not NVMe.
 
 ## Reproduction
 

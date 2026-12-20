@@ -49,6 +49,8 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
+    #[cfg(test)]
+    pub ocf_cache_mib: Option<u32>,
     pub service_clients: usize,
     #[cfg(test)]
     pub worker_reads: bool,
@@ -97,6 +99,8 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            #[cfg(test)]
+            ocf_cache_mib: None,
             service_clients: pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
             #[cfg(test)]
             worker_reads: false,
@@ -484,6 +488,10 @@ impl Fixture {
         }
         if self.ocf_wt {
             command.arg("--ocf-wt");
+        }
+        #[cfg(test)]
+        if let Some(mib) = self.ocf_cache_mib {
+            command.arg("--ocf-cache-mib").arg(mib.to_string());
         }
         #[cfg(test)]
         match self.ipc_mode {

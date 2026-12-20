@@ -31,19 +31,23 @@ fn cpus(list: &str) -> Result<BTreeSet<u32>> {
     Ok(ids)
 }
 
+fn ocf_stats(f: &Fixture) -> Result<Value> {
+    Ok(spdk_rpc::call(
+        &f.path().join("store/spdk.sock"),
+        "bdev_ocf_get_stats",
+        json!({"name":"Wt"}),
+    )?)
+}
+
 fn snapshot(
     f: &Fixture,
     db: &mut postgres::Client,
     service: Option<u32>,
-    ocf_stats: bool,
+    include_ocf: bool,
 ) -> Result<Value> {
     let mut snapshot = f.snapshot()?;
-    if ocf_stats {
-        snapshot["ocf"] = spdk_rpc::call(
-            &f.path().join("store/spdk.sock"),
-            "bdev_ocf_get_stats",
-            json!({"name":"Wt"}),
-        )?;
+    if include_ocf {
+        snapshot["ocf"] = ocf_stats(f)?;
     }
     let row = db.query_one(
         "SELECT heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit
@@ -158,7 +162,7 @@ fn measure(
     let mut db = f.connect()?;
     db.batch_execute("CHECKPOINT")?;
     let (pg, service) = f.process_ids()?;
-    let ocf_stats = geometry.is_some() && f.ocf_wt;
+    let ocf_stats = f.ocf_wt && (geometry.is_some() || f.ocf_cache_mib.is_some());
     let before = snapshot(f, &mut db, service, ocf_stats)?;
     let mut resources = profile::Resources::new(pg, service)?;
     let reactor_pid = service.filter(|_| f.mode == Mode::SpdkService);
@@ -557,6 +561,12 @@ fn large_scans_profile() -> Result<()> {
     compare_services(Comparison::LargeScans { profile: true })
 }
 
+#[test]
+#[ignore = "requires patched PG19, isolated CPUs and a size-configurable OCF service"]
+fn ocf_capacity() -> Result<()> {
+    compare_services(Comparison::OcfCapacity)
+}
+
 fn scan_requests(dir: &Path, clients: u32, worker: bool, heap: u32) -> Result<Value> {
     use pg_spd_protocol::{Fork, Header, Operation};
     use pg_spd_service_file::profile::capture::Stream;
@@ -644,6 +654,7 @@ enum Comparison {
     DedicatedFiveWay,
     ScanCapture,
     LargeScans { profile: bool },
+    OcfCapacity,
     ServiceProfile,
     QueuedWrites,
     RoundTrip,
@@ -672,6 +683,149 @@ type Arm<'a> = (
     Option<&'a PathBuf>,
     StorageOption,
 );
+
+fn prepare_scan(
+    f: &mut Fixture,
+    opts: &Options,
+    server: &BTreeSet<u32>,
+    dir: &Path,
+    stop: &AtomicBool,
+) -> Result<(results::ScanGeometry, u32)> {
+    f.postgres_cpu = server.last().copied();
+    if f.mode.service() {
+        f.service_cpu = Some(0);
+        f.service_clients = 16;
+        f.spdk_depth = Some(pg_spd_service_file::ReactorDepth::QueuedWrites);
+        f.ipc_mode = Poll;
+    }
+    f.provision_pgbench(opts, stop, f.mode.service(), None)?;
+    f.connect()?
+        .batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
+    f.restart_pg(stop)?;
+    let mut db = f.connect()?;
+    let settings = db.query_one(
+        "SELECT current_setting('io_method'), setting::int,
+         pg_size_bytes(current_setting('shared_buffers')), pg_relation_filenode('pgbench_accounts')
+         FROM pg_settings WHERE name='io_combine_limit'",
+        &[],
+    )?;
+    ensure!(
+        settings.get::<_, String>(0) == if f.worker_reads { "worker" } else { "sync" }
+            && u32::try_from(settings.get::<_, i32>(1))?
+                == opts.scan_combine_pages.context("missing combine limit")?
+            && settings.get::<_, i64>(2) == i64::from(opts.shared_buffers_mib) << 20,
+        "unexpected scan settings in {}",
+        dir.display()
+    );
+    if f.mode.service() {
+        verify_events(f, dir, 0)?;
+        let policy = db.query_one(
+            "SELECT current_setting('pg_spd.worker_reads')::bool,
+             current_setting('pg_spd.checkpoint_writes')::bool",
+            &[],
+        )?;
+        ensure!(
+            policy.get::<_, bool>(0) == f.worker_reads && policy.get::<_, bool>(1),
+            "unexpected service policy in {}",
+            dir.display()
+        );
+    }
+    record_affinity(f, &mut db, &dir.join("affinity.json"), server)?;
+    verify_data_io(f, &mut db, dir)?;
+    Ok((f.scan_geometry()?, settings.get(3)))
+}
+
+fn compare_ocf_capacity(
+    bin: &Path,
+    service: &Path,
+    server: &BTreeSet<u32>,
+    cpu: u32,
+    work: &Path,
+    out: &Path,
+) -> Result<()> {
+    let stop = AtomicBool::new(false);
+    let mut rows = Vec::new();
+    let mut scales = [1, 2, 4];
+    let mut sizes = [64, 72, 80];
+    for repetition in 1..=3 {
+        for scale in scales {
+            for mib in sizes {
+                let mut opts = Cli::try_parse_from([
+                    "pg_spd_bench",
+                    "--modes",
+                    "spdk-service",
+                    "--workload",
+                    "seq-scan",
+                    "--scan-buffers-mib",
+                    "8",
+                    "--scan-combine-pages",
+                    "8",
+                ])?
+                .resolve()?;
+                // The scale-four case is confined to the disposable 256 MiB SPDK fixture.
+                opts.scale = scale;
+                opts.work_root = work.to_owned();
+                opts.ipc_root = Some("/dev/shm".into());
+                opts.service = service.to_owned();
+                let case = format!("{repetition}-s{scale}-{mib}m");
+                let dir = out.join(&case);
+                fs::create_dir(&dir)?;
+                let mut f = Fixture::new(&opts, &dir, bin, Mode::SpdkService)?;
+                f.worker_reads = true;
+                f.ocf_wt = true;
+                f.ocf_cache_mib = Some(mib);
+                let (geometry, _) = prepare_scan(&mut f, &opts, server, &dir, &stop)?;
+                let stats = ocf_stats(&f)?;
+                let lines = |key: &str| {
+                    stats["usage"][key]["count"]
+                        .as_u64()
+                        .with_context(|| format!("missing OCF {key}"))
+                };
+                let usable_kib = 4 * (lines("occupancy")? + lines("free")?);
+                let log = fs::read_to_string(dir.join("service.log"))?;
+                let metadata_kib: u64 = log
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once("Wt: Metadata size on device: ")?
+                            .1
+                            .strip_suffix(" kiB")
+                    })
+                    .context("missing OCF metadata size")?
+                    .parse()?;
+                ensure!(
+                    usable_kib + metadata_kib == u64::from(mib) * 1024,
+                    "unexpected OCF device size for {case}"
+                );
+                for (name, n, warmup) in [("scan", 64, 16), ("point", 8192, 128)] {
+                    let mut row = measure(
+                        &f,
+                        &dir,
+                        1,
+                        cpu,
+                        (name, n, warmup),
+                        (name == "scan").then_some(&geometry),
+                    )?;
+                    row["scale"] = json!(scale);
+                    row["cache_mib"] = json!(mib);
+                    row["usable_kib"] = json!(usable_kib);
+                    row["repetition"] = json!(repetition);
+                    println!(
+                        "{case} {name}: {} TPS, p99 {} ms",
+                        row["transactions"]["tps"], row["transactions"]["p99_ms"]
+                    );
+                    rows.push(row);
+                }
+                f.restart_pg(&stop)?;
+                f.verify(scale)?;
+                f.finish(false)?;
+                write_json(&out.join("rows.json"), &rows)?;
+            }
+        }
+        scales.rotate_left(1);
+        sizes.rotate_left(1);
+    }
+    Ok(())
+}
 
 fn compare_large_scans(
     arms: &[Arm<'_>],
@@ -722,49 +876,13 @@ fn compare_large_scans(
                 let dir = out.join(&case);
                 fs::create_dir(&dir)?;
                 let mut f = Fixture::new(&opts, &dir, &bin, mode)?;
-                f.postgres_cpu = server.last().copied();
                 f.worker_reads = worker;
                 if mode.service() {
-                    f.service_cpu = Some(0);
-                    f.service_clients = 16;
-                    f.spdk_depth = Some(pg_spd_service_file::ReactorDepth::QueuedWrites);
-                    f.ipc_mode = Poll;
                     f.ocf_wt =
                         matches!(option, StorageOption::QueuedOcf | StorageOption::WorkerOcf);
                     f.capture_requests = capture;
                 }
-                f.provision_pgbench(&opts, &stop, mode.service(), None)?;
-                f.connect()?
-                    .batch_execute("ALTER SYSTEM SET checkpoint_timeout='15min'")?;
-                f.restart_pg(&stop)?;
-                let mut db = f.connect()?;
-                let settings = db.query_one(
-                    "SELECT current_setting('io_method'), setting::int,
-                     pg_size_bytes(current_setting('shared_buffers')), pg_relation_filenode('pgbench_accounts')
-                     FROM pg_settings WHERE name='io_combine_limit'", &[])?;
-                ensure!(
-                    settings.get::<_, String>(0) == if worker { "worker" } else { "sync" }
-                        && settings.get::<_, i32>(1) == pages
-                        && settings.get::<_, i64>(2) == 16 << 20,
-                    "unexpected scan settings for {case}"
-                );
-                let heap = settings.get::<_, u32>(3);
-                if mode.service() {
-                    verify_events(&f, &dir, 0)?;
-                    let policy = db.query_one(
-                        "SELECT current_setting('pg_spd.worker_reads')::bool,
-                         current_setting('pg_spd.checkpoint_writes')::bool",
-                        &[],
-                    )?;
-                    ensure!(
-                        policy.get::<_, bool>(0) == worker && policy.get::<_, bool>(1),
-                        "unexpected service policy for {case}"
-                    );
-                }
-                record_affinity(&f, &mut db, &dir.join("affinity.json"), server)?;
-                verify_data_io(&f, &mut db, &dir)?;
-                let geometry = f.scan_geometry()?;
-                drop(db);
+                let (geometry, heap) = prepare_scan(&mut f, &opts, server, &dir, &stop)?;
                 let mut row = measure(&f, &dir, 1, cpu, ("scan", scans, 32), Some(&geometry))?;
                 f.restart_pg(&stop)?;
                 f.verify(opts.scale)?;
@@ -798,9 +916,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
     let dedicated = matches!(comparison, Comparison::DedicatedFiveWay);
     let large_scans = matches!(comparison, Comparison::LargeScans { .. });
+    let capacity = matches!(comparison, Comparison::OcfCapacity);
     let scan_capture = matches!(comparison, Comparison::ScanCapture);
     let isolated_clients = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
-    let isolated = isolated_clients || dedicated || scan_capture || large_scans;
+    let isolated = isolated_clients || dedicated || scan_capture || large_scans || capacity;
     let queued_clients = round_trip || isolated_clients;
     let clients_only =
         matches!(comparison, Comparison::Client | Comparison::IdleYield) || queued_clients;
@@ -823,7 +942,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile) || dedicated;
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
     let worker_probe = matches!(comparison, Comparison::WorkerReads) || scan_capture || large_scans;
-    let queued_only = current_services || worker_probe || placement;
+    let queued_only = current_services || worker_probe || placement || capacity;
     let control = if event_drain {
         Some(patched.clone())
     } else if clients_only
@@ -1015,6 +1134,10 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     )?;
     if large_scans {
         return compare_large_scans(&arms, &server, cpu, &work, &out, profiling);
+    }
+    if capacity {
+        let bin = PathBuf::from(pg(&patched, "--bindir")?);
+        return compare_ocf_capacity(&bin, &spdk_service, &server, cpu, &work, &out);
     }
     let mut rows = vec![];
     let client_counts: &[u32] = match comparison {

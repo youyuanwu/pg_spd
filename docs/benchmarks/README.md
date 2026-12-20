@@ -138,6 +138,7 @@ not necessarily the current defaults.
 | Can one client overlap independent reads? | [Single-port read pipeline](../investigations/read-pipeline.md) |
 | Do SQL scans overlap reads, and what does replaying their exact ranges gain? | [Scan capture and pipeline replay](../investigations/scan-replay.md) |
 | Do workers overlap larger reads, and how much OCF space is usable? | [Larger scans and OCF capacity](../investigations/large-scans.md) |
+| When does increasing the OCF device help scans or point reads? | [OCF sizing across working sets](../investigations/ocf-capacity.md) |
 | Do PostgreSQL I/O workers improve routed SQL reads? | [Worker-owned service reads](../investigations/pg-worker-reads.md) |
 | What changes when PostgreSQL also uses direct I/O? | [Native direct I/O vs SPDK](../investigations/spdk-direct-io.md) |
 | Can one checkpointer overlap writes? | [Queued SPDK writes](../investigations/spdk-queued-writes.md) |

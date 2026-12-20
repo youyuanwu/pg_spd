@@ -33,6 +33,10 @@ read requests. At an eight-page combine limit with workers it delivered
 19.06 scans/s versus buffered upstream's 86.08. A private 80 MiB OCF
 device served all timed reads from cache and reached 65.78 scans/s.
 This was a capacity diagnostic, not a new default.
+The [follow-up sizing comparison](../investigations/ocf-capacity.md)
+kept the PG pool at 8 MiB across three heap sizes. Increasing the OCF
+device from 64 to 72 MiB made the 25.62 MiB heap scan 5.34x faster,
+but scans of the 51.23 MiB heap still bypassed the cache at 80 MiB.
 
 ## Earlier five-way comparison with a shared CPU budget
 

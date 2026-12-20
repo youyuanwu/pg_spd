@@ -36,13 +36,25 @@ private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.
 The default build does not link OCF; it rejects the flag, and even an
 OCF-enabled binary uses plain AIO unless requested.
 
-The cache is a fresh 64 MiB malloc bdev in write-through mode with 4 KiB
-lines; the AIO image remains the backing store. The device size includes
-OCF metadata. On the [tested SDK](../investigations/large-scans.md), only
-28.375 MiB was usable for cache lines. Check actual occupancy, free lines
-and pass-through reads rather than assuming that a heap fits.
-Neither the cache contents nor
-the cache device must survive a restart. Blobstore still issues explicit
+The cache is a fresh RAM bdev in write-through mode with 4 KiB lines;
+the AIO image remains the backing store. `--ocf-wt` alone uses 64 MiB.
+Add `--ocf-cache-mib N` to `serve` to select a whole number of MiB from
+64 through 80. The size option requires `--ocf-wt`; it does not enable
+caching by itself. For example:
+
+```sh
+pg_spd_service_spdk serve "$store" "$ipc" "$cluster_id" --ocf-wt --ocf-cache-mib 72
+```
+
+This is the **device size including OCF metadata**, not usable capacity.
+On the [tested SDK](../investigations/ocf-capacity.md), 64, 72 and 80 MiB
+left 28.375, 36.375 and 44.125 MiB for cache lines. Check occupancy, free
+lines and pass-through reads rather than assuming a heap fits. The limit
+keeps the tested range within the existing memory reservation; a 128 MiB
+device [failed attachment](../investigations/large-scans.md) at that budget.
+
+Change size on a subsequent service start, not on a live mount. Neither the
+cache contents nor the cache device must survive a restart. Blobstore still issues explicit
 flushes through the selected bdev; never switch the live cache mode or treat
 RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
 in its plain mode: the pinned module's request pools initialize at startup
