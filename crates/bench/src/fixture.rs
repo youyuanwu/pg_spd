@@ -55,6 +55,8 @@ pub struct Fixture {
     #[cfg(test)]
     pub worker_reads: bool,
     #[cfg(test)]
+    pub track_io_timing: bool,
+    #[cfg(test)]
     pub direct_data: bool,
     #[cfg(test)]
     pub postgres_cpu: Option<u32>,
@@ -104,6 +106,8 @@ impl Fixture {
             service_clients: pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
             #[cfg(test)]
             worker_reads: false,
+            #[cfg(test)]
+            track_io_timing: false,
             #[cfg(test)]
             direct_data: false,
             #[cfg(test)]
@@ -199,6 +203,10 @@ impl Fixture {
         )?;
         if let Some(pages) = options.scan_combine_pages {
             writeln!(config, "io_combine_limit = {pages}")?;
+        }
+        #[cfg(test)]
+        if self.track_io_timing {
+            writeln!(config, "track_io_timing = on\ntrack_wal_io_timing = on")?;
         }
         #[cfg(test)]
         if self.mode == Mode::Md && self.worker_reads {

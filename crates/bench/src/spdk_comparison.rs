@@ -181,6 +181,9 @@ fn measure(
     let mut verified = false;
     let exe = PathBuf::from(cmd.get_program()).canonicalize()?;
     let mut cmd = pinned(&cmd, cpu);
+    if f.track_io_timing {
+        cmd.env("PGAPPNAME", format!("spd-timed-{workload}"));
+    }
     cmd.arg("-t")
         .arg((count / clients).to_string())
         .arg("-l")
@@ -235,6 +238,18 @@ fn measure(
     let resources = resources.finish(true)?;
     write_json(&out.join("resources.json"), &resources)?;
     write_json(&out.join("stats-before.json"), &before)?;
+    if f.track_io_timing {
+        // pgbench can exit before the backends flush their final pg_stat_io counters.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let name = format!("spd-timed-{workload}");
+        while !db.query(
+            "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1",
+            &[&name],
+        )?.is_empty() {
+            ensure!(Instant::now() < deadline, "timed {workload} sessions did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     let after = snapshot(f, &mut db, service, ocf_stats)?;
     write_json(&out.join("stats-after.json"), &after)?;
     if before.get("io_profile").is_some() {
@@ -245,6 +260,19 @@ fn measure(
     }
     let tx = results::transactions(&out)?;
     ensure!(tx.successful == count as usize, "fixed work differs");
+    if f.track_io_timing {
+        let commits = |snapshot: &Value| {
+            snapshot["database"]["xact_commit"]
+                .as_u64()
+                .context("missing committed transactions")
+        };
+        ensure!(
+            commits(&after)?
+                .checked_sub(commits(&before)?)
+                .is_some_and(|n| n >= u64::from(count)),
+            "incomplete PostgreSQL statistics for {workload}"
+        );
+    }
     let mut row = json!({"workload":workload,"transactions":tx,"pgbench_wall_s":timed,"final_checkpoint_s":checkpoint,
         "total_s":timed+checkpoint,"groups":resources["groups"],"reactor_cpu_s":reactor,"reactor_cpu_percent":reactor.map(|s|100.*s/(timed+checkpoint)),
         "reactor_schedstat":scheduler});
@@ -567,6 +595,18 @@ fn ocf_capacity() -> Result<()> {
     compare_services(Comparison::OcfCapacity)
 }
 
+#[test]
+#[ignore = "requires upstream and patched PG19, both release services and isolated CPUs"]
+fn backend_path() -> Result<()> {
+    compare_services(Comparison::BackendPath { profile: false })
+}
+
+#[test]
+#[ignore = "separate PostgreSQL I/O timing and IPC profiles for backend_path"]
+fn backend_path_profile() -> Result<()> {
+    compare_services(Comparison::BackendPath { profile: true })
+}
+
 fn scan_requests(dir: &Path, clients: u32, worker: bool, heap: u32) -> Result<Value> {
     use pg_spd_protocol::{Fork, Header, Operation};
     use pg_spd_service_file::profile::capture::Stream;
@@ -655,6 +695,7 @@ enum Comparison {
     ScanCapture,
     LargeScans { profile: bool },
     OcfCapacity,
+    BackendPath { profile: bool },
     ServiceProfile,
     QueuedWrites,
     RoundTrip,
@@ -914,7 +955,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let spdk_service = path_var("PG_SPD_BENCH_TEST_SERVICE")?;
     let round_trip = matches!(comparison, Comparison::RoundTrip);
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
-    let dedicated = matches!(comparison, Comparison::DedicatedFiveWay);
+    let backend_path = matches!(comparison, Comparison::BackendPath { .. });
+    let dedicated = matches!(comparison, Comparison::DedicatedFiveWay) || backend_path;
     let large_scans = matches!(comparison, Comparison::LargeScans { .. });
     let capacity = matches!(comparison, Comparison::OcfCapacity);
     let scan_capture = matches!(comparison, Comparison::ScanCapture);
@@ -927,11 +969,15 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         .then(|| path_var("PG_SPD_BENCH_TEST_CONTROL_SERVICE"))
         .transpose()?;
     let mixed = matches!(comparison, Comparison::MixedUpstream);
-    let direct_io = matches!(comparison, Comparison::DirectIo | Comparison::FiveWay) || dedicated;
+    let direct_io = matches!(
+        comparison,
+        Comparison::DirectIo | Comparison::FiveWay | Comparison::DedicatedFiveWay
+    );
     let placement = matches!(comparison, Comparison::Placement { .. });
     let profiling = matches!(
         comparison,
         Comparison::ServiceProfile
+            | Comparison::BackendPath { profile: true }
             | Comparison::ScanCapture
             | Comparison::LargeScans { profile: true }
             | Comparison::Placement { profile: true }
@@ -948,6 +994,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     } else if clients_only
         || mixed
         || direct_io
+        || backend_path
         || (large_scans && !profiling)
         || matches!(comparison, Comparison::Backends)
     {
@@ -1009,7 +1056,11 @@ fn compare_services(comparison: Comparison) -> Result<()> {
             ));
         } else {
             arms.push((Mode::Md, control, "vanilla", None, Standard));
-            if direct_io {
+            if backend_path {
+                for mode in [Mode::Md, Mode::MdPreload, Mode::MdAdapter] {
+                    arms.push((mode, &patched, mode.name(), None, Standard));
+                }
+            } else if direct_io {
                 arms.push((Mode::Md, control, "vanilla-direct", None, PgDirect));
             }
         }
@@ -1074,13 +1125,15 @@ fn compare_services(comparison: Comparison) -> Result<()> {
         ));
     }
     if queue_probe || current_services {
-        arms.push((
-            Mode::SpdkService,
-            &patched,
-            "spdk-aio-queued",
-            Some(&spdk_service),
-            Queued,
-        ));
+        if !backend_path {
+            arms.push((
+                Mode::SpdkService,
+                &patched,
+                "spdk-aio-queued",
+                Some(&spdk_service),
+                Queued,
+            ));
+        }
         arms.push((
             Mode::SpdkService,
             &patched,
@@ -1233,7 +1286,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 opts.work_root.clone_from(&work);
                 opts.ipc_root = Some("/dev/shm".into());
                 opts.shared_buffers_mib = 8;
-                if profiling {
+                if profiling && mode.service() {
                     opts.profile_io_every = 1;
                 }
                 if let Some(service_bin) = service_bin {
@@ -1254,6 +1307,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     f.postgres_cpu = server.last().copied();
                 }
                 f.capture_requests = scan_capture;
+                f.track_io_timing = backend_path && profiling;
                 if (dedicated || scan_capture) && mode.service() {
                     f.service_cpu = Some(0);
                 }
@@ -1279,6 +1333,31 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 drop(db);
                 f.restart_pg(&stop)?;
                 let mut db = f.connect()?;
+                if backend_path {
+                    let settings = db.query_one(
+                        "SELECT current_setting('track_io_timing')::bool,
+                         current_setting('track_wal_io_timing')::bool,
+                         current_setting('shared_preload_libraries'),
+                         coalesce(current_setting('pg_spd.tablespace_oid',true)::oid =
+                            (SELECT oid FROM pg_tablespace WHERE spcname='bench_target'),false),
+                         current_setting('pg_spd.sync_reads',true)::bool,
+                         current_setting('pg_spd.service',true)::bool",
+                        &[],
+                    )?;
+                    ensure!(
+                        settings.get::<_, bool>(0) == profiling
+                            && settings.get::<_, bool>(1) == profiling
+                            && settings.get::<_, String>(2)
+                                == if mode == Mode::Md { "" } else { "pg_spd" }
+                            && settings.get::<_, bool>(3)
+                                == (mode == Mode::MdAdapter || mode.service())
+                            && settings.get::<_, Option<bool>>(4)
+                                == (mode != Mode::Md).then_some(false)
+                            && settings.get::<_, Option<bool>>(5)
+                                == (mode != Mode::Md).then_some(mode.service()),
+                        "unexpected backend path for {case}"
+                    );
+                }
                 if worker_probe {
                     let settings = db.query_one("SELECT current_setting('io_method'), current_setting('pg_spd.worker_reads')::bool", &[])?;
                     ensure!(
@@ -1304,7 +1383,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 if direct_io || profiling || placement || isolated {
                     verify_data_io(&f, &mut db, &dir)?;
                 }
-                f.scan_geometry()?;
+                let geometry = f.scan_geometry()?;
                 if placement {
                     measure_idle(&f, &dir)?;
                 }
@@ -1316,7 +1395,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 } else {
                     None
                 };
-                if profiling && !scan_capture {
+                if profiling && !scan_capture && mode.service() {
                     f.signal_profile(true)?;
                 }
                 let first_row = rows.len();
@@ -1332,7 +1411,14 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     let before_scan = (worker_probe && wl == "scan")
                         .then(|| worker_calls(&mut db))
                         .transpose()?;
-                    let mut row = measure(&f, &dir, clients, cpu, (wl, n, warmup), None)?;
+                    let mut row = measure(
+                        &f,
+                        &dir,
+                        clients,
+                        cpu,
+                        (wl, n, warmup),
+                        (f.track_io_timing && wl == "scan").then_some(&geometry),
+                    )?;
                     if placement && profiling && wl == "point" {
                         f.signal_profile(false)?;
                     }
@@ -1382,7 +1468,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                     rows.push(row);
                 }
-                if profiling && !placement && !scan_capture {
+                if profiling && !placement && !scan_capture && mode.service() {
                     f.signal_profile(false)?;
                 }
                 drop(db);

@@ -118,6 +118,7 @@ not necessarily the current defaults.
 
 | Question | Report |
 | --- | --- |
+| Where does pg_spd add time to SQL execution, from the fork through external storage? | [PostgreSQL backend path and insert tails](../investigations/backend-path.md) |
 | How do both services compare with upstream PG19 at fixed PostgreSQL CPU allocation? | [Dedicated storage CPU comparison](../investigations/dedicated-five-way.md) |
 | What if PostgreSQL and storage share the same CPU budget? | [Five-way SQL comparison and IPC profile](../investigations/five-way.md) |
 | How much reply time is scheduling, and does idle yielding save CPU? | [Reactor placement and idle backoff](../investigations/reactor-placement.md) |
@@ -130,6 +131,7 @@ not necessarily the current defaults.
 | Where do update backends wait? | [Foreground contention](../investigations/update-contention.md) |
 | Can growth avoid blocking unrelated work? | [File growth and sync](../investigations/growth-sync.md) |
 | How much does cross-process IPC cost? | [Matched transport replay](../investigations/transport-replay.md) |
+| How does pg_spd compare with bare iceoryx2 and published IPC benchmarks? | [IPC latency references](../investigations/ipc-reference.md) |
 | Why do file-backed SPDK scans miss the Linux page cache? | [AIO and OCF write-through](../investigations/spdk-page-cache.md) |
 | Does a flush protect volatile OCF write-back data? | [Cache-loss and failed-drain tests](../investigations/spdk-ocf-write-back.md) |
 | Does higher admission depth improve throughput? | [SPDK read and write concurrency](../investigations/spdk-concurrency.md) |

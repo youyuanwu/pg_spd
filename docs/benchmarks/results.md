@@ -1,5 +1,21 @@
 # PostgreSQL and SPDK performance
 
+## End-to-end PostgreSQL path
+
+The [six-path SQL comparison](../investigations/backend-path.md) separates
+the fork, extension preload, routed md adapter and external services. With
+one client the adapter retained 99% of upstream point and scan throughput.
+Cached SPDK retained 83% and 45% respectively. At four clients it reached
+81% of points, 76% of scans, 90% of inserts and 89% of updates; the update
+window including checkpoint took 20% longer. All PostgreSQL instances had
+the same CPU allocation; services had an additional dedicated CPU.
+
+For one-client scans PostgreSQL measured 0.69 ms in bulk reads on upstream
+versus 6.71 ms with SPDK. For inserts the slowest transactions repeatedly
+coincided with relation growth on **both** services. These are separate
+optimization targets. The earlier five-way comparison below also includes
+direct I/O controls, which the backend attribution run omitted.
+
 ## Dedicated storage CPU on PG19
 
 With **the same PostgreSQL CPU allocation** in every arm, queued SPDK with
