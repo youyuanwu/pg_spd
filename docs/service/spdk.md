@@ -158,9 +158,17 @@ The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
 admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
-File-specific workers, tracing and capture options do not apply. SPDK supports
+File-specific workers and `--trace-reads` do not apply. SPDK supports
 the same `serve --profile-every N --profile-output NEW_FILE` signals as the
 file service, with a [read-specific report](../benchmarks/profiling.md#optional-steady-state-profiling).
+On a disposable store served from initialization, add `--capture-requests NEW_FILE`
+to record the same [bounded header stream](file.md) as the file service.
+Start and stop at quiescent boundaries. All validated admissions in the
+window are captured regardless of sampling interval, not just reads. The
+private file contains identifiers and access patterns but no page contents.
+The 32,768-header limit includes setup geometry changes. Incomplete,
+failed or overflowed captures are rejected on shutdown. Outstanding ordinals
+track IPC replies, **not** completion of early-acknowledged writes.
 
 ## PostgreSQL recovery test
 

@@ -154,6 +154,10 @@ fn measure(
         Some(path) if path.try_exists()? => Some((path, SchedulerStats::read(path)?)),
         _ => None,
     };
+    let capture_scan = f.capture_requests && workload == "scan";
+    if capture_scan {
+        f.signal_profile(true)?;
+    }
     let start = Instant::now();
     let mut verified = false;
     let exe = PathBuf::from(cmd.get_program()).canonicalize()?;
@@ -189,6 +193,9 @@ fn measure(
     )?;
     ensure!(verified, "did not observe pinned pgbench");
     let timed = start.elapsed().as_secs_f64();
+    if capture_scan {
+        f.signal_profile(false)?;
+    }
     let checkpoint = Instant::now();
     if write {
         db.batch_execute("CHECKPOINT")?;
@@ -497,6 +504,86 @@ fn event_drain_profile() -> Result<()> {
     compare_services(Comparison::EventDrain { profile: true })
 }
 
+#[test]
+#[ignore = "requires patched PG19 and a capture-capable OCF-enabled SPDK service"]
+fn scan_capture() -> Result<()> {
+    compare_services(Comparison::ScanCapture)
+}
+
+fn scan_requests(dir: &Path, clients: u32, worker: bool, heap: u32) -> Result<Value> {
+    use pg_spd_protocol::{Fork, Header, Operation};
+    use pg_spd_service_file::profile::capture::Stream;
+    use std::os::unix::fs::OpenOptionsExt;
+    let capture: Stream = serde_json::from_reader(std::io::BufReader::new(File::open(
+        dir.join("replay-input.json"),
+    )?))?;
+    let headers = capture
+        .requests
+        .iter()
+        .map(|r| Header::decode(&r.header))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut readers = BTreeSet::new();
+    let mut requests = Vec::new();
+    let mut depths = [0usize; 4];
+    let mut sizes = std::collections::BTreeMap::new();
+    let mut pages = 0u64;
+    let mut other_reads = 0usize;
+    let mut other_pages = 0u64;
+    for (i, (record, h)) in capture.requests.iter().zip(&headers).enumerate() {
+        if h.operation != Operation::Read {
+            continue;
+        }
+        let rel = h.relation.context("missing scan relation")?;
+        ensure!(
+            h.identity.page_size == 8192 && record.reply_count == Some(h.count),
+            "unexpected scan read {h:?}"
+        );
+        // Planning a sequential scan can still fetch an index metapage.
+        if rel.relfilenumber != heap || rel.fork != Fork::Main {
+            other_reads += 1;
+            other_pages += u64::from(h.count);
+            continue;
+        }
+        readers.insert(h.client_id);
+        let mut depth = 0;
+        for &prior in &record.outstanding {
+            ensure!(
+                prior < i && headers[prior].client_id != h.client_id,
+                "invalid overlap for blocking IPC reader"
+            );
+            depth += usize::from(headers[prior].operation == Operation::Read);
+        }
+        *depths.get_mut(depth).context("exceeded reactor depth")? += 1;
+        *sizes.entry(h.count).or_insert(0usize) += 1;
+        requests.push((h.block, h.count));
+        pages += u64::from(h.count);
+    }
+    let service: Value = serde_json::from_slice(&fs::read(dir.join("service-profile.json"))?)?;
+    let client: Value = serde_json::from_slice(&fs::read(dir.join("scan/client-profile.json"))?)?;
+    let reads = &service["reads"];
+    ensure!(
+        (worker || readers.len() == clients as usize)
+            && !requests.is_empty()
+            && reads["requests"] == requests.len() + other_reads
+            && reads["pages"] == pages + other_pages
+            && reads["failed"] == 0
+            && reads["unfinished"] == 0
+            && client["operations"]["read"]["attempted"] == requests.len() + other_reads
+            && client["operations"]["read"]["returned"] == requests.len() + other_reads,
+        "scan capture disagrees with profiles"
+    );
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("scan-reads.json"))?;
+    serde_json::to_writer(file, &requests)?;
+    Ok(
+        json!({"reads_by_depth":depths,"reads_by_size":sizes,"pages":pages,"requests":requests.len(),
+            "readers":readers.len(),"other_reads":other_reads,"other_pages":other_pages}),
+    )
+}
+
 enum Comparison {
     Backends,
     Cache,
@@ -508,6 +595,7 @@ enum Comparison {
     DirectIo,
     FiveWay,
     DedicatedFiveWay,
+    ScanCapture,
     ServiceProfile,
     QueuedWrites,
     RoundTrip,
@@ -537,8 +625,9 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let round_trip = matches!(comparison, Comparison::RoundTrip);
     let event_drain = matches!(comparison, Comparison::EventDrain { .. });
     let dedicated = matches!(comparison, Comparison::DedicatedFiveWay);
+    let scan_capture = matches!(comparison, Comparison::ScanCapture);
     let isolated_clients = matches!(comparison, Comparison::OwnerChecks { .. }) || event_drain;
-    let isolated = isolated_clients || dedicated;
+    let isolated = isolated_clients || dedicated || scan_capture;
     let queued_clients = round_trip || isolated_clients;
     let clients_only =
         matches!(comparison, Comparison::Client | Comparison::IdleYield) || queued_clients;
@@ -551,6 +640,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let profiling = matches!(
         comparison,
         Comparison::ServiceProfile
+            | Comparison::ScanCapture
             | Comparison::Placement { profile: true }
             | Comparison::OwnerChecks { profile: true }
             | Comparison::EventDrain { profile: true }
@@ -558,7 +648,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
     let current_services =
         matches!(comparison, Comparison::FiveWay | Comparison::ServiceProfile) || dedicated;
     let queue_probe = matches!(comparison, Comparison::QueuedWrites);
-    let worker_probe = matches!(comparison, Comparison::WorkerReads);
+    let worker_probe = matches!(comparison, Comparison::WorkerReads) || scan_capture;
     let queued_only = current_services || worker_probe || placement;
     let control = if event_drain {
         Some(patched.clone())
@@ -855,7 +945,8 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 if option == SplitOcf || isolated {
                     f.postgres_cpu = server.last().copied();
                 }
-                if dedicated && mode.service() {
+                f.capture_requests = scan_capture;
+                if (dedicated || scan_capture) && mode.service() {
                     f.service_cpu = Some(0);
                 }
                 if worker_probe {
@@ -899,7 +990,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                 }
                 record_affinity(&f, &mut db, &dir.join("affinity.json"), &server)?;
-                if event_drain || (dedicated && mode.service()) {
+                if event_drain || ((dedicated || scan_capture) && mode.service()) {
                     use iceoryx2::prelude::{MessagingPattern, ServiceName, ipc};
                     use iceoryx2::service::Service;
                     let events = ipc::Service::details(
@@ -922,9 +1013,18 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                 if placement {
                     measure_idle(&f, &dir)?;
                 }
-                if profiling {
+                let scan_heap = if scan_capture {
+                    Some(
+                        db.query_one("SELECT pg_relation_filenode('pgbench_accounts')", &[])?
+                            .get(0),
+                    )
+                } else {
+                    None
+                };
+                if profiling && !scan_capture {
                     f.signal_profile(true)?;
                 }
+                let first_row = rows.len();
                 for (wl, n, warmup) in [
                     ("point", 32768, 128),
                     ("scan", 128, 2),
@@ -987,7 +1087,7 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     );
                     rows.push(row);
                 }
-                if profiling && !placement {
+                if profiling && !placement && !scan_capture {
                     f.signal_profile(false)?;
                 }
                 drop(db);
@@ -1003,6 +1103,13 @@ fn compare_services(comparison: Comparison) -> Result<()> {
                     "update digest differs for {case} at {clients} clients, repetition {repetition}"
                 );
                 f.finish(false)?;
+                if let Some(heap) = scan_heap {
+                    let scan = rows[first_row..]
+                        .iter_mut()
+                        .find(|r| r["workload"] == "scan")
+                        .context("missing scan window")?;
+                    scan["capture"] = scan_requests(&dir, clients, worker, heap)?;
+                }
                 write_json(&out.join("rows.json"), &rows)?;
             }
         }
