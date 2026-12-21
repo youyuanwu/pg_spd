@@ -119,6 +119,8 @@ not necessarily the current defaults.
 | Question | Report |
 | --- | --- |
 | Where does pg_spd add time to SQL execution, from the fork through external storage? | [PostgreSQL backend path and insert tails](../investigations/backend-path.md) |
+| What if warm pages came from memory with or without a page RPC? | [Read-only SQL performance ceiling](../investigations/read-ceiling.md) |
+| Does more PostgreSQL CPU time resolve mixed point latency with direct reads? | [Paired SMT and transaction scheduling measurements](../investigations/read-smt.md) |
 | How do both services compare with upstream PG19 at fixed PostgreSQL CPU allocation? | [Dedicated storage CPU comparison](../investigations/dedicated-five-way.md) |
 | What if PostgreSQL and storage share the same CPU budget? | [Five-way SQL comparison and IPC profile](../investigations/five-way.md) |
 | How much reply time is scheduling, and does idle yielding save CPU? | [Reactor placement and idle backoff](../investigations/reactor-placement.md) |

@@ -21,6 +21,23 @@ opt-in `solo-poll` raised cached SPDK scans from 87.49 to 110.27/s with
 one client, using more PostgreSQL CPU. Four-client scans went from 142.88
 to 141.93/s. This changes neither the defaults nor the upstream comparison.
 
+In a [private read-only comparison](../investigations/read-ceiling.md),
+one-client scans reached 85.38/s with warm OCF, 121.06/s with the same
+IPC serving immutable memory, 168.18/s with direct checked shared-memory
+reads and 194.69/s upstream. At four clients Direct improved point,
+scan and mixed throughput over OCF by 10%, 10% and 22%, but mixed point
+p99 rose from 0.65 to 3.16 ms (upstream 3.01 ms). Concurrent scans also
+changed shared-buffer reuse. This is a ceiling experiment, not a coherent
+cache implementation or a result for writes.
+
+In a [paired scheduling test](../investigations/read-smt.md) with pgbench
+moved off the PostgreSQL core, giving PostgreSQL both SMT siblings raised
+four-client Direct mixed throughput from 9,485 to 12,963 TPS and cut
+point p99 from 3.04 to 1.23 ms. OCF reached 9,387 TPS and 0.37 ms on
+the same two threads. Backend CPU queueing dominated 146 of the 163
+slowest Direct points in a separate diagnostic. These are two hardware
+threads on one physical core, not two independent cores.
+
 With [staggered transaction mixes](../investigations/mixed-polling.md),
 solo polling improved single-client point + scan throughput by 19.5% over
 adaptive polling, but by less than 1% in either direction at 2-8 clients.
