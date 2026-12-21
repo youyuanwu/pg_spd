@@ -94,7 +94,7 @@ The development build enables PostgreSQL injection points and installs its
 
 ## Build and validate
 
-[GitHub Actions CI](.github/workflows/ci.yml) runs on Ubuntu 24.04 for pull
+[GitHub Actions CI](.github/workflows/ci.yml) runs on Ubuntu 26.04 for pull
 requests, pushes to `main`, and manual runs. Two native builds run in parallel:
 
 - **Build PostgreSQL 19** runs `just pg-build` and uploads the installed fork
