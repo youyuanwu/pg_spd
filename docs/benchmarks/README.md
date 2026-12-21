@@ -118,18 +118,37 @@ not necessarily the current defaults.
 
 | Question | Report |
 | --- | --- |
+| Where does pg_spd add time to SQL execution, from the fork through external storage? | [PostgreSQL backend path and insert tails](../investigations/backend-path.md) |
+| What if warm pages came from memory with or without a page RPC? | [Read-only SQL performance ceiling](../investigations/read-ceiling.md) |
+| Does more PostgreSQL CPU time resolve mixed point latency with direct reads? | [Paired SMT and transaction scheduling measurements](../investigations/read-smt.md) |
+| How do both services compare with upstream PG19 at fixed PostgreSQL CPU allocation? | [Dedicated storage CPU comparison](../investigations/dedicated-five-way.md) |
+| What if PostgreSQL and storage share the same CPU budget? | [Five-way SQL comparison and IPC profile](../investigations/five-way.md) |
+| How much reply time is scheduling, and does idle yielding save CPU? | [Reactor placement and idle backoff](../investigations/reactor-placement.md) |
+| Can a process descriptor replace owner checks, and what do they cost? | [Owner checks on an isolated reactor](../investigations/owner-checks.md) |
+| How much of response polling is spinning versus copying pages? | [Client polling and page copies](../investigations/response-polling.md) |
+| Can we reduce notification drain work without skipping wakeups? | [Single-ID event service](../investigations/event-drain.md) |
 | How many pages does a scan actually request? | [Read batching and page copies](../investigations/scan-batching.md) |
 | Would dedicated file workers help? | [Dispatch and reply overhead](../investigations/file-service-overhead.md) |
 | What does a checkpoint send and when must writes be durable? | [Checkpoint writes](../investigations/checkpoint-writes.md) |
 | Where do update backends wait? | [Foreground contention](../investigations/update-contention.md) |
 | Can growth avoid blocking unrelated work? | [File growth and sync](../investigations/growth-sync.md) |
 | How much does cross-process IPC cost? | [Matched transport replay](../investigations/transport-replay.md) |
+| How does pg_spd compare with bare iceoryx2 and published IPC benchmarks? | [IPC latency references](../investigations/ipc-reference.md) |
+| Do cheaper token lookups or single-pass loan writes improve SQL? | [Paired IPC builds and PostgreSQL results](../investigations/ipc-loans.md) |
+| When is PostgreSQL waiting for storage versus resuming after a reply? | [Matched wakeup traces and contention-sensitive polling](../investigations/ipc-wakeups.md) |
+| Does solo polling help when different transactions overlap? | [Mixed workloads and backend scheduling](../investigations/mixed-polling.md) |
+| What holds up a point read during another backend's write? | [SPDK growth, queueing and image fsync](../investigations/reactor-blocking.md) |
+| Can unrelated reads finish during growth without relaxing durability? | [Private async flush and growth-read prototype](../investigations/async-growth.md) |
+| Why did faster reads make some OLTP inserts slower? | [PostgreSQL extension-lock waits and insert tails](../investigations/insert-locks.md) |
 | Why do file-backed SPDK scans miss the Linux page cache? | [AIO and OCF write-through](../investigations/spdk-page-cache.md) |
 | Does a flush protect volatile OCF write-back data? | [Cache-loss and failed-drain tests](../investigations/spdk-ocf-write-back.md) |
 | Does higher admission depth improve throughput? | [SPDK read and write concurrency](../investigations/spdk-concurrency.md) |
 | How do CPU sharing and IPC wakeups interact? | [SPDK polling and yielding](../investigations/spdk-ipc-polling.md) |
 | Can a polling server skip read notifications? Should the client spin? | [IPC round trips](../investigations/ipc-round-trip.md) |
 | Can one client overlap independent reads? | [Single-port read pipeline](../investigations/read-pipeline.md) |
+| Do SQL scans overlap reads, and what does replaying their exact ranges gain? | [Scan capture and pipeline replay](../investigations/scan-replay.md) |
+| Do workers overlap larger reads, and how much OCF space is usable? | [Larger scans and OCF capacity](../investigations/large-scans.md) |
+| When does increasing the OCF device help scans or point reads? | [OCF sizing across working sets](../investigations/ocf-capacity.md) |
 | Do PostgreSQL I/O workers improve routed SQL reads? | [Worker-owned service reads](../investigations/pg-worker-reads.md) |
 | What changes when PostgreSQL also uses direct I/O? | [Native direct I/O vs SPDK](../investigations/spdk-direct-io.md) |
 | Can one checkpointer overlap writes? | [Queued SPDK writes](../investigations/spdk-queued-writes.md) |

@@ -372,7 +372,7 @@ fn measure_updates(
     client.batch_execute("CHECKPOINT")?;
     let final_seconds = start.elapsed().as_secs_f64();
     let mut samples = Vec::new();
-    let tx = results::transactions_observed(out, |end, latency| {
+    let tx = results::transactions_observed(out, |_, _, end, latency| {
         samples.push((end, latency));
         Ok(())
     })?;

@@ -347,6 +347,43 @@ fn configured_capacity_admits_idle_clients_and_reuses_released_slots() -> io::Re
 }
 
 #[test]
+#[ignore = "requires an OCF-enabled PG_SPD_TEST_SPDK_SERVICE and disk-backed TMPDIR"]
+fn ocf_device_size_changes_preserve_the_same_backing_store() -> io::Result<()> {
+    let binary = PathBuf::from(
+        env::var_os("PG_SPD_TEST_SPDK_SERVICE")
+            .ok_or_else(|| io::Error::other("set PG_SPD_TEST_SPDK_SERVICE"))?,
+    )
+    .canonicalize()?;
+    let mut service = Service::with_args(1, 0, &binary, &["--ocf-wt"])?;
+    {
+        let mut client = service.client(2)?;
+        client.create(MAIN, OperationMode::Normal)?;
+        client.extend(MAIN, 0, &[1; PAGE])?;
+    }
+    service.stop(false)?;
+    let mut previous = 1;
+    for mib in 64..=80 {
+        service.start_with(0, |cmd| {
+            cmd.args(["--ocf-cache-mib", &mib.to_string(), "--ocf-wt"]);
+        })?;
+        {
+            let mut client = service.client(2)?;
+            let mut page = [0; PAGE];
+            client.read_pages(MAIN, 0, &mut page)?;
+            assert_eq!(page, [previous; PAGE]);
+            client.write_pages(MAIN, 0, &[mib; PAGE])?;
+            previous = mib;
+        }
+        service.stop(false)?;
+    }
+    service.start(0)?;
+    let mut page = [0; PAGE];
+    service.client(2)?.read_pages(MAIN, 0, &mut page)?;
+    assert_eq!(page, [previous; PAGE]);
+    service.stop(false)
+}
+
+#[test]
 fn shared_memory_lifecycle_and_durable_contents_survive_service_restarts() -> io::Result<()> {
     let mut service = Service::new()?;
     let mut client = service.client(2)?;

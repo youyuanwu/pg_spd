@@ -106,6 +106,11 @@ pub(crate) struct PgWait {
 }
 
 impl Wait for PgWait {
+    #[cfg(feature = "solo-poll")]
+    fn sync_read_sequence(&self) -> Option<u64> {
+        (!crate::WORKER_READS.get()).then(crate::smgr::sync_read_count)
+    }
+
     fn sample_exchange(&mut self, header: Header) -> bool {
         let every = crate::PROFILE_IO_EVERY.get() as u64;
         let operation = match header.operation {

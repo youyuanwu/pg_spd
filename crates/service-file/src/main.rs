@@ -9,7 +9,9 @@ use std::{
 
 use pg_spd_protocol::shm;
 use pg_spd_service_file::{
-    DEFAULT_STORE_MIB, Server, ServerOptions, file_runtime, profile::Profile, store_options,
+    DEFAULT_STORE_MIB, Server, ServerOptions, file_runtime,
+    profile::{Profile, capture::Capture},
+    store_options,
 };
 use pg_spd_storage::{file::FileBackend, store::PageStore};
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
@@ -128,16 +130,7 @@ async fn run() -> io::Result<()> {
             let profiling = profile_output
                 .map(|path| -> io::Result<_> {
                     let mut profile = Profile::new(profile_every)?;
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let capture_file = capture_output
-                        .map(|path| {
-                            File::options()
-                                .write(true)
-                                .create_new(true)
-                                .mode(0o600)
-                                .open(path)
-                        })
-                        .transpose()?;
+                    let capture_file = capture_output.map(Capture::create_file).transpose()?;
                     if capture_file.is_some() {
                         profile.capture = Some(Default::default());
                     }

@@ -404,6 +404,40 @@ fn mount_requires_an_active_spdk_thread() {
     ));
 }
 
+#[test]
+fn cache_size_requires_opt_in_and_rejects_invalid_sizes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = env!("CARGO_BIN_EXE_pg_spd_service_spdk");
+    for (args, error) in [
+        (&["--ocf-cache-mib", "80"][..], "requires --ocf-wt"),
+        (&["--ocf-wt", "--ocf-cache-mib", "invalid"], "usage:"),
+        (
+            &["--ocf-wt", "--ocf-cache-mib", "72", "--ocf-cache-mib", "80"],
+            "usage:",
+        ),
+    ] {
+        let output = process::Command::new(service)
+            .arg("serve")
+            .arg(dir.path())
+            .arg(dir.path())
+            .arg("1")
+            .args(args)
+            .output()?;
+        ensure!(
+            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(error),
+            "unexpected result for {args:?}: {output:?}"
+        );
+    }
+    for mib in [0, 63, 81, u32::MAX] {
+        let mut commands = Vec::new();
+        let err = pg_spd_service_spdk::cache_device_with_size(&mut commands, DEVICE, Some(mib))
+            .expect_err("unsupported cache size");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(commands.is_empty());
+    }
+    Ok(())
+}
+
 fn run_phase(dir: &std::path::Path, phase: &str) -> Result<()> {
     let output = process::Command::new(env::current_exe()?)
         .args(["--exact", "blob_reopen", "--nocapture"])

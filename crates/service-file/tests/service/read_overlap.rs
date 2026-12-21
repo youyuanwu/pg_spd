@@ -8,6 +8,24 @@ const REQUESTS: usize = 16_384;
 #[test]
 #[ignore = "Linux, release OCF-enabled PG_SPD_TEST_SPDK_SERVICE and disk-backed TMPDIR"]
 fn single_port_pipeline() -> io::Result<()> {
+    run_pipeline(None)
+}
+
+#[test]
+#[ignore = "Linux, release OCF-enabled service and PG_SPD_SCAN_READS from scan_capture"]
+fn scan_replay() -> io::Result<()> {
+    let path = env::var_os("PG_SPD_SCAN_READS")
+        .ok_or_else(|| io::Error::other("set PG_SPD_SCAN_READS"))?;
+    let requests: Vec<(usize, usize)> =
+        serde_json::from_reader(io::BufReader::new(File::open(path)?))?;
+    assert!((1..=pg_spd_service_file::profile::capture::LIMIT).contains(&requests.len()));
+    for &(block, count) in &requests {
+        assert!((1..=PAGES).contains(&count) && block <= 2048 - count);
+    }
+    run_pipeline(Some(&requests))
+}
+
+fn run_pipeline(scan: Option<&[(usize, usize)]>) -> io::Result<()> {
     let binary = PathBuf::from(
         env::var_os("PG_SPD_TEST_SPDK_SERVICE")
             .ok_or_else(|| io::Error::other("set PG_SPD_TEST_SPDK_SERVICE"))?,
@@ -20,16 +38,47 @@ fn single_port_pipeline() -> io::Result<()> {
         }
     }
     for cached in [false, true] {
-        let mut args = vec!["--read-depth", "4", "--poll-ipc-yield"];
+        let mut args = if scan.is_some() {
+            vec!["--queue-writes", "--poll-ipc"]
+        } else {
+            vec!["--read-depth", "4", "--poll-ipc-yield"]
+        };
         if cached {
             args.push("--ocf-wt");
         }
         let mut service = Service::with_args(1, 0, &binary, &args)?;
-        assert!(
-            service
-                .log()
-                .contains("poll_ipc=true, yield_idle=true, read_depth=4)")
-        );
+        if scan.is_some() {
+            assert!(
+                service
+                    .log()
+                    .contains("poll_ipc=true, yield_idle=false, write_queue_depth=4)")
+            );
+            let pid = service.child.as_ref().unwrap().id().to_string();
+            assert!(
+                Command::new("taskset")
+                    .args(["-apc", "0", &pid])
+                    .status()?
+                    .success()
+            );
+            for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+                assert!(
+                    fs::read_to_string(task?.path().join("status"))?
+                        .lines()
+                        .any(|s| s == "Cpus_allowed_list:\t0")
+                );
+            }
+            assert!(
+                fs::read_to_string("/proc/thread-self/status")?
+                    .lines()
+                    .any(|s| s == "Cpus_allowed_list:\t2")
+            );
+        } else {
+            assert!(
+                service
+                    .log()
+                    .contains("poll_ipc=true, yield_idle=true, read_depth=4)")
+            );
+        }
         {
             let mut client = service.client(2)?;
             client.create(MAIN, OperationMode::Normal)?;
@@ -43,11 +92,24 @@ fn single_port_pipeline() -> io::Result<()> {
                 assert!(warm.as_slice() == chunk);
             }
         }
+        let synthetic;
+        let plans = if let Some(requests) = scan {
+            vec![requests]
+        } else {
+            synthetic = [
+                (0..1024).map(|i| ((i * 977) % 2048, 1)).collect::<Vec<_>>(),
+                (0..1024).map(|i| ((i * PAGES) % 2048, PAGES)).collect(),
+            ];
+            synthetic.iter().map(Vec::as_slice).collect()
+        };
         let mut order = [0, 1, 2, 4];
         for repetition in 1..=order.len() {
-            for pages in [1, PAGES] {
+            for requests in &plans {
                 for depth in order {
-                    let mut row = pipeline_window(&service, &data, pages, depth)?;
+                    let mut row = pipeline_window(&service, &data, requests, depth)?;
+                    if scan.is_none() {
+                        row["pages"] = json!(requests[0].1);
+                    }
                     row["ocf_wt"] = json!(cached);
                     row["repetition"] = json!(repetition);
                     println!("pipeline {row}");
@@ -72,20 +134,13 @@ fn runtime_ns(task: &str) -> io::Result<u64> {
 fn pipeline_window(
     service: &Service,
     data: &[u8],
-    pages: usize,
+    requests: &[(usize, usize)],
     depth: usize,
 ) -> io::Result<Value> {
-    const N: usize = 1024;
-    let mut buffer = vec![0; pages * PAGE];
-    let mut latency = Vec::with_capacity(N);
+    let n = requests.len();
+    let mut buffer = vec![0; PAGES * PAGE];
+    let mut latency = Vec::with_capacity(n);
     let mut pending = Vec::with_capacity(depth);
-    let block = |i: usize| {
-        if pages == 1 {
-            (i * 977) % 2048
-        } else {
-            (i * pages) % 2048
-        }
-    };
     let mut pipeline = (depth > 0)
         .then(|| ReadPipeline::connect(&service.ipc, IDENTITY, 3, TIMEOUT, depth))
         .transpose()?;
@@ -95,36 +150,35 @@ fn pipeline_window(
     let reactor_cpu = runtime_ns(&pid)?;
     let start = Instant::now();
     let mut submitted = 0;
-    for i in 0..N {
-        let (offset, sent) = if let Some(client) = &mut pipeline {
-            while pending.len() < depth && submitted < N {
-                let offset = block(submitted);
+    for &(block, count) in requests {
+        let (offset, pages, sent) = if let Some(client) = &mut pipeline {
+            while pending.len() < depth && submitted < n {
+                let (offset, pages) = requests[submitted];
                 let sent = Instant::now();
                 let id = client.submit(MAIN, offset as u32, pages as u32)?;
-                pending.push((id, offset, sent));
+                pending.push((id, offset, pages, sent));
                 submitted += 1;
             }
             let id = client.wait_next(|request, result| -> io::Result<_> {
-                buffer.copy_from_slice(result?);
+                buffer[..request.count as usize * PAGE].copy_from_slice(result?);
                 Ok(request.request_id)
             })??;
             let index = pending
                 .iter()
                 .position(|entry| entry.0 == id)
                 .expect("unknown reply");
-            let (_, offset, sent) = pending.swap_remove(index);
-            (offset, sent)
+            let (_, offset, pages, sent) = pending.swap_remove(index);
+            (offset, pages, sent)
         } else {
-            let offset = block(i);
             let sent = Instant::now();
             sync.as_mut()
                 .unwrap()
-                .read_pages(MAIN, offset as u32, &mut buffer)?;
-            (offset, sent)
+                .read_pages(MAIN, block as u32, &mut buffer[..count * PAGE])?;
+            (block, count, sent)
         };
         latency.push(sent.elapsed().as_nanos() as u64);
         assert!(
-            buffer == data[offset * PAGE..(offset + pages) * PAGE],
+            buffer[..pages * PAGE] == data[offset * PAGE..(offset + pages) * PAGE],
             "wrong block at {offset}"
         );
     }
@@ -133,9 +187,11 @@ fn pipeline_window(
     let client_ns = runtime_ns("thread-self")? - client_cpu;
     assert!(pending.is_empty());
     latency.sort_unstable();
-    Ok(json!({"depth":depth, "pages":pages, "requests":N,
-        "seconds":elapsed.as_secs_f64(), "reads_per_second":N as f64 / elapsed.as_secs_f64(),
-        "p99_ns":latency[(N*99).div_ceil(100)-1], "reactor_ns":reactor_ns, "client_ns":client_ns}))
+    Ok(
+        json!({"depth":depth, "requests":n, "total_pages":requests.iter().map(|r|r.1).sum::<usize>(),
+        "seconds":elapsed.as_secs_f64(), "reads_per_second":n as f64 / elapsed.as_secs_f64(),
+        "p99_ns":latency[(n*99).div_ceil(100)-1], "reactor_ns":reactor_ns, "client_ns":client_ns}),
+    )
 }
 
 fn measure(clients: usize, same_fork: bool, binary: &Path) -> io::Result<Value> {

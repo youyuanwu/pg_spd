@@ -452,6 +452,7 @@ async fn receive(
     };
     let mut slots: Vec<Option<crate::Admitted<shm::Request>>> =
         (0..submit.max_capacity()).map(|_| None).collect();
+    let capture = profile.and_then(|p| p.capture.as_ref());
     let mut cleanup = Instant::now();
     loop {
         if Instant::now() >= cleanup {
@@ -459,11 +460,11 @@ async fn receive(
             cleanup = Instant::now() + Duration::from_secs(1);
         }
         let mut received = false;
-        for (slot, loan) in slots.iter_mut().enumerate() {
+        for slot in 0..slots.len() {
             if stop() {
                 break;
             }
-            if loan.is_some() {
+            if slots[slot].is_some() {
                 continue;
             }
             let Some(request) = server.receive()? else {
@@ -486,7 +487,7 @@ async fn receive(
             }
             let request = crate::Admitted::new(request, frame.header);
             let sample = profile
-                .map(|p| p.admit(frame.header))
+                .map(|p| p.admit(frame.header, || slots.iter().flatten().count()))
                 .transpose()?
                 .flatten();
             submit
@@ -498,7 +499,7 @@ async fn receive(
                     span: request.span(),
                 })
                 .map_err(|e| io::Error::other(format!("submitting reactor request: {e}")))?;
-            *loan = Some(request);
+            slots[slot] = Some(request);
         }
         let stopping = stop();
         if stopping && slots.iter().all(Option::is_none) {
@@ -547,7 +548,7 @@ async fn receive(
             .get_mut(slot)
             .and_then(Option::take)
             .ok_or_else(|| io::Error::other("completion for inactive IPC slot"))?;
-        if let Some(sample) = sample {
+        let delivered = if let Some(sample) = sample {
             let received = Instant::now();
             let mut timings = shm::ReplyTimings::default();
             let delivered = respond(server, &request, &frame, Some(&mut timings));
@@ -557,8 +558,12 @@ async fn receive(
                 timings,
                 delivered && frame.header.status == Status::Ok,
             )?;
+            delivered
         } else {
-            respond(server, &request, &frame, None);
+            respond(server, &request, &frame, None)
+        };
+        if let Some(capture) = capture {
+            capture.reply(frame.header, delivered);
         }
     }
 }

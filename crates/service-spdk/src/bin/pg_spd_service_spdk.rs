@@ -15,10 +15,13 @@ use std::{
 
 use pg_spd_protocol::shm;
 use pg_spd_service_file::{
-    ReactorDepth, ReactorIpc, ReactorOwner, ServerOptions, profile::reactor::ReactorProfile,
+    ReactorDepth, ReactorIpc, ReactorOwner, ServerOptions,
+    profile::{capture::Capture, reactor::ReactorProfile},
     store_config, with_reactor_service,
 };
-use pg_spd_service_spdk::{APP_MEM_MIB, Mount, cache_device, with_bdev};
+use pg_spd_service_spdk::{
+    APP_MEM_MIB, DEFAULT_OCF_CACHE_MIB, Mount, cache_device_with_size, with_bdev,
+};
 use pg_spd_storage::store::PageStore;
 use serde_json::json;
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
@@ -34,7 +37,7 @@ const IMAGE_BYTES: u64 = 256 << 20;
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: pg_spd_service_spdk init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N | --queue-writes] [--ocf-wt] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE] (depth: 1, 2 or 4)",
+        "usage: pg_spd_service_spdk init PRIVATE_STORE_DIR CLUSTER_ID | serve PRIVATE_STORE_DIR IPC_DIR CLUSTER_ID [--max-clients N] [--read-depth N | --io-depth N | --queue-writes] [--ocf-wt [--ocf-cache-mib N]] [--poll-ipc | --poll-ipc-yield] [--profile-every N --profile-output NEW_FILE [--capture-requests NEW_FILE]] (depth: 1, 2 or 4; OCF device: 64..80 MiB, default 64)",
     )
 }
 
@@ -94,9 +97,11 @@ fn run() -> io::Result<()> {
     let mut max_clients = None;
     let mut depth = None;
     let mut cached = false;
+    let mut cache_mib = None;
     let mut ipc_mode = ReactorIpc::Threaded;
     let mut every = None;
     let mut output = None;
+    let mut capture_output = None;
     while let Some(flag) = args.next() {
         if ipc.is_none() {
             return Err(usage());
@@ -122,6 +127,13 @@ fn run() -> io::Result<()> {
                 });
             }
             Some("--ocf-wt") if !cached => cached = true,
+            Some("--ocf-cache-mib") if cache_mib.is_none() => {
+                cache_mib = Some(
+                    args.next()
+                        .and_then(|v| v.to_str()?.parse().ok())
+                        .ok_or_else(usage)?,
+                );
+            }
             Some("--queue-writes") if depth.is_none() => depth = Some(ReactorDepth::QueuedWrites),
             Some("--poll-ipc") if ipc_mode == ReactorIpc::Threaded => ipc_mode = ReactorIpc::Poll,
             Some("--poll-ipc-yield") if ipc_mode == ReactorIpc::Threaded => {
@@ -137,8 +149,17 @@ fn run() -> io::Result<()> {
             Some("--profile-output") if output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
             }
+            Some("--capture-requests") if capture_output.is_none() => {
+                capture_output = Some(PathBuf::from(args.next().ok_or_else(usage)?));
+            }
             _ => return Err(usage()),
         }
+    }
+    if cache_mib.is_some() && !cached {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--ocf-cache-mib requires --ocf-wt",
+        ));
     }
     let options = ServerOptions {
         max_clients: max_clients.unwrap_or(shm::DEFAULT_MAX_CLIENTS),
@@ -148,6 +169,14 @@ fn run() -> io::Result<()> {
     signal_hook::flag::register(SIGTERM, Arc::clone(&stop))?;
     let config = store_config(cluster_id);
     let image = image(&root, mode)?;
+    let mut commands = vec![json!({
+        "method":"bdev_aio_create","params":{"name":DEVICE,"filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}
+    })];
+    let device = cache_device_with_size(
+        &mut commands,
+        DEVICE,
+        cached.then_some(cache_mib.unwrap_or(DEFAULT_OCF_CACHE_MIB)),
+    )?;
     #[cfg(feature = "telemetry")]
     let _telemetry = if ipc.is_some() {
         pg_spd_service_file::telemetry::Telemetry::start("pg_spd_service_spdk")?
@@ -155,20 +184,20 @@ fn run() -> io::Result<()> {
         None
     };
     let profiling = match (every, output) {
-        (None, None) => None,
+        (None, None) if capture_output.is_none() => None,
         (Some(every), Some(path)) => {
-            let profile = Arc::new(ReactorProfile::new(every)?);
+            let mut profile = ReactorProfile::new(every)?;
+            let capture_file = capture_output.map(Capture::create_file).transpose()?;
+            if capture_file.is_some() {
+                profile.capture = Some(Capture::default());
+            }
             signal_hook::flag::register(SIGUSR1, profile.started.clone())?;
             signal_hook::flag::register(SIGUSR2, profile.stopped.clone())?;
-            Some((profile, fs::File::create_new(path)?))
+            Some((Arc::new(profile), fs::File::create_new(path)?, capture_file))
         }
         _ => return Err(usage()),
     };
     let rpc = root.join("spdk.sock");
-    let mut commands = vec![json!({
-        "method":"bdev_aio_create","params":{"name":DEVICE,"filename":format!("/proc/self/fd/{}", image.as_raw_fd()),"block_size":4096}
-    })];
-    let device = cache_device(&mut commands, DEVICE, cached)?;
     let devices = json!({"subsystems":[{"subsystem":"bdev","config":commands}]});
     let app =
         SpdkApp::builder()
@@ -208,11 +237,23 @@ fn run() -> io::Result<()> {
             options,
             depth.unwrap_or(ReactorDepth::Reads(1)),
             ipc_mode,
-            profiling.as_ref().map(|(profile, _)| profile.clone()),
+            profiling.as_ref().map(|(profile, _, _)| profile.clone()),
             move || stop.load(Ordering::Acquire),
             |owner| start(Some(owner)),
         );
-        if let Some((profile, output)) = profiling {
+        if let Some((profile, output, capture_file)) = profiling {
+            if outcome.is_ok()
+                && let Some(file) = capture_file
+            {
+                if !profile.stopped.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("request capture window was not closed"));
+                }
+                profile
+                    .capture
+                    .as_ref()
+                    .expect("capture enabled")
+                    .write(file)?;
+            }
             let mut report = profile.report()?;
             report["status"] = json!(if outcome.is_ok() { "ok" } else { "failed" });
             if let Err(error) = serde_json::to_writer_pretty(output, &report) {

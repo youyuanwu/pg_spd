@@ -17,15 +17,32 @@ const COUNT: &std::ffi::CStr = c"pg_spd.slots";
 
 // OCF initializes its request pools even if this process opens the plain AIO device.
 pub const APP_MEM_MIB: i32 = if cfg!(feature = "ocf") { 1024 } else { 512 };
+pub const DEFAULT_OCF_CACHE_MIB: u32 = 64;
 
-/// Optionally put a fresh 64 MiB RAM write-through cache in front of the core bdev.
+/// Optionally put the default RAM write-through cache in front of the core bdev.
 pub fn cache_device<'a>(
     commands: &mut Vec<serde_json::Value>,
     core: &'a str,
     cached: bool,
 ) -> io::Result<&'a str> {
-    if !cached {
+    cache_device_with_size(commands, core, cached.then_some(DEFAULT_OCF_CACHE_MIB))
+}
+
+/// The device size includes OCF metadata. None selects the plain core bdev.
+pub fn cache_device_with_size<'a>(
+    commands: &mut Vec<serde_json::Value>,
+    core: &'a str,
+    cache_mib: Option<u32>,
+) -> io::Result<&'a str> {
+    let Some(mib) = cache_mib else {
         return Ok(core);
+    };
+    // Leave room for OCF's request pools within the fixed SPDK reservation.
+    if !(64..=80).contains(&mib) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "--ocf-cache-mib must be between 64 and 80",
+        ));
     }
     if !cfg!(feature = "ocf") {
         return Err(io::Error::new(
@@ -34,7 +51,7 @@ pub fn cache_device<'a>(
         ));
     }
     commands.push(serde_json::json!({"method":"bdev_malloc_create","params":{
-        "name":"CacheRam","block_size":4096,"num_blocks":16384}}));
+        "name":"CacheRam","block_size":4096,"num_blocks":mib * (1024 * 1024 / 4096)}}));
     commands.push(serde_json::json!({"method":"bdev_ocf_create","params":{
         "name":"Wt","mode":"wt","cache_bdev_name":"CacheRam","core_bdev_name":core,"cache_line_size":4}}));
     Ok("Wt")

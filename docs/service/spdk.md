@@ -36,9 +36,25 @@ private image normally. To cache it, add `--ocf-wt` to **serve**, not `init`.
 The default build does not link OCF; it rejects the flag, and even an
 OCF-enabled binary uses plain AIO unless requested.
 
-The cache is a fresh 64 MiB malloc bdev in write-through mode with 4 KiB
-lines; the AIO image remains the backing store. Neither the cache contents nor
-the cache device must survive a restart. Blobstore still issues explicit
+The cache is a fresh RAM bdev in write-through mode with 4 KiB lines;
+the AIO image remains the backing store. `--ocf-wt` alone uses 64 MiB.
+Add `--ocf-cache-mib N` to `serve` to select a whole number of MiB from
+64 through 80. The size option requires `--ocf-wt`; it does not enable
+caching by itself. For example:
+
+```sh
+pg_spd_service_spdk serve "$store" "$ipc" "$cluster_id" --ocf-wt --ocf-cache-mib 72
+```
+
+This is the **device size including OCF metadata**, not usable capacity.
+On the [tested SDK](../investigations/ocf-capacity.md), 64, 72 and 80 MiB
+left 28.375, 36.375 and 44.125 MiB for cache lines. Check occupancy, free
+lines and pass-through reads rather than assuming a heap fits. The limit
+keeps the tested range within the existing memory reservation; a 128 MiB
+device [failed attachment](../investigations/large-scans.md) at that budget.
+
+Change size on a subsequent service start, not on a live mount. Neither the
+cache contents nor the cache device must survive a restart. Blobstore still issues explicit
 flushes through the selected bdev; never switch the live cache mode or treat
 RAM as persistent. The OCF-linked binary reserves 1 GiB of SPDK memory even
 in its plain mode: the pinned module's request pools initialize at startup
@@ -112,6 +128,12 @@ the reply attempt, not the lifetime of the deferred transfer. See the
 
 ### IPC scheduling
 
+**Recommended CPU placement.** Pin the SPDK reactor to a dedicated CPU and
+exclude it from PostgreSQL's CPU affinity mask. Prefer a separate physical
+core so PostgreSQL does not compete with the reactor on an SMT sibling.
+Continuous polling can use 100% of the dedicated CPU even when idle. This
+is expected and does not by itself indicate a performance problem.
+
 **Optional reactor polling.** By default a separate IPC thread waits on
 notifications and exchanges owned frames with the reactor. `serve --poll-ipc`
 instead polls iceoryx2 on the existing SPDK reactor, without another polling
@@ -148,13 +170,28 @@ drains preceding work and executes alone before later requests can start.
 normally waits for the Blobstore overwrite, not a flush. A subsequent
 `Sync` drains all prior submissions, checks their results and flushes
 the entire bdev, including through OCF. A failed flush fences the store.
+The pinned Linux AIO bdev calls `fsync` synchronously on flush. Even
+with `--poll-ipc` the reactor cannot poll while inside that call. Growth
+also runs exclusively between the data and journal barriers, so an
+unrelated read can wait for both. See the [matched SQL and reactor
+trace](../investigations/reactor-blocking.md). This is not a measurement
+of native NVMe.
+
 The service installs its own SIGINT/SIGTERM handlers before
 SPDK starts; SPDK does not replace them. They flag the IPC loop to stop
 admission; accepted work completes,
 the healthy store is synced and unloaded, and only then is SPDK stopped.
-File-specific workers, tracing and capture options do not apply. SPDK supports
+File-specific workers and `--trace-reads` do not apply. SPDK supports
 the same `serve --profile-every N --profile-output NEW_FILE` signals as the
 file service, with a [read-specific report](../benchmarks/profiling.md#optional-steady-state-profiling).
+On a disposable store served from initialization, add `--capture-requests NEW_FILE`
+to record the same [bounded header stream](file.md) as the file service.
+Start and stop at quiescent boundaries. All validated admissions in the
+window are captured regardless of sampling interval, not just reads. The
+private file contains identifiers and access patterns but no page contents.
+The 32,768-header limit includes setup geometry changes. Incomplete,
+failed or overflowed captures are rejected on shutdown. Outstanding ordinals
+track IPC replies, **not** completion of early-acknowledged writes.
 
 ## PostgreSQL recovery test
 

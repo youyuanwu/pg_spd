@@ -1,4 +1,6 @@
-use std::{collections::BTreeMap, fs::File, io, sync::Mutex};
+use std::{
+    collections::BTreeMap, fs::File, io, os::unix::fs::OpenOptionsExt, path::PathBuf, sync::Mutex,
+};
 
 use pg_spd_protocol::{Header, MAX_HEADER_BYTES, Operation, Status};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,14 @@ struct State {
 pub struct Capture(Mutex<State>);
 
 impl Capture {
+    pub fn create_file(path: PathBuf) -> io::Result<File> {
+        File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+
     pub(crate) fn admit(&self, h: Header, measuring: bool, accepted: usize) -> io::Result<()> {
         if !measuring
             && !matches!(
@@ -84,9 +94,7 @@ impl Capture {
 
     pub(crate) fn reply(&self, h: Header, delivered: bool) {
         let Ok(mut s) = self.0.lock() else {
-            eprintln!(
-                "pg_spd_service_file: request capture mutex poisoned; capture cannot be saved"
-            );
+            eprintln!("request capture mutex poisoned; capture cannot be saved");
             return;
         };
         if let Some(slot) = s.pending.remove(&(h.client_id, h.request_id)) {

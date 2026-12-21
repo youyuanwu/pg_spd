@@ -18,6 +18,8 @@ requires a storage service. Use only disposable clusters for service mode.
 ## Understand the design
 
 - [Architecture](architecture/overview.md): data path, design decisions and acceptance gates.
+- [Proposed shared-memory page cache](architecture/shared-memory-cache.md):
+  why bypass warm read requests, how to keep hits coherent and what remains to prove.
 - [PostgreSQL interface](architecture/postgresql-smgr-api.md): fork changes,
   callback ownership and synchronous read completion.
 - [Page store](architecture/page-store.md): relation identity, logical EOF,

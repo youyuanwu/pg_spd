@@ -70,6 +70,7 @@ hide writes.
 | Read scan | Serial aggregate over the full accounts heap (scale 1 or 2) | Sequential page reads and batching |
 | Updates | pgbench simple-update (`-N`) | Existing-row updates, WAL, and checkpoint interaction |
 | Mixed | pgbench built-in default workload | Multi-table updates, insert growth, and lock contention |
+| Fixed transaction mixes | [Staggered pgbench scripts](../investigations/mixed-polling.md) | Per-class latency under overlapping point, scan, update and insert transactions |
 | Bulk load | Timed initialization/COPY as its own case | Extension, allocation, and lifecycle cost |
 | Checkpoint | Explicit checkpoint after a recorded write phase | Remaining persistence cost |
 
@@ -140,6 +141,23 @@ Do not call filesystem-based SQL size functions in service mode; they are
 explicitly rejected. Use analyzed catalog estimates, store-aware logical sizes
 when available, and separately labeled physical allocation from owned paths.
 Do not present allocated bytes as logical EOF or count unrelated files as data.
+
+## Upstream with a dedicated storage CPU (Linux)
+
+Use `spdk_comparison::dedicated_five_way` to keep **PostgreSQL's CPU
+allocation fixed** across buffered and direct upstream, the file service,
+SPDK AIO and SPDK OCF write-through. Unlike the [equal-budget comparison](#spdk-aio-vs-upstream-with-an-equal-cpu-budget-linux),
+this gives each storage service an additional logical CPU. Report its CPU
+use separately. It does not measure efficiency at equal total CPU cost.
+
+Set the binary paths, work root and a fresh output directory as below.
+`PG_SPD_BENCH_SERVER_CPUS` must contain CPU `0` for the active service and
+one other CPU for PostgreSQL. Choose CPUs on different physical cores.
+The runner checks the postmaster, a connected backend, each service thread
+and the executing pgbench process. The SPDK reactor polls continuously.
+The test runs one and four clients in five rotations per client count.
+See the [dedicated comparison](../investigations/dedicated-five-way.md)
+for the command, settings and measurements.
 
 ## SPDK AIO vs upstream with an equal CPU budget (Linux)
 

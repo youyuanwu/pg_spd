@@ -208,6 +208,11 @@ fn count(operation: Operation, blocks: BlockNumber) {
     }
 }
 
+#[cfg(feature = "solo-poll")]
+pub(super) fn sync_read_count() -> u64 {
+    snapshot(Operation::SyncReadv as usize).calls
+}
+
 pub(super) fn snapshot(operation: usize) -> CounterSnapshot {
     assert!(
         operation < OPERATION_NAMES.len(),

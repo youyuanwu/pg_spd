@@ -24,6 +24,16 @@ use crate::{
     results::{ScanGeometry, write_json},
 };
 
+#[cfg(test)]
+pub(super) fn pinned(command: &Command, cpu: u32) -> Command {
+    let mut pinned = Command::new("taskset");
+    pinned
+        .args(["-c", &cpu.to_string()])
+        .arg(command.get_program())
+        .args(command.get_args());
+    pinned
+}
+
 pub struct Fixture {
     root: Option<TempDir>,
     ipc: Option<TempDir>,
@@ -39,11 +49,19 @@ pub struct Fixture {
     pub scoped_growth_sync: bool,
     pub capture_requests: bool,
     pub ocf_wt: bool,
+    #[cfg(test)]
+    pub ocf_cache_mib: Option<u32>,
     pub service_clients: usize,
     #[cfg(test)]
     pub worker_reads: bool,
     #[cfg(test)]
+    pub track_io_timing: bool,
+    #[cfg(test)]
     pub direct_data: bool,
+    #[cfg(test)]
+    pub postgres_cpu: Option<u32>,
+    #[cfg(test)]
+    pub service_cpu: Option<u32>,
     #[cfg(test)]
     pub spdk_depth: Option<pg_spd_service_file::ReactorDepth>,
     #[cfg(test)]
@@ -83,11 +101,19 @@ impl Fixture {
             scoped_growth_sync: false,
             capture_requests: false,
             ocf_wt: false,
+            #[cfg(test)]
+            ocf_cache_mib: None,
             service_clients: pg_spd_protocol::shm::DEFAULT_MAX_CLIENTS,
             #[cfg(test)]
             worker_reads: false,
             #[cfg(test)]
+            track_io_timing: false,
+            #[cfg(test)]
             direct_data: false,
+            #[cfg(test)]
+            postgres_cpu: None,
+            #[cfg(test)]
+            service_cpu: None,
             #[cfg(test)]
             spdk_depth: None,
             #[cfg(test)]
@@ -177,6 +203,14 @@ impl Fixture {
         )?;
         if let Some(pages) = options.scan_combine_pages {
             writeln!(config, "io_combine_limit = {pages}")?;
+        }
+        #[cfg(test)]
+        if self.track_io_timing {
+            writeln!(config, "track_io_timing = on\ntrack_wal_io_timing = on")?;
+        }
+        #[cfg(test)]
+        if self.mode == Mode::Md && self.worker_reads {
+            writeln!(config, "io_method = 'worker'")?;
         }
         #[cfg(test)]
         if self.direct_data {
@@ -383,8 +417,13 @@ impl Fixture {
             .create(true)
             .append(true)
             .open(self.output.join("postgres.log"))?;
+        let mut command = Command::new(self.bin.join("postgres"));
+        #[cfg(test)]
+        if let Some(cpu) = self.postgres_cpu {
+            command = pinned(&command, cpu);
+        }
         self.postgres = Some(
-            Command::new(self.bin.join("postgres"))
+            command
                 .arg("-D")
                 .arg(self.path().join("data"))
                 .env("LC_ALL", "C")
@@ -437,6 +476,10 @@ impl Fixture {
         )?;
         let log = File::create(self.output.join("service.log"))?;
         let mut command = Command::new(&options.service);
+        #[cfg(test)]
+        if let Some(cpu) = self.service_cpu {
+            command = pinned(&command, cpu);
+        }
         command
             .arg("serve")
             .arg(self.path().join("store"))
@@ -453,6 +496,10 @@ impl Fixture {
         }
         if self.ocf_wt {
             command.arg("--ocf-wt");
+        }
+        #[cfg(test)]
+        if let Some(mib) = self.ocf_cache_mib {
+            command.arg("--ocf-cache-mib").arg(mib.to_string());
         }
         #[cfg(test)]
         match self.ipc_mode {

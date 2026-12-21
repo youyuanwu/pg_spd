@@ -52,6 +52,7 @@ pub const MAX_CLIENTS: usize = 128;
 const WAKE_INTERVAL: Duration = Duration::from_millis(100);
 const POLLED_SERVER: &str = "pg-spd-poll-reads-v1";
 const READ_SPIN: Duration = Duration::from_micros(10);
+const SOLO_READ_SPIN: Duration = Duration::from_micros(22);
 
 #[derive(Default)]
 pub struct ConnectionTimings {
@@ -302,6 +303,9 @@ impl Endpoint {
                     .node
                     .service_builder(&name)
                     .event()
+                    // Listener names select the peer. Every wake uses ID 0, and
+                    // iceoryx2 resets every configured ID on each drain.
+                    .event_id_max_value(0)
                     .max_nodes(max_clients + 2)
                     .max_notifiers(max_clients + 1)
                     .max_listeners(max_clients + 1);
@@ -364,6 +368,12 @@ impl Notifications<'_> {
 /// Host interrupt and wait boundaries. Errors or unwinding abandon the pending
 /// response, not storage work already accepted by the server.
 pub trait Wait {
+    /// Optional host-wide synchronous read counter, including this read.
+    /// Used only as a contention hint, never for ownership or progress.
+    fn sync_read_sequence(&self) -> Option<u64> {
+        None
+    }
+
     fn check_interrupts(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -601,9 +611,31 @@ impl Server {
 #[derive(Default)]
 struct ReadBackoff {
     misses: Cell<u8>,
+    sequence: Cell<Option<u64>>,
+    consecutive: Cell<u8>,
 }
 
 impl ReadBackoff {
+    fn spin_budget(&self, sequence: Option<u64>) -> Duration {
+        // A gap suggests another reader. Repeated values (e.g. multiple
+        // chunks of one host read) also fall back to the shorter budget.
+        let previous = self.sequence.replace(sequence);
+        let adjacent = previous
+            .zip(sequence)
+            .is_some_and(|(prev, now)| prev.checked_add(1) == Some(now));
+        let streak = if adjacent {
+            self.consecutive.get().saturating_add(1)
+        } else {
+            0
+        };
+        self.consecutive.set(streak);
+        if streak >= 16 {
+            SOLO_READ_SPIN
+        } else {
+            READ_SPIN
+        }
+    }
+
     fn attempt<T>(&self, spin: impl FnOnce() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
         const MISSES: u8 = 4;
         const SKIP: u8 = 16;
@@ -1083,8 +1115,9 @@ impl Client {
                 break response;
             }
             if let (Some(backoff), Some(recheck)) = (read_poll, first_recheck) {
+                let budget = backoff.spin_budget(wait.sync_read_sequence());
                 let response = backoff.attempt(|| {
-                    let until = deadline.min(recheck).min(Instant::now() + READ_SPIN);
+                    let until = deadline.min(recheck).min(Instant::now() + budget);
                     // Do not drain the event descriptor in the spin loop. A missed
                     // reply must still wake the ordinary host wait.
                     timed(timings.as_deref_mut().map(|t| &mut t.response_poll), || {
@@ -1176,6 +1209,21 @@ impl Client {
             ));
         }
         Ok(Some(response))
+    }
+}
+
+#[test]
+fn longer_poll_requires_consecutive_host_reads_and_resets_on_contention() {
+    for next in [None, Some(300), Some(302)] {
+        let backoff = ReadBackoff::default();
+        for count in 1..=16 {
+            assert_eq!(backoff.spin_budget(Some(count)), READ_SPIN);
+        }
+        for count in 17..=300 {
+            assert_eq!(backoff.spin_budget(Some(count)), SOLO_READ_SPIN);
+        }
+        assert_eq!(backoff.spin_budget(next), READ_SPIN);
+        assert_eq!(backoff.spin_budget(next.map(|n| n + 1)), READ_SPIN);
     }
 }
 

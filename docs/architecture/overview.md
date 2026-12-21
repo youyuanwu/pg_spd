@@ -173,6 +173,11 @@ SQL / heap / indexes / WAL generation
 pg_wal, catalogs, control files, and temporary files remain on normal storage.
 ```
 
+Today every routed read chunk goes through the service. The
+[proposed shared-memory page cache](shared-memory-cache.md) would let
+PostgreSQL copy a validated hit locally while keeping misses, writes
+and lifecycle operations on the path above. It is not implemented.
+
 WAL stays local and follows normal PostgreSQL durability rules. Unlike Neon,
 this design does not introduce safekeepers, a pageserver, remote WAL durability,
 or page reconstruction from WAL during ordinary reads.
