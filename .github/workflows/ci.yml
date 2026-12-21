@@ -13,10 +13,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# Keep the native artifact builders and test runner on the same Ubuntu release.
 jobs:
   postgres:
     name: Build PostgreSQL 19
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -47,10 +48,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Keep the SDK and test runners on Noble: the package depends on libfuse3-3.
   spdk-deb:
     name: Package SPDK with OCF
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
@@ -65,7 +65,7 @@ jobs:
       - name: Build the pinned SPDK SDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake meson ninja-build pkg-config python3-pyelftools
+          sudo apt-get install -y cmake dpkg-dev meson ninja-build pkg-config python3-pyelftools
           cmake -S rust-spdk-io -B build -DSPDK_WITH_OCF=ON
           sudo cmake --build build --target spdk_pkgdep
           cmake --build build --target configure_spdk
@@ -81,7 +81,7 @@ jobs:
   test:
     name: PostgreSQL 19, file service and SPDK
     needs: [postgres, spdk-deb]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:
       PKG_CONFIG_PATH: /opt/spdk/lib/pkgconfig
