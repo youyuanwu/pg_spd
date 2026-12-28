@@ -47,7 +47,7 @@ impl PageShape {
             .map(|(pages, n)| u64::from(*pages) * n)
             .sum();
         json!({ "requests": requests, "pages": pages, "requests_by_page_count": self.by_page_count,
-            "pages_per_request": (requests > 0).then(|| pages as f64 / requests as f64),
+            "pages_per_request": (requests > 0).then_some(pages as f64 / requests as f64),
             "peak_outstanding": self.peak_outstanding, "peak_submitted": self.peak_submitted })
     }
 }
@@ -71,7 +71,7 @@ fn stage_report<const N: usize>(names: [&str; N], histograms: &[Histogram; N]) -
     Value::Object(names.into_iter().zip(histograms).map(|(name, h)| {
         (name.to_owned(), json!({
             "samples": h.samples, "total_ns": h.total_ns,
-            "mean_us": (h.samples > 0).then(|| h.total_ns as f64 / h.samples as f64 / 1000.0),
+            "mean_us": (h.samples > 0).then_some(h.total_ns as f64 / h.samples as f64 / 1000.0),
             "p50_upper_us": h.percentile_upper_us(50),
             "p95_upper_us": h.percentile_upper_us(95),
             "p99_upper_us": h.percentile_upper_us(99),
