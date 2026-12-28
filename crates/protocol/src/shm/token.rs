@@ -74,7 +74,7 @@ impl BoundFile {
     }
 }
 
-// iceoryx2 0.10.1 FileLockMonitoring / ProcessGuard. Only descriptors and
+// iceoryx2 0.11.0 FileLockMonitoring / ProcessGuard. Only descriptors and
 // identity are retained, never the result of an owner or cleaner lock query.
 pub(super) struct RemoteToken {
     state: BoundFile,

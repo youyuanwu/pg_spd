@@ -17,7 +17,7 @@ identifier **before initializing the store**.
 ## Service and client
 
 `pg_spd_service_file` serves the shared page store through
-[iceoryx2 0.10.1 request/response](https://docs.rs/iceoryx2/0.10.1/iceoryx2/service/port_factory/request_response/index.html).
+[iceoryx2 0.11.0 request/response](https://docs.rs/iceoryx2/0.11.0/iceoryx2/service/port_factory/request_response/index.html).
 It replaces the application's Unix-stream transport; there is no socket or
 gRPC fallback. iceoryx2 owns the shared-memory queues, loans, request/response
 association, and resource lifecycle. Its platform-specific event implementation

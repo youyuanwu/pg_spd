@@ -16,7 +16,7 @@ use std::{
 
 use iceoryx2::{
     active_request::ActiveRequest,
-    config::Config,
+    config::{Config, internal},
     identifiers::{UniqueNodeId, UniqueServerId},
     node::{Node, NodeBuilder, NodeCleanupFailure, NodeState},
     pending_response::PendingResponse,
@@ -179,8 +179,8 @@ fn owner_monitor(local: &Node<ipc::Service>, node: UniqueNodeId) -> io::Result<O
     let config = local.config();
     let monitoring = <OwnerMonitoring as NamedConceptMgmt>::Configuration::default()
         .prefix(&config.global.prefix)
-        .suffix(&config.global.node.monitor_suffix)
-        .path_hint(&config.global.node_dir());
+        .suffix(&internal::suffix::NODE_MONITOR)
+        .path_hint(&internal::dirs::node_dir_hint(config));
     let name = FileName::new(node.value().to_string().as_bytes())
         .map_err(|error| ipc_error("IPC owner monitor name", error))?;
     let cal = <OwnerMonitoring as Monitoring>::Builder::new(&name)
