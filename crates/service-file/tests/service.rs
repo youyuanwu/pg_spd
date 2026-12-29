@@ -20,7 +20,7 @@ use iceoryx2::{
 };
 use iceoryx2_cal::{
     monitoring::{Monitoring, MonitoringBuilder, MonitoringCleaner},
-    named_concept::{NamedConceptBuilder, NamedConceptConfiguration, NamedConceptMgmt},
+    named_concept::NamedConceptBuilder,
 };
 use pg_spd_protocol::{
     Fork, Header, MAX_HEADER_BYTES, MAX_MESSAGE_BYTES, MAX_PAYLOAD_BYTES, Operation, OperationMode,
@@ -484,7 +484,8 @@ fn replaced_owner_context_rejects_mutation_even_with_live_server() -> io::Result
     let mut service = Service::new()?;
     let config = shm::endpoint_config(&service.ipc)?;
     let mut contexts = Vec::new();
-    for entry in fs::read_dir(OsStr::from_bytes(config.global.node_dir().as_bytes()))? {
+    let node_dir = iceoryx2::config::internal::dirs::node_dir_hint(&config);
+    for entry in fs::read_dir(OsStr::from_bytes(node_dir.as_bytes()))? {
         let path = entry?.path();
         if path.as_os_str().as_bytes().ends_with(b"_context") {
             contexts.push(path);
@@ -750,10 +751,7 @@ fn client_process_fixture() -> io::Result<()> {
             .map_err(io::Error::other)?;
         let config = shm::endpoint_config(&ipc)?;
         let name = FileName::new(target.to_string().as_bytes()).map_err(io::Error::other)?;
-        let monitor_config = <IpcMonitoring as NamedConceptMgmt>::Configuration::default()
-            .prefix(&config.global.prefix)
-            .suffix(&config.global.node.monitor_suffix)
-            .path_hint(&config.global.node_dir());
+        let monitor_config = iceoryx2::testing::node_monitoring_config::<ipc::Service>(&config);
         let _cleaner = HeldCleaner(Some(
             <IpcMonitoring as Monitoring>::Builder::new(&name)
                 .config(&monitor_config)
