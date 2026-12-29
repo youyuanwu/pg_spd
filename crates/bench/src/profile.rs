@@ -133,7 +133,7 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
             }
             let mut output = json!({
                 "samples": histogram.samples, "total_ns": histogram.total_ns,
-                "mean_us": (histogram.samples > 0).then(|| histogram.total_ns as f64 / histogram.samples as f64 / 1000.0),
+                "mean_us": (histogram.samples > 0).then_some(histogram.total_ns as f64 / histogram.samples as f64 / 1000.0),
                 "p50_upper_us": histogram.percentile_upper_us(50),
                 "p95_upper_us": histogram.percentile_upper_us(95),
                 "p99_upper_us": histogram.percentile_upper_us(99),
@@ -153,7 +153,7 @@ pub fn client_window(before: &Value, after: &Value) -> Result<Value> {
                 );
                 output["check_calls"] = json!(calls);
                 output["mean_per_call_us"] =
-                    json!((calls > 0).then(|| histogram.total_ns as f64 / calls as f64 / 1000.0));
+                    json!((calls > 0).then_some(histogram.total_ns as f64 / calls as f64 / 1000.0));
             }
             stages.insert(stage.into(), output);
         }
@@ -346,7 +346,7 @@ impl Resources {
             groups.insert(
                 group.into(),
                 json!({
-                    "cpu_seconds": (observed > 0).then(|| ticks as f64 / self.ticks_per_second),
+                    "cpu_seconds": (observed > 0).then_some(ticks as f64 / self.ticks_per_second),
                     "processes_observed": observed, "rss_sum_bytes": rss,
                 }),
             );
@@ -412,7 +412,7 @@ impl Resources {
                 group.into(),
                 json!({
                     "cpu_seconds": (observed > 0).then_some(seconds),
-                    "cpu_percent_one_core": (observed > 0).then(|| seconds / wall * 100.0),
+                    "cpu_percent_one_core": (observed > 0).then_some(seconds / wall * 100.0),
                     "peak_rss_sum_bytes": (observed > 0).then(|| self.peaks.get(group)).flatten(),
                     "processes_observed": observed,
                 }),
